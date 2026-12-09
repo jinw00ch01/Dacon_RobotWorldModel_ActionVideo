@@ -79,38 +79,27 @@
 ## 3. 시스템 구성
 
 ```mermaid
-flowchart LR
+%%{init: {"flowchart": {"subGraphTitleMargin": {"top": 4, "bottom": 18}}}}%%
+flowchart TB
   subgraph PREP["데이터 준비 · 노트북"]
-    direction TB
-    IDX["데이터 인덱스<br/>데이터셋 128개<br/>업로더 55명"]
-    SPLIT["업로더 단위<br/>홀드아웃<br/>6명을 통째로 뺀다"]
-    LAT["잠재 캐시<br/>Wan2.1 VAE, 240×320"]
-    IDX --> SPLIT --> LAT
+    direction LR
+    IDX["데이터 인덱스<br/>데이터셋 128개, 업로더 55명"] --> SPLIT["업로더 단위 홀드아웃<br/>6명을 통째로 뺀다"] --> LAT["잠재 캐시<br/>Wan2.1 VAE, 240×320"]
   end
   subgraph TRAIN["학습 · Colab A100"]
-    direction TB
-    FT["Cosmos-Predict2.5-2B<br/>LoRA, 6관절<br/>행동 임베더"]
-    AVG["체크포인트 평균"]
-    FT --> AVG
+    direction LR
+    FT["Cosmos-Predict2.5-2B<br/>LoRA, 6관절 행동 임베더"] --> AVG["체크포인트 평균"]
   end
   subgraph GEN["생성 · 노트북"]
-    direction TB
-    ROUTE["오프셋 라우팅<br/>관절별 절대 또는<br/>상대 채널"]
-    SAMPLE["샘플링<br/>guidance 3, 30스텝"]
-    ANCHOR["배경 앵커<br/>안 움직인 곳은<br/>입력 픽셀"]
-    ROUTE --> SAMPLE --> ANCHOR
+    direction LR
+    ROUTE["오프셋 라우팅<br/>관절별 절대 또는 상대 채널"] --> SAMPLE["샘플링<br/>guidance 3, 30스텝"] --> ANCHOR["배경 앵커<br/>안 움직인 곳은 입력 픽셀"]
   end
   subgraph VAL["검증 · 홀드아웃"]
-    direction TB
-    SCORE["자체 채점기<br/>DINOv2, R3D,<br/>역동역학 모델"]
-    GATE{"사전 등록<br/>판정"}
-    SCORE --> GATE
+    direction LR
+    SCORE["자체 채점기<br/>DINOv2, R3D, 역동역학 모델"] --> GATE{{"사전 등록 판정"}}
   end
   subgraph SUB["제출"]
-    direction TB
-    KIT["제출킷<br/>CSV 생성에만 사용"]
-    UP["사람이 업로드"]
-    KIT --> UP
+    direction LR
+    KIT["제출킷<br/>CSV 생성에만 사용"] --> UP["사람이 업로드"]
   end
   PREP --> TRAIN --> GEN --> VAL
   VAL -->|통과| SUB
@@ -130,27 +119,25 @@ flowchart LR
 ### 에이전트와 작업 실행기
 
 ```mermaid
-flowchart LR
-  P["사람<br/>방향, 규칙,<br/>리더보드 업로드"]
+%%{init: {"flowchart": {"subGraphTitleMargin": {"top": 4, "bottom": 18}}}}%%
+flowchart TB
+  P["사람<br/>방향, 규칙, 리더보드 업로드"]
   subgraph AG["노트북의 Claude 스레드"]
-    direction TB
+    direction LR
     LEAD["리드 에이전트<br/>모델 코드, GPU 작업,<br/>제출 후보"]
     VER["검증·데이터 에이전트<br/>데이터 인덱스, 분할,<br/>독립 재채점, QA"]
     LEAD <-->|"스레드 메시지,<br/>각자 git 복제본"| VER
   end
-  subgraph JOBS["작업 시스템 · wm_ops"]
-    direction TB
-    Q["작업 대기열<br/>커밋된 코드만 실행"]
-    R["작업 실행기<br/>작업 스케줄러,<br/>15초마다 확인"]
-    LOCK["GPU 잠금<br/>GPU 작업은<br/>한 번에 하나"]
-    Q --> R --> LOCK
-  end
-  SH["공유 폴더<br/>영상, 특징,<br/>체크포인트, 판정 결과"]
   OTHER["같은 노트북의<br/>다른 프로젝트"]
+  subgraph JOBS["작업 시스템 · wm_ops"]
+    direction LR
+    Q["작업 대기열<br/>커밋된 코드만 실행"] --> R["작업 실행기<br/>15초마다 확인"] --> LOCK["GPU 잠금<br/>GPU 작업은 한 번에 하나"]
+  end
+  SH["공유 폴더<br/>영상, 특징, 체크포인트, 판정 결과"]
   P <--> AG
   AG -->|"작업 요청"| JOBS
+  OTHER -.->|"GPU 차례 요청:<br/>우리 작업을 멈췄다가 재개"| JOBS
   JOBS --> SH
-  OTHER -.->|"GPU 차례 요청:<br/>우리 작업을 멈췄다가<br/>재개"| JOBS
 ```
 
 에이전트는 각자의 git 복제본(`work\agents\lead`, `work\agents\verifier`)에서 일하고, GPU 작업은 `python -m wm_ops job start --kind gpu` 로만 띄운다. 실행기는 요청이 들어온 복제본의 커밋된 코드로 작업을 돌리고, 커밋하지 않은 변경이 있으면 GPU 작업을 받지 않는다([`jobs.py`](wm_ops/jobs.py)). 결과가 어느 커밋에서 나왔는지 남기려는 장치다. 같은 노트북의 다른 프로젝트는 [`gpu_turn.py`](wm_ops/gpu_turn.py) 로 GPU 차례를 요청한다. 실측에서 실행기는 요청 12초 뒤 GPU 사용률을 0% 로 내렸고, 차례가 끝난 지 4초 뒤 작업을 재개했다([`docs/OPERATIONS.md`](docs/OPERATIONS.md)).
@@ -331,34 +318,26 @@ guidance 는 행동을 넣은 예측과 행동을 지운 예측의 차이를 키
 ### 5.7 사전 등록 판정
 
 ```mermaid
-flowchart LR
+%%{init: {"flowchart": {"subGraphTitleMargin": {"top": 4, "bottom": 18}}}}%%
+flowchart TB
   subgraph S1["1 · GPU 를 돌리기 전"]
-    direction TB
-    H["가설 하나<br/>바꾸는 것 하나"]
-    REG["판정을 먼저 적는다<br/>시험 창, 지표, 임계값,<br/>리더보드 동점 폭"]
-    H --> REG
+    direction LR
+    H["가설 하나<br/>바꾸는 것 하나"] --> REG["판정을 먼저 적는다<br/>시험 창, 지표, 임계값,<br/>리더보드 동점 폭"]
   end
   subgraph S2["2 · 홀드아웃 시험"]
-    direction TB
-    JOB["GPU 작업 하나<br/>생성, 앵커, 채점"]
-    G{"판정"}
-    KEEP1["CSV 를 만들지 않고<br/>이전 최고를 유지"]
-    JOB --> G
-    G -->|불통과| KEEP1
+    direction LR
+    JOB["GPU 작업 하나<br/>생성, 앵커, 채점"] --> G{"판정"}
+    G -->|불통과| KEEP1["CSV 를 만들지 않고<br/>이전 최고를 유지"]
   end
   subgraph S3["3 · 제출"]
-    direction TB
-    CSV["평가 클립 생성<br/>CSV, 두 에이전트의 QA"]
-    UP["사람이 업로드"]
-    CSV --> UP
+    direction LR
+    CSV["평가 클립 생성<br/>CSV, 두 에이전트의 QA"] --> UP["사람이 업로드"]
   end
   subgraph S4["4 · 리더보드 판독"]
-    direction TB
+    direction LR
     RD{"동점 폭<br/>밖인가"}
-    NEW["새 기준"]
-    KEEP2["이전 최고를 유지"]
-    RD -->|더 좋음| NEW
-    RD -->|동점이거나 나쁨| KEEP2
+    RD -->|더 좋음| NEW["새 기준"]
+    RD -->|동점이거나 나쁨| KEEP2["이전 최고를 유지"]
   end
   S1 --> S2
   S2 -->|통과| S3
