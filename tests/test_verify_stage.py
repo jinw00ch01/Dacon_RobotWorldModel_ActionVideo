@@ -17,7 +17,7 @@ from wmgen.mirrored import turn_round
 class JudgeTest(unittest.TestCase):
     """The rule was written twice, in wmgen.v5_gate and in verify_stage; both must read the same scores the same way."""
 
-    def both(self, rng, net_blowups):
+    def both(self, rng, net_blowups, pose):
         near = lambda s: {"dino": rng.normal(0, s), "r3d": rng.normal(0, s / 2), "action": rng.normal(0, s)}
         with tempfile.TemporaryDirectory() as tmp:
             d, ref = Path(tmp) / "v5", Path(tmp) / "ref"
@@ -25,18 +25,22 @@ class JudgeTest(unittest.TestCase):
             sets = {"full": near(0.01), "shift": near(0.012), "rel": near(0.04)}
             sets["full"]["dino"] += np.repeat([0.2, -0.2, 0], [rng.integers(9), 9, 183])[-192:] if rng.random() < 0.5 else 0
             raw = {k: v + rng.normal(-0.004, 0.01) for k, v in sets["full"].items()}
+            if pose:  # against the model's own first 64 windows
+                more = near(0.012)
+                own = lambda s: {k: np.broadcast_to(v, 192)[:64] + more[k] for k, v in s.items()}
+                sets["newer"] = own(sets["full"])
             for m in vs.IDMS:
                 for part, shift in sets.items():
                     n = 192 if part == "full" else 64
                     scores(n).to_csv(ref / f"{part}_16k_{m}.csv", index=False)
                     scores(n, **shift).to_csv(d / f"{part}_v5_{m}.csv", index=False)
-                    scores(n, **(raw if part == "full" else shift)).to_csv(d / f"{part}_v5raw_{m}.csv", index=False)
+                    scores(n, **(raw if part == "full" else own(raw) if part == "newer" else shift)).to_csv(d / f"{part}_v5raw_{m}.csv", index=False)
             get = lambda folder, name: {m: vs.table(folder / f"{name}_{m}.csv") for m in vs.IDMS}
             arms = lambda p: {(a, m): x for a, sfx in (("t20", ""), ("raw", "raw")) for m, x in get(d, f"{p}_v5{sfx}").items()}
-            ours = vs.judge({p: arms(p) for p in sets}, {p: get(ref, f"{p}_16k") for p in sets}, net_blowups)
+            ours = vs.judge({p: arms(p) for p in sets}, {p: get(ref, f"{p}_16k") for p in vs.PARTS}, net_blowups, pose)
             with mock.patch.object(v5_gate, "baseline_full", lambda m: v5_gate.per_window(ref / f"full_16k_{m}.csv")), \
                     mock.patch.object(v5_gate, "D1", ref), mock.patch("wmgen.c2_gate.BOOTSTRAP", 10):
-                lead = v5_gate.gate(d, net_blowups)
+                lead = v5_gate.gate(d, net_blowups, pose)
             sfx = "raw" if ours["anchor"] == "none" else ""
             dT = lambda name, base: vs.table(d / f"{name}{sfx}_idm_v2.csv")["T"] - vs.table(ref / f"{base}_idm_v2.csv")["T"]
             extra = (dT("shift_v5", "shift_16k") - dT("full_v5", "full_16k")).mean()  # only the shifted windows are in both
@@ -44,15 +48,18 @@ class JudgeTest(unittest.TestCase):
         return ours, lead
 
     def test_two_implementations_agree(self):
-        rng, seen = np.random.default_rng(0), set()
-        for i in range(40):
-            ours, lead = self.both(rng, net_blowups=i % 2 == 1)
-            a = (ours["anchor"], *(ours[g] for g in ("G1", "G2", "G3")), ours["PASS"])
-            self.assertEqual(a, (lead["anchor_choice"]["anchor"], *(lead[g]["pass"] for g in ("G1", "G2", "G3")), lead["PASS"]))
-            self.assertEqual(ours["ruined_windows"], lead["G1"]["ruined_windows"])
-            seen.add(a)
-        for values in zip(*seen):  # the random cases must show every part passing and failing, and both anchor choices
-            self.assertEqual(len(set(values)), 2)
+        rng = np.random.default_rng(0)
+        for pose, gates in ((False, ("G1", "G2", "G3")), (True, ("G1", "G2"))):
+            seen = set()
+            for i in range(40):
+                ours, lead = self.both(rng, i % 2 == 1, pose)
+                a = (ours["anchor"], *(ours[g] for g in gates), ours["PASS"])
+                self.assertEqual(a, (lead["anchor_choice"]["anchor"], *(lead[g]["pass"] for g in gates), lead["PASS"]))
+                self.assertEqual(("G3" in ours, "G3" in lead), (not pose, not pose))
+                self.assertEqual(ours["ruined_windows"], lead["G1"]["ruined_windows"])
+                seen.add(a)
+            for values in zip(*seen):  # the random cases must show every part passing and failing, and both anchor choices
+                self.assertEqual(len(set(values)), 2)
 
     def test_registered_limits_are_the_gates_limits(self):
         self.assertEqual(vs.RULE, {k: getattr(v5_gate, k) for k in vs.RULE})
@@ -61,6 +68,23 @@ class JudgeTest(unittest.TestCase):
         one = {(a, m): scores(192).set_index("sample_id").assign(T=0.2, visual=0.1).drop(columns="user") for a in ("t20", "raw") for m in vs.IDMS}
         v = vs.judge({"full": one}, {"full": {m: one["t20", m] for m in vs.IDMS}})
         self.assertEqual((v["G1"], v["G2"], v["G3"], v["PASS"]), (True, False, False, False))
+
+    def test_rule_for_a_model_that_reads_poses(self):
+        """STATUS 31: G2 are the windows written the newer way, against the model's own clean ones; the other two sets do not count."""
+        def arms(n, t, **changed):
+            x = scores(n).set_index("sample_id").assign(T=t, visual=0.1, **changed).drop(columns="user")
+            return {(a, m): x for a in ("t20", "raw") for m in vs.IDMS}
+
+        base = {p: {m: arms(n, 0.2)["t20", m] for m in vs.IDMS} for p, n in (("full", 192), ("shift", 64), ("rel", 64))}
+        sets = {"full": arms(192, 0.19), "shift": arms(64, 0.9), "rel": arms(64, 0.9), "newer": arms(64, 0.194)}
+        v = vs.judge(sets, base, pose=True)
+        self.assertEqual((v["G1"], v["G2"], v["PASS"], "G3" in v), (True, True, True, False))
+        self.assertAlmostEqual(v["newer"]["idm_v2"]["T"], 0.004)
+        self.assertAlmostEqual(v["rel"]["idm_v2"]["T"], 0.7)  # still reported
+        self.assertFalse(vs.judge({**sets, "newer": arms(64, 0.196)}, base, pose=True)["PASS"])  # better than submission 5, but the rewriting costs something
+        for part in ("newer", "shift", "rel"):  # all of them have to be there
+            self.assertFalse(vs.judge({p: s for p, s in sets.items() if p != part}, base, pose=True)["PASS"], part)
+        self.assertFalse(vs.judge(sets, base)["PASS"])  # the same numbers from a model that reads joints
 
 
 class SettingsTest(unittest.TestCase):
