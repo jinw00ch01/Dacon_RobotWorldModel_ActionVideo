@@ -11,6 +11,7 @@ import torch
 from tests.test_v5_gate import scores
 from tools.verify import verify_stage as vs
 from wmgen import v5_gate
+from wmgen.mirrored import turn_round
 
 
 class JudgeTest(unittest.TestCase):
@@ -78,6 +79,44 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(len(vs.check_settings(tmp, "x/soup.pt", want)), 1)
             write(adapter="y/soup.pt")  # another run's checkpoint has the same file name
             self.assertEqual(len(vs.check_settings(tmp, "x/soup.pt", want)), 1)
+
+
+class ReadingTest(unittest.TestCase):
+    """What the generator must have noted about the commands of each clip, computed again in verify_stage."""
+
+    POSE = {"action_input": "pose:bridge_orig_lerobot:scaled:-90", "pose_dropout": 0.25, "fix_mirrored": True}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "actions").mkdir()
+        mean = np.array(vs.read_json(vs.REPO, "open", "data", "train", "so100_action_statistics.json")["mean"])
+        folded = np.array([0.0, 190, 166, 60, 0, 5])  # the resting pose of an ordinary robot
+        clips = {"a_mean": mean, "b_pan": mean + [200, 0, 0, 0, 0, 0], "c_elbow": mean + [0, 0, -200, 0, 0, 0], "d_folded": folded,
+                 "e_backwards": turn_round(folded)}
+        for name, pose in clips.items():
+            np.save(self.root / "actions" / f"{name}.npy", np.tile(pose, (16, 1)).astype(np.float32))
+
+    def test_notes(self):
+        with mock.patch("wmgen.mirrored.looks_mirrored", lambda a, t: bool(a[0, 1] == -10 and t == 3)):
+            get = lambda mode, trained, last=None: vs.expected_notes(self.root, mode, trained, last)
+            routed = {"b_pan": [0], "c_elbow": [2]}
+            self.assertEqual(get("auto", self.POSE), {"routed": routed, "turned": ["e_backwards"], "pose_hidden": ["c_elbow"], "mirrored_at": 3.0})
+            for mode, turned in (("keep", []), ("rel", ["e_backwards"])):
+                got = get(mode, self.POSE)
+                self.assertEqual((got["routed"], got["turned"], len(got["pose_hidden"])), ({}, turned, 5))
+            self.assertEqual(get("auto", self.POSE, last=2), {"routed": {}, "turned": ["e_backwards"], "pose_hidden": [], "mirrored_at": 3.0})
+            joints = get("auto", {"action_input": "joints"})  # submission 5's rule: such a robot is outside the range of the old envelope
+            self.assertEqual((set(joints), joints["routed"]["c_elbow"]), ({"routed"}, [2]))
+
+    def test_a_clip_read_another_way_is_found(self):
+        (self.root / "raw").mkdir()
+        want = {**vs.SETTINGS, "abs_mode": "auto"}
+        notes = {**want, "n": 5, "adapter": "x/a.pt", **vs.expected_notes(self.root, "auto", self.POSE)}
+        for change, problems in (({}, 0), ({"pose_hidden": []}, 1), ({"turned": []}, 1), ({"routed": {}}, 1), ({"mirrored_at": 6.0}, 1)):
+            (self.root / "raw" / "gen_stats.json").write_text(json.dumps({**notes, **change}))
+            self.assertEqual(len(vs.check_settings(self.root, "x/a.pt", want, self.root, self.POSE)), problems, change)
 
 
 class SoupTest(unittest.TestCase):

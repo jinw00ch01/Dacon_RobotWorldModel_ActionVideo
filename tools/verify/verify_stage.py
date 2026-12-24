@@ -25,10 +25,12 @@ SH = r"C:\Dacon\WM_Shared"
 SCORES = os.path.join(SH, "verify_scores")
 FULL, SUB64 = os.path.join(SH, "holdout_v1"), os.path.join(SH, "holdout_v1_sub64")
 EVAL = os.path.join(REPO, "open", "data", "eval")
-EARLIER = os.path.join(SH, "submissions", "sub7")  # same pipeline, accepted by the board: reference for routing and CSV format
+EARLIER = os.path.join(SH, "submissions", "sub7")  # accepted by the board: reference for the anchor and the CSV format
 BASE = os.path.join(SH, "submissions", "sub5")  # what the candidate has to beat
 IDMS = ("idm_v2", "idm_v1")
-PARTS = {"full": (FULL, "auto"), "shift": (SUB64, "keep"), "rel": (SUB64, "rel")}  # gate folder: scoring targets, --abs-mode
+D1 = os.path.join(SH, "holdout_v1_sub64_d1")  # SUB64 with shifted commands
+PARTS = {"full": (FULL, FULL, "auto"), "shift": (D1, SUB64, "keep"), "rel": (SUB64, SUB64, "rel")}  # gate folder: inputs, scoring targets, --abs-mode
+MIRRORED_AT = 3.0  # STATUS 29: threshold for a robot that counts lift and elbow backwards
 RULE = {"ANCHOR_MARGIN": 0.003, "G1_MAX_DT": 0.005, "G1_MAX_VISUAL": 0.005, "G1_MAX_BLOWUPS": 4, "DINO_BLOWUP": 0.15,
         "G2_MAX_DT": 0.005, "G3_MAX_DT": 0.02}  # copied from the text, not from wmgen.v5_gate
 SETTINGS = {"steps": 30, "guidance": 3.0, "seed": 0, "size": [240, 320]}
@@ -124,6 +126,13 @@ def check_soup(soup, sources):
     return [f"the averaged model differs from the mean of its checkpoints by up to {err:.2g}"] if err > 1e-5 else []
 
 
+def trained_with(adapter):
+    """The settings that a one-file adapter was trained with."""
+    import torch
+
+    return torch.load(adapter, map_location="cpu", weights_only=False, mmap=True)["args"]
+
+
 def read_json(*path):
     with open(os.path.join(*path), encoding="utf-8") as f:
         return json.load(f)
@@ -133,16 +142,44 @@ def same_file(a, b):
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
-def check_settings(folder, model, want):
-    """-> problems: what gen_stats.json says about the videos in folder against the registered settings."""
+def expected_notes(root, mode, trained, last=None):
+    """How the commands of every clip have to be read (docs/STATUS.md 6 and 29, written here from the text), in the words of
+    gen_stats.json. trained: the settings of the model's training. last: only the last clips, all that a resumed run records."""
+    from wmgen.mirrored import looks_mirrored, turn_round
+
+    stats = read_json(REPO, "open", "data", "train", "so100_action_statistics.json")
+    fixed, can_hide = trained.get("fix_mirrored"), trained.get("pose_dropout", 0) > 0
+    env = read_json(REPO, "configs", "offset_envelope_turned.json" if fixed else "offset_envelope.json")
+    low, high = np.array(env["lo"]) - env["delta"], np.array(env["hi"]) + env["delta"]
+    routed, turned, hidden = {}, [], []
+    for f in sorted(os.listdir(os.path.join(root, "actions")))[-last if last else None:]:
+        clip, a = os.path.splitext(f)[0], np.load(os.path.join(root, "actions", f)).astype(float)
+        if mode != "keep" and fixed and looks_mirrored(a, MIRRORED_AT):
+            a = turn_round(a)
+            turned.append(clip)
+        z = ((a - stats["mean"]) / stats["std"]).mean(0)
+        relative = {"keep": z != z, "rel": z == z, "auto": (z < low) | (z > high)}[mode]
+        if mode == "auto" and relative.any():
+            routed[clip] = np.flatnonzero(relative).tolist()
+        if can_hide and (mode == "keep" or relative[1:5].any()):  # lift, elbow, wrist flex, wrist roll
+            hidden.append(clip)
+    pose = trained.get("action_input", "joints") != "joints"
+    return {"routed": routed, **({"turned": turned, "pose_hidden": hidden, "mirrored_at": MIRRORED_AT} if pose else {})}
+
+
+def check_settings(folder, model, want, root=None, trained=None):
+    """-> problems: what gen_stats.json says about the videos in folder against the registered settings, and against the
+    reading of the commands in root."""
     g = read_json(folder, "raw", "gen_stats.json")
+    if root:
+        want = {**want, **expected_notes(root, want["abs_mode"], trained or {}, g["n"])}
     bad = [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
         bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
     return bad
 
 
-def check_eval(sub, anchor, model, want):
+def check_eval(sub, anchor, model, want, trained):
     """-> (problems, facts) of the eval build."""
     from tools.verify.qa_sheet import check, cv2, read_video
 
@@ -162,9 +199,7 @@ def check_eval(sub, anchor, model, want):
     if wrong := [i for i, r in qa.items() if r["n_frames"] != 16 or r["frame0_psnr"] < 52]:  # 52.02 in every submission so far
         bad.append(f"{len(wrong)} videos without 16 frames or not starting from the input image, e.g. {wrong[:3]}")
 
-    last = ids[-read_json(sub, "raw", "gen_stats.json")["n"]:]  # a resumed run records only the clips it still had to make
-    routed = {i: j for i, j in read_json(EARLIER, "raw", "gen_stats.json")["routed"].items() if i in last}
-    bad += check_settings(sub, model, {**want, "abs_mode": "auto", "routed": routed})
+    bad += check_settings(sub, model, {**want, "abs_mode": "auto"}, EVAL, trained)
     if anchor == "t20":
         a, b = (read_json(s, "anchor_t20", "anchor.json")["params"] for s in (sub, EARLIER))
         if a != b:
@@ -232,23 +267,24 @@ def main():
         report["problems"].append(f"the gate judged {judged}, expected {model}")
     if sources:
         report["problems"] += check_soup(model, sources)
+    trained = trained_with(model) if args.adapter else {}
     rule = {**RULE, "net_blowups": args.net_blowups}
     report["problems"] += [f"the gate used {k} {lead['thresholds'].get(k)}, registered {v}" for k, v in rule.items()
                            if lead["thresholds"].get(k) != v]
     if args.sweep:
         folders = {g: os.path.join(args.sweep, f"g{g}") for g in range(4)}
         for g, folder in folders.items():
-            report["problems"] += check_settings(folder, model, {**want, "guidance": g, "abs_mode": "auto"})
+            report["problems"] += check_settings(folder, model, {**want, "guidance": g, "abs_mode": "auto"}, SUB64, trained)
         scores = score(f"{tag}_sweep", SUB64, {f"g{g}": os.path.join(f, "anchor_t20", "videos") for g, f in folders.items()})
         report["T_by_guidance"] = {g: float(scores[f"g{g}", "idm_v2"]["T"].mean()) for g in folders}
         want["guidance"] = choose_guidance(report["T_by_guidance"])
     sets = {}
-    for part, (targets, abs_mode) in PARTS.items():
+    for part, (inputs, targets, abs_mode) in PARTS.items():
         folder = os.path.join(args.gate, part)
         if not os.path.isdir(folder):  # a gate started from older code
             report["problems"].append(f"the gate has no {part} set")
             continue
-        report["problems"] += check_settings(folder, model, {**want, "abs_mode": abs_mode})
+        report["problems"] += check_settings(folder, model, {**want, "abs_mode": abs_mode}, inputs, trained)
         arms = {"t20": os.path.join(folder, "anchor_t20", "videos"), "raw": os.path.join(folder, "raw", "videos")}
         sets[part] = score(f"{tag}_{part}", targets, arms)
     ours = report["ours"] = judge(sets, bases, args.net_blowups)
@@ -267,7 +303,7 @@ def main():
     while os.path.getsize(csv) != size:  # still being written
         size = os.path.getsize(csv)
         time.sleep(30)
-    bad, report["eval"] = check_eval(args.submission, ours["anchor"], model, want)
+    bad, report["eval"] = check_eval(args.submission, ours["anchor"], model, want, trained)
     report["problems"] += bad
     save("done")
     return 1 if report["problems"] else 0
