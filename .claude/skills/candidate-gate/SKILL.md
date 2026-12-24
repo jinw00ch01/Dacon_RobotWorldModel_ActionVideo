@@ -105,7 +105,8 @@ NN. (리드, 날짜 시각 KST, GPU 시험 전 사전 등록) 제출 N 후보 = 
 CSV: C:\Dacon\WM_Shared\submissions\subN\<이름>.csv, <바이트>, sha256 <값>
 판정: STATUS NN 통과, <핵심 숫자>
 독립 검증: 통과, <확인한 것>
-바뀐 클립: k개 (기준 제출 5)
+바뀐 클립: k개 (비교하는 기준: <등록할 때 적은 제출>)
+판독: `--changed k` (등록한 동점 폭이 따로 있으면 `--band` 도), 또는 `--candidate <이름>`
 메모: <제출 기록에 남길 한 줄>
 ```
 
@@ -117,7 +118,7 @@ CSV: C:\Dacon\WM_Shared\submissions\subN\<이름>.csv, <바이트>, sha256 <값>
 
 | 결과 | 할 일 |
 |---|---|
-| win | 새 기준이다. `tools/targets.py` 의 `BASELINE` 과 `HOLDOUT`, `docs/TARGETS.md` 의 "지금" 행과 지표 표를 고친다 |
+| win | 새 기준이다. `--candidate` 로 읽었으면 `new_baseline` 이 `true` 일 때만 그렇다 (먼저 이긴 후보의 C 가 더 낮을 수 있다). `tools/targets.py` 의 `BASELINE` 과 `HOLDOUT`, `docs/TARGETS.md` 의 "지금" 행과 지표 표를 고친다 |
 | tie | 기준을 유지한다. Public 이 더 좋으면 순위는 오르지만 기준 모델은 바꾸지 않는다 |
 | loss | 기준을 유지하고, 홀드아웃과 어긋난 이유를 적는다 |
 
