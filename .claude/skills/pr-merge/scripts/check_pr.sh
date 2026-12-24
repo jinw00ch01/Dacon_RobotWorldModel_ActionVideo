@@ -36,15 +36,20 @@ cd "$REPO" || exit 2
 # A shallow clone makes merged branches look unmerged and hides merge bases.
 [ "$(git rev-parse --is-shallow-repository)" = true ] && git fetch -q --unshallow origin
 [[ $REF =~ ^[0-9]+$ ]] && SRC="refs/pull/$REF/head" || SRC="refs/heads/$REF"
-# Private refs instead of FETCH_HEAD: two checks in one clone would read each other's FETCH_HEAD.
-git fetch -q --no-write-fetch-head origin "+$SRC:$NS/head" "+refs/heads/$BASE:$NS/base" || { echo "cannot fetch $SRC and $BASE"; exit 2; }
-HEAD_SHA=$(git rev-parse --verify "$NS/head") && BASE_SHA=$(git rev-parse --verify "$NS/base") || exit 2
-MB=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || { echo "no common history with $BASE"; exit 2; }
+fetch_heads() {  # Private refs instead of FETCH_HEAD: two checks in one clone would read each other's FETCH_HEAD.
+  git fetch -q --no-write-fetch-head origin "+$SRC:$NS/head" "+refs/heads/$BASE:$NS/base" || { echo "cannot fetch $SRC and $BASE"; exit 2; }
+  HEAD_SHA=$(git rev-parse --verify "$NS/head") && BASE_SHA=$(git rev-parse --verify "$NS/base") || exit 2
+}
+fetch_heads
 # The repository is public: anyone can open a PR from a fork, and the tests below would run its code with our credentials.
-if [ "$SRC" != "refs/heads/$REF" ] && ! git ls-remote origin 'refs/heads/*' | grep -q "^$HEAD_SHA"; then
-  echo "REFUSED: the head of PR $REF is not a branch of this repository (a fork?). Nothing was run; ask JINWOO."
-  exit 2
-fi
+# GitHub moves a PR's ref some seconds after a push to its branch, so look again before calling the head foreign.
+for tries_left in 3 2 1 0; do
+  [ "$SRC" = "refs/heads/$REF" ] || grep -q "^$HEAD_SHA" <(git ls-remote origin 'refs/heads/*') && break
+  [ $tries_left = 0 ] && { echo "REFUSED: the head of PR $REF is not a branch of this repository (a fork?). Nothing was run; ask JINWOO."; exit 2; }
+  sleep "${WM_PR_CHECK_WAIT:-7}"
+  fetch_heads
+done
+MB=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || { echo "no common history with $BASE"; exit 2; }
 echo "head   $HEAD_SHA ($REF)"
 echo "base   $BASE_SHA ($BASE), $(git rev-list --count "$BASE_SHA..$HEAD_SHA") commits to merge, $(git rev-list --count "$HEAD_SHA..$BASE_SHA") behind"
 git worktree add -q --detach "$TMP/base" "$BASE_SHA" && git worktree add -q --detach "$TMP/merged" "$BASE_SHA" || exit 2
