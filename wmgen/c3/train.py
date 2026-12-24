@@ -28,6 +28,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 
+from wmgen.c3 import byhand
 from wmgen.c3 import clips as cl
 from wmgen.c3 import reader as rd
 from wmgen.c3 import tower as tw
@@ -309,24 +310,41 @@ class Run:
         return state["step"], state["seen"]
 
 
-def auto_keep(model: tw.GenModel, batch: int, tokens: int, reserve_gib: float) -> int:
-    """How many layers can hold their activations: the memory of one layer, measured, against what is free."""
+def auto_keep(model: tw.GenModel, opt, batch: int, tokens: int, reserve_gib: float) -> int:
+    """How many layers can hold what their backward pass needs."""
+    if model.text_k.device.type != "cuda":
+        return model.cfg.layers
+    if isinstance(model.store, tw.StreamStore) and not model.by_hand:
+        return 0  # a graph points to weights that are gone when it is used
+    return layers_that_fit(model, opt, batch, tokens, reserve_gib)
+
+
+def layers_that_fit(model: tw.GenModel, opt, batch: int, tokens: int, reserve_gib: float) -> int:
+    """The memory of one layer, measured, against what is free."""
     cfg, device = model.cfg, model.text_k.device
-    if device.type != "cuda":
-        return cfg.layers
     model.store.plan([0])
-    mats = model.store.get()
     cos = torch.ones(tokens, cfg.head_dim, device=device, dtype=model.dtype)
-    x = torch.randn(batch, tokens, cfg.hidden, device=device, dtype=model.dtype, requires_grad=True)
+    rest = model.parts(0, model.store.get(), cos, torch.zeros_like(cos))
+    x = torch.randn(batch, tokens, cfg.hidden, device=device, dtype=model.dtype, requires_grad=not model.by_hand)
     before = torch.cuda.memory_allocated()
-    y = model.layer(0, x, mats, cos, torch.zeros_like(cos))
-    per_layer = torch.cuda.memory_allocated() - before
+    if model.by_hand:  # each layer holds two states of the size of x in any case
+        torch.cuda.reset_peak_memory_stats()
+        y, trace = byhand.forward(cfg, x, *rest, keep=True)
+        byhand.backward(cfg, y, trace, *rest)
+        model.zero_grad(set_to_none=True)
+        per_layer = byhand.kept_bytes(cfg, batch * tokens)
+        always = 2 * cfg.layers * x.nbytes + torch.cuda.max_memory_allocated() - before - per_layer
+        del trace
+    else:
+        y = tw.layer_forward(cfg, x, *rest)
+        per_layer = torch.cuda.memory_allocated() - before
+        always = 2 * per_layer
     del y, x
     model.store.done()
     torch.cuda.empty_cache()
     free, _ = torch.cuda.mem_get_info()
-    grads_and_moments = 3 * 4 * sum(p.numel() for p in model.parameters() if p.requires_grad)
-    room = free - grads_and_moments - reserve_gib * 2**30 - 2 * per_layer
+    to_come = 4 * sum(p.numel() * (1 if p in opt.state else 3) for p in model.parameters() if p.requires_grad)  # gradients, moments
+    room = free - to_come - always - reserve_gib * 2**30
     return int(min(max(room // per_layer, 0), cfg.layers))
 
 
@@ -424,6 +442,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--store", choices=["auto", "resident", "stream"], default="auto")
     ap.add_argument("--slots", type=int, default=3, help="layers on the GPU at a time when streaming")
     ap.add_argument("--keep", type=int, default=-1, help="layers that hold their activations (-1: from the free memory)")
+    ap.add_argument("--autograd", action="store_true", help="backward pass by autograd instead of wmgen.c3.byhand (slower)")
     ap.add_argument("--reserve-gib", type=float, default=1.5)
     ap.add_argument("--workers", type=int, default=2, help="processes that decode videos")
     ap.add_argument("--save-minutes", type=float, default=25)
@@ -509,6 +528,7 @@ def main() -> None:
     lora = tw.LoraSet(tw.C3Config.from_json(args.snapshot / "transformer" / "config.json"), args.rank)
     model = wt.load_model(args.snapshot, height, width, device, store, lora, action_input, train_small=True,
                           slots=args.slots, cache_dir=args.out, joint=args.joint_prob > 0, view=args.view)
+    model.by_hand &= not args.autograd
     if args.init_adapter is not None:
         load_trainable(model, torch.load(args.init_adapter, map_location="cpu", weights_only=False)["ema"])
     g = groups(model)
@@ -527,8 +547,9 @@ def main() -> None:
         if planned is not None and seen >= planned:  # started once more by mistake: the learning rates would go up again
             raise SystemExit(f"this run has ended as planned at clip {planned}")
     tokens = 5 * (height // 32) * (width // 32) + tw.ACTION_STEPS
-    keep = args.keep if args.keep >= 0 else auto_keep(model, args.batch, tokens, args.reserve_gib)
+    keep = args.keep if args.keep >= 0 else auto_keep(model, opt, args.batch, tokens, args.reserve_gib)
     log({"gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu", "store": store, "keep": keep,
+         "by_hand": model.by_hand,
          "batch": args.batch, "accum": args.accum, "tokens": tokens, "windows": int(plan["windows"]),
          "datasets": len(plan["names"]), "from_clip": seen, "commit": args.commit,
          "trainable_m": {k: round(sum(p.numel() for _, p in g[k]) / 1e6, 2) for k in g}})

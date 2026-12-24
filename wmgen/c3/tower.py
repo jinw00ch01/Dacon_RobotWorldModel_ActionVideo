@@ -5,8 +5,9 @@ causally and never attends to video or action tokens, so for a fixed prompt its 
 computed once (build_text_cache); after that only the generation set is needed, 6.95B of Nano's 15.2B parameters.
 
 The layer weights either stay on the GPU (ResidentStore) or live in RAM and are copied ahead of use, a few layers at a
-time (StreamStore), which is how an 8GB card can train LoRA on the unquantised bf16 model. Training runs the layers by
-hand: forward without a graph, then backward layer by layer with recomputation, so the order of weight copies is known.
+time (StreamStore), which is how an 8GB card can train LoRA on the unquantised bf16 model. Training runs layer by layer:
+forward without a graph, then backward with recomputation, so the order of weight copies is known. The backward pass of a
+Nano layer is written out in wmgen.c3.byhand, which has to compute less again than autograd.
 
 Checked against diffusers' own forward pass in tests/test_c3_tower.py.
 """
@@ -24,6 +25,8 @@ import torch.nn.functional as F
 from diffusers.models.embeddings import get_timestep_embedding
 from diffusers.models.transformers.transformer_cosmos3 import Cosmos3VLTextRotaryEmbedding
 from diffusers.pipelines.cosmos.pipeline_cosmos3_omni import get_3d_mrope_ids_text_tokens, get_3d_mrope_ids_vae_tokens
+
+from wmgen.c3 import byhand
 
 ACTION_STEPS = 16
 FPS = 6.0  # frame rate of the training videos
@@ -321,6 +324,7 @@ class GenModel(nn.Module):
                  action_init: dict[str, torch.Tensor] | None = None, joint: bool = False):
         super().__init__()
         self.cfg, self.store, self.lora, self.dtype = cfg, store, lora, dtype
+        self.by_hand = cfg.act == "silu"  # wmgen.c3.byhand; False: the same with autograd
         self.text_len = text_len
         self.register_buffer("text_k", text["k"].to(dtype), persistent=False)
         self.register_buffer("text_v", text["v"].to(dtype), persistent=False)
@@ -401,8 +405,12 @@ class GenModel(nn.Module):
         x = rms_norm(x[:, -ACTION_STEPS:], self.s("norm_moe_gen.weight"), self.cfg.eps)
         return F.linear(x, self.act_out.weight.to(d), self.act_out.bias.to(d))
 
+    def parts(self, i: int, mats, cos, sin) -> tuple:
+        """What a layer needs besides its input."""
+        return mats, self.norms(i), self.lora, i, self.text_k[i][None], self.text_v[i][None], cos, sin
+
     def layer(self, i: int, x: torch.Tensor, mats, cos, sin) -> torch.Tensor:
-        return layer_forward(self.cfg, x, mats, self.norms(i), self.lora, i, self.text_k[i][None], self.text_v[i][None], cos, sin)
+        return layer_forward(self.cfg, x, *self.parts(i, mats, cos, sin))
 
     @torch.no_grad()
     def velocity(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, fps: float = FPS) -> torch.Tensor:
@@ -413,7 +421,8 @@ class GenModel(nn.Module):
         x = self.embed(xt, sigma, feats)
         self.store.plan(list(range(c.layers)))
         for i in range(c.layers):
-            x = self.layer(i, x, self.store.get(), cos, sin)
+            mats = self.store.get()
+            x = byhand.forward(c, x, *self.parts(i, mats, cos, sin))[0] if self.by_hand else self.layer(i, x, mats, cos, sin)
             self.store.done()
         return self.head(x, t, h, w)
 
@@ -421,8 +430,9 @@ class GenModel(nn.Module):
                       keep: int = 0, noisy: torch.Tensor | None = None) -> torch.Tensor:
         """Forward, loss_fn(velocity) -> scalar, and backward into every trainable parameter; returns the loss.
 
-        The first `keep` layers hold their graph from the forward pass (more memory, no recomputation). With `noisy`
-        (see embed) loss_fn gets the velocity of the actions as its second argument.
+        The first `keep` layers hold what the backward pass needs from the forward pass (more memory, no recomputation);
+        with autograd that is not possible in a StreamStore. With `noisy` (see embed) loss_fn gets the velocity of the
+        actions as its second argument.
         """
         c = self.cfg
         t, h, w = xt.shape[2], xt.shape[3] // c.patch, xt.shape[4] // c.patch
@@ -430,9 +440,14 @@ class GenModel(nn.Module):
         tokens = self.embed(xt, sigma, feats, noisy)
         order = list(range(c.layers))
         self.store.plan(order + order[::-1])
-        inputs, graphs = [], []
+        inputs, graphs = [], []  # by hand: the trace of every layer in the first, nothing in the second
         x = tokens.detach()
         for i in order:
+            if self.by_hand:
+                x, trace = byhand.forward(c, x, *self.parts(i, self.store.get(), cos, sin), keep=i < keep)
+                self.store.done()
+                inputs.append(trace)
+                continue
             xi = x.requires_grad_(i < keep)
             with torch.set_grad_enabled(i < keep):
                 y = self.layer(i, xi, self.store.get(), cos, sin)
@@ -440,12 +455,16 @@ class GenModel(nn.Module):
             inputs.append(xi)
             graphs.append(y if i < keep else None)
             x = y.detach()
-        last = x.requires_grad_(True)
+        last = x.detach().requires_grad_(True)
         loss = loss_fn(self.head(last, t, h, w), *([] if noisy is None else [self.action_head(last)]))
         loss.backward()
         grad = last.grad
         for i in order[::-1]:
             mats = self.store.get()
+            if self.by_hand:
+                grad = byhand.backward(c, grad, inputs.pop(), *self.parts(i, mats, cos, sin))
+                self.store.done()
+                continue
             xi, y = inputs.pop(), graphs.pop()
             if y is None:
                 xi = xi.detach().requires_grad_(True)

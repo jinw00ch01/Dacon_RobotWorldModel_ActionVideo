@@ -105,8 +105,10 @@ class TowerTest(unittest.TestCase):
                 self.assertLess(float((got["action"][i] - action.reshape(16, 8)).abs().max() / action.abs().max()), 1e-4)
 
     def test_layerwise_backward_equals_autograd(self):
-        for keep in (0, 2):
-            _, cfg, model, _, _ = build("nano", rank=4, train_small=True)
+        for kind, by_hand, keep in (("nano", True, 0), ("nano", True, 2), ("nano", False, 0), ("nano", False, 2), ("edge", False, 1)):
+            _, cfg, model, _, _ = build(kind, rank=4, train_small=True)
+            self.assertEqual(model.by_hand, kind == "nano")
+            model.by_hand = by_hand
             with torch.no_grad():
                 for p in model.lora.b.values():
                     p.normal_(0, 0.05)
