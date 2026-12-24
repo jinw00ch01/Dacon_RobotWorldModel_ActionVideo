@@ -1,15 +1,19 @@
-"""Independent check of one v5 stage before anyone uploads it (rule: docs/STATUS.md 23 and 25). Meant as a runner CPU job,
-since the gates end at night.
+"""Independent check of a weight candidate before anyone uploads it (rule: docs/STATUS.md 23, 25 and 26). Meant as a runner
+CPU job, since the gates end at night.
 
 1. Waits for the gate's verdict.json, then scores the same holdout videos on the CPU with our own code path
-   (tools/verify/score_arms.py, about 40 minutes) and applies the pre-registered rule again, written here from the text.
-2. Checks that the averaged model is the mean of the run's last checkpoints.
+   (tools/verify/score_arms.py, about 50 minutes) and applies the pre-registered rule again, written here from the text.
+2. Checks that the gate used the registered limits, that every set was generated with the registered settings, and that
+   the averaged model is the mean of the run's last checkpoints.
 3. If the gate passed, waits for the submission CSV and checks the eval videos, the generation settings and the CSV's
    format. The eval videos are never scored.
 
   python -m wm_ops job start --kind cpu --timeout 216000 --name verify-v5u-24k -- <py> tools/verify/verify_stage.py \
       --gate C:/Dacon/WM_Shared/v5_gates_24k --submission C:/Dacon/WM_Shared/submissions/sub8 --run v5u --step 24000
-Writes C:/Dacon/WM_Shared/verify_scores/<gate folder>.json after each part; exits non-zero if there is any problem.
+Another backbone (STATUS 26), judged by one checkpoint: --adapter <file> instead of --run and --step, --net-blowups, the
+registered settings that differ from v5's, such as --expect "size=[256, 320]" adapter_clips=64000, and --sweep <folder> to
+repeat the choice of the guidance.
+Writes C:/Dacon/WM_Shared/verify_scores/<gate folder, "/" as "_">.json after each part; exits non-zero on any problem.
 """
 import argparse, glob, hashlib, json, os, subprocess, sys, time
 
@@ -24,6 +28,10 @@ EVAL = os.path.join(REPO, "open", "data", "eval")
 EARLIER = os.path.join(SH, "submissions", "sub7")  # same pipeline, accepted by the board: reference for routing and CSV format
 BASE = os.path.join(SH, "submissions", "sub5")  # what the candidate has to beat
 IDMS = ("idm_v2", "idm_v1")
+PARTS = {"full": (FULL, "auto"), "shift": (SUB64, "keep"), "rel": (SUB64, "rel")}  # gate folder: scoring targets, --abs-mode
+RULE = {"ANCHOR_MARGIN": 0.003, "G1_MAX_DT": 0.005, "G1_MAX_VISUAL": 0.005, "G1_MAX_BLOWUPS": 4, "DINO_BLOWUP": 0.15,
+        "G2_MAX_DT": 0.005, "G3_MAX_DT": 0.02}  # copied from the text, not from wmgen.v5_gate
+SETTINGS = {"steps": 30, "guidance": 3.0, "seed": 0, "size": [240, 320]}
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
@@ -59,55 +67,82 @@ def score(prefix, holdout, arms, threads=3):
 
 
 def baselines():
-    """Submission 5's model on the clean windows (its five routed windows included) and 16k on the offset windows."""
-    clean, offset = {}, {}
+    """{part: {idm: table}}: submission 5's model on the clean windows (its five routed windows included), and 16k on the
+    offset windows and with every joint relative."""
+    out = {p: {} for p in PARTS}
     for m in IDMS:
-        clean[m] = table(os.path.join(SCORES, f"full192_v2long_s16000_g3_anchor_t20_{m}_cpu.csv"))
+        out["full"][m] = table(os.path.join(SCORES, f"full192_v2long_s16000_g3_anchor_t20_{m}_cpu.csv"))
         routed = table(os.path.join(SCORES, f"route5_auto_{m}_cpu.csv"))
-        clean[m].loc[routed.index] = routed
-        offset[m] = table(os.path.join(SCORES, f"d1_shift_16k_{m}_cpu.csv"))
-    return clean, offset
-
-
-def judge(clean, offset, base_clean, base_offset):
-    """The rule of STATUS 23. clean, offset: {("t20" | "raw", idm): table}; base_*: {idm: table}."""
-    gain = {m: float(clean["raw", m]["T"].mean() - clean["t20", m]["T"].mean()) for m in IDMS}
-    arm = "raw" if all(g < -0.003 for g in gain.values()) else "t20"
-    out = {"anchor": "none" if arm == "raw" else "t20", "raw_minus_t20_T": gain}
-    d1 = {m: clean[arm, m] - base_clean[m] for m in IDMS}
-    d2 = {m: offset[arm, m] - base_offset[m] for m in IDMS}
-    for name, d in (("clean", d1), ("offset", d2)):
-        out[name] = {m: {"n": int(d[m]["T"].notna().sum()), **{c: float(d[m][c].mean(skipna=False)) for c in d[m]}} for m in IDMS}
-    out["ruined_windows"] = int((d1["idm_v2"]["dino"] > 0.15).sum())
-    # not part of the rule: how much more than 16k the model loses when the joints are shifted (E of diagnostic D1)
-    out["extra_loss_under_offset"] = {m: float((d2[m]["T"] - d1[m]["T"].reindex(d2[m].index)).mean(skipna=False)) for m in IDMS}
-    c, o = out["clean"], out["offset"]
-    out["G1"] = (c["idm_v2"]["n"] == 192 and c["idm_v2"]["T"] <= 0.005 and c["idm_v1"]["T"] <= 0.005
-                 and c["idm_v2"]["visual"] <= 0.005 and out["ruined_windows"] <= 4)
-    out["G2"] = o["idm_v2"]["n"] == 64 and o["idm_v2"]["T"] <= 0.005
-    out["PASS"] = out["G1"] and out["G2"]
+        out["full"][m].loc[routed.index] = routed
+        for p in ("shift", "rel"):
+            out[p][m] = table(os.path.join(SCORES, f"d1_{p}_16k_{m}_cpu.csv"))
     return out
+
+
+def judge(sets, bases, net_blowups=False):
+    """The registered rule. sets: {part: {("t20" | "raw", idm): table}}, bases: {part: {idm: table}}; a missing part fails."""
+    gain = {m: float(sets["full"]["raw", m]["T"].mean() - sets["full"]["t20", m]["T"].mean()) for m in IDMS}
+    arm = "raw" if all(g < -RULE["ANCHOR_MARGIN"] for g in gain.values()) else "t20"
+    out = {"anchor": "none" if arm == "raw" else "t20", "raw_minus_t20_T": gain}
+    d = {p: {m: s[arm, m] - bases[p][m] for m in IDMS} for p, s in sets.items()}
+    for p in d:
+        out[p] = {m: {"n": int(x["T"].notna().sum()), **{c: float(x[c].mean(skipna=False)) for c in x}} for m, x in d[p].items()}
+    dino, limit = d["full"]["idm_v2"]["dino"], RULE["DINO_BLOWUP"]
+    out["ruined_windows"] = int((dino > limit).sum()) - (int((dino < -limit).sum()) if net_blowups else 0)
+    if "shift" in d:  # not part of the rule: how much more than 16k the model loses when the joints are shifted (E of D1)
+        extra = {m: d["shift"][m]["T"] - d["full"][m]["T"].reindex(d["shift"][m].index) for m in IDMS}
+        out["extra_loss_under_offset"] = {m: float(x.mean(skipna=False)) for m, x in extra.items()}
+    f = out["full"]
+    out["G1"] = (f["idm_v2"]["n"] == 192 and all(f[m]["T"] <= RULE["G1_MAX_DT"] for m in IDMS)
+                 and f["idm_v2"]["visual"] <= RULE["G1_MAX_VISUAL"] and out["ruined_windows"] <= RULE["G1_MAX_BLOWUPS"])
+    for g, p in (("G2", "shift"), ("G3", "rel")):
+        out[g] = p in d and out[p]["idm_v2"]["n"] == 64 and out[p]["idm_v2"]["T"] <= RULE[g + "_MAX_DT"]
+    out["PASS"] = out["G1"] and out["G2"] and out["G3"]
+    return out
+
+
+def choose_guidance(t):
+    """STATUS 26, {guidance: mean T}: the smallest guidance within 0.002 of the lowest T."""
+    return min(g for g, v in t.items() if v <= min(t.values()) + 0.002)
 
 
 def check_soup(soup, sources):
     """-> problems. The averaged adapter must equal the mean of its sources, tensor by tensor."""
     import torch
 
-    load = lambda p: torch.load(p, map_location="cpu", weights_only=False, mmap=True)
-    total = {}
+    def tensors(p):
+        s = torch.load(p, map_location="cpu", weights_only=False, mmap=True)
+        return {(part, k): v for part, d in s.items() if isinstance(d, dict) for k, v in d.items() if torch.is_tensor(v)}
+
+    total, ours = {}, tensors(soup)
     for p in sources:
-        s = load(p)
-        for part in ("lora", "embedder"):
-            for k, v in s[part].items():
-                total[part, k] = total.get((part, k), 0) + v.double()
-    s = load(soup)
-    if {(p, k) for p in ("lora", "embedder") for k in s[p]} != set(total):
-        return ["the averaged model and its checkpoints hold different tensors"]
-    err = max(float((s[p][k].double() - t / len(sources)).abs().max()) for (p, k), t in total.items())
+        for k, v in tensors(p).items():
+            total[k] = total.get(k, 0) + v.double()
+    if not total or set(ours) != set(total):
+        return [f"the averaged model holds {len(ours)} tensors, its checkpoints {len(total)}, or their names differ"]
+    err = max(float((ours[k].double() - t / len(sources)).abs().max()) for k, t in total.items())
     return [f"the averaged model differs from the mean of its checkpoints by up to {err:.2g}"] if err > 1e-5 else []
 
 
-def check_eval(sub, anchor, soup, steps):
+def read_json(*path):
+    with open(os.path.join(*path), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def same_file(a, b):
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def check_settings(folder, model, want):
+    """-> problems: what gen_stats.json says about the videos in folder against the registered settings."""
+    g = read_json(folder, "raw", "gen_stats.json")
+    bad = [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
+    if not same_file(g["adapter"], model):
+        bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
+    return bad
+
+
+def check_eval(sub, anchor, model, want):
     """-> (problems, facts) of the eval build."""
     from tools.verify.qa_sheet import check, cv2, read_video
 
@@ -127,13 +162,11 @@ def check_eval(sub, anchor, soup, steps):
     if wrong := [i for i, r in qa.items() if r["n_frames"] != 16 or r["frame0_psnr"] < 52]:  # 52.02 in every submission so far
         bad.append(f"{len(wrong)} videos without 16 frames or not starting from the input image, e.g. {wrong[:3]}")
 
-    g, old = (json.load(open(os.path.join(s, "raw", "gen_stats.json"))) for s in (sub, EARLIER))
-    want = {"adapter_step": steps, "steps": 30, "guidance": 3.0, "seed": 0, "abs_mode": "auto", "routed": old["routed"]}
-    bad += [f"generation setting {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
-    if os.path.basename(g["adapter"]) != os.path.basename(soup):
-        bad.append(f"videos come from {g['adapter']}, not {soup}")
+    last = ids[-read_json(sub, "raw", "gen_stats.json")["n"]:]  # a resumed run records only the clips it still had to make
+    routed = {i: j for i, j in read_json(EARLIER, "raw", "gen_stats.json")["routed"].items() if i in last}
+    bad += check_settings(sub, model, {**want, "abs_mode": "auto", "routed": routed})
     if anchor == "t20":
-        a, b = (json.load(open(os.path.join(s, "anchor_t20", "anchor.json")))["params"] for s in (sub, EARLIER))
+        a, b = (read_json(s, "anchor_t20", "anchor.json")["params"] for s in (sub, EARLIER))
         if a != b:
             bad.append(f"anchor settings {a}, expected {b}")
 
@@ -141,7 +174,8 @@ def check_eval(sub, anchor, soup, steps):
     if len(csvs) != 1:
         return bad + [f"{len(csvs)} CSV files in {sub}"], facts
     d, ref = pd.read_csv(csvs[0]), pd.read_csv(glob.glob(os.path.join(EARLIER, "submission*.csv"))[0])
-    raw = open(csvs[0], "rb").read()
+    with open(csvs[0], "rb") as f:
+        raw = f.read()
     facts.update(csv=csvs[0], bytes=len(raw), rows=len(d), sha256=hashlib.sha256(raw).hexdigest())
     keys = ["sample_id", "feature_component"]
     if list(d.columns) != list(ref.columns) or not d[keys].equals(ref[keys]):
@@ -160,16 +194,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gate", required=True)
     ap.add_argument("--submission", required=True)
-    ap.add_argument("--run", required=True, help="training run name under cosmos_ac/runs")
-    ap.add_argument("--step", type=int, required=True)
+    ap.add_argument("--run", help="training run under cosmos_ac/runs whose checkpoints are averaged")
+    ap.add_argument("--step", type=int, help="its last averaged checkpoint")
     ap.add_argument("--every", type=int, default=500)
     ap.add_argument("--n", type=int, default=4)
+    ap.add_argument("--adapter", help="instead of --run and --step: the one checkpoint that is judged")
+    ap.add_argument("--sweep", help="folder of the sub64 videos (g0 to g3) that chose the guidance")
+    ap.add_argument("--net-blowups", action="store_true", help="registered for this candidate, as in wmgen.v5_gate")
+    ap.add_argument("--expect", nargs="*", default=[], metavar="KEY=JSON", help=f"registered settings other than {SETTINGS}")
     args = ap.parse_args()
     sys.path.insert(0, REPO)
-    tag = os.path.basename(os.path.normpath(args.gate))
-    steps = [args.step - args.every * i for i in reversed(range(args.n))]
-    ac = os.path.join(SH, "cosmos_ac")
-    soup = os.path.join(ac, "soups", f"soup_mean_{args.run}_{steps[0]}-{steps[-1]}.pt")
+    tag = os.path.relpath(args.gate, SH).replace(os.sep, "_")
+    want = {**SETTINGS, **{k: json.loads(v) for k, v in (x.split("=", 1) for x in args.expect)}}
+    if args.adapter:
+        model, sources = args.adapter, []
+    else:
+        ac = os.path.join(SH, "cosmos_ac")
+        steps = want["adapter_step"] = [args.step - args.every * i for i in reversed(range(args.n))]
+        sources = [os.path.join(ac, "runs", args.run, f"adapter_{s:06d}.pt") for s in steps]
+        model = os.path.join(ac, "soups", f"soup_mean_{args.run}_{steps[0]}-{steps[-1]}.pt")
     report = {"gate": args.gate, "state": "waiting for the gate", "problems": []}
 
     def save(state):
@@ -178,23 +221,41 @@ def main():
             json.dump(report, f, indent=1)
         print(state, "| problems:", report["problems"], flush=True)
 
-    base_clean, base_offset = baselines()  # fail now, not at night, if one is missing
+    bases = baselines()  # fail now, not at night, if one is missing
     save("waiting for the gate")
     verdict = os.path.join(args.gate, "verdict.json")
     wait(lambda: os.path.exists(verdict))
     time.sleep(5)
-    lead = json.load(open(verdict))
-    used = json.load(open(os.path.join(args.gate, "run_args.json")))["soup"]
-    if os.path.basename(used) != os.path.basename(soup):
-        report["problems"].append(f"the gate judged {used}, expected {soup}")
-    report["problems"] += check_soup(soup, [os.path.join(ac, "runs", args.run, f"adapter_{s:06d}.pt") for s in steps])
-
-    dirs = lambda part: {"t20": os.path.join(args.gate, part, "anchor_t20", "videos"), "raw": os.path.join(args.gate, part, "raw", "videos")}
-    ours = judge(score(tag + "_full", FULL, dirs("full")), score(tag + "_shift", SUB64, dirs("shift")), base_clean, base_offset)
-    report["ours"] = ours
-    report["lead"] = {"anchor": lead["anchor_choice"]["anchor"], "G1": lead["G1"]["pass"], "G2": lead["G2"]["pass"], "PASS": lead["PASS"],
-                      **{f"{g}_dT": {m: lead[g][m]["dT"] for m in IDMS if m in lead[g]} for g in ("G1", "G2")}}
-    for k in ("anchor", "G1", "G2", "PASS"):
+    lead = read_json(verdict)
+    judged = read_json(args.gate, "run_args.json")["soup"]
+    if not same_file(judged, model):
+        report["problems"].append(f"the gate judged {judged}, expected {model}")
+    if sources:
+        report["problems"] += check_soup(model, sources)
+    rule = {**RULE, "net_blowups": args.net_blowups}
+    report["problems"] += [f"the gate used {k} {lead['thresholds'].get(k)}, registered {v}" for k, v in rule.items()
+                           if lead["thresholds"].get(k) != v]
+    if args.sweep:
+        folders = {g: os.path.join(args.sweep, f"g{g}") for g in range(4)}
+        for g, folder in folders.items():
+            report["problems"] += check_settings(folder, model, {**want, "guidance": g, "abs_mode": "auto"})
+        scores = score(f"{tag}_sweep", SUB64, {f"g{g}": os.path.join(f, "anchor_t20", "videos") for g, f in folders.items()})
+        report["T_by_guidance"] = {g: float(scores[f"g{g}", "idm_v2"]["T"].mean()) for g in folders}
+        want["guidance"] = choose_guidance(report["T_by_guidance"])
+    sets = {}
+    for part, (targets, abs_mode) in PARTS.items():
+        folder = os.path.join(args.gate, part)
+        if not os.path.isdir(folder):  # a gate started from older code
+            report["problems"].append(f"the gate has no {part} set")
+            continue
+        report["problems"] += check_settings(folder, model, {**want, "abs_mode": abs_mode})
+        arms = {"t20": os.path.join(folder, "anchor_t20", "videos"), "raw": os.path.join(folder, "raw", "videos")}
+        sets[part] = score(f"{tag}_{part}", targets, arms)
+    ours = report["ours"] = judge(sets, bases, args.net_blowups)
+    gates = ("G1", "G2", "G3")
+    report["lead"] = {"anchor": lead["anchor_choice"]["anchor"], **{g: lead.get(g, {}).get("pass") for g in gates}, "PASS": lead["PASS"],
+                      **{f"{g}_dT": {m: lead[g][m]["dT"] for m in IDMS if m in lead[g]} for g in gates if g in lead}}
+    for k in ("anchor", *gates, "PASS"):
         if ours[k] != report["lead"][k]:
             report["problems"].append(f"{k}: ours {ours[k]}, lead {report['lead'][k]}")
     if not lead["PASS"]:
@@ -206,7 +267,7 @@ def main():
     while os.path.getsize(csv) != size:  # still being written
         size = os.path.getsize(csv)
         time.sleep(30)
-    bad, report["eval"] = check_eval(args.submission, ours["anchor"], soup, steps)
+    bad, report["eval"] = check_eval(args.submission, ours["anchor"], model, want)
     report["problems"] += bad
     save("done")
     return 1 if report["problems"] else 0

@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -15,38 +16,68 @@ from wmgen import v5_gate
 class JudgeTest(unittest.TestCase):
     """The rule was written twice, in wmgen.v5_gate and in verify_stage; both must read the same scores the same way."""
 
-    def both(self, rng):
+    def both(self, rng, net_blowups):
         near = lambda s: {"dino": rng.normal(0, s), "r3d": rng.normal(0, s / 2), "action": rng.normal(0, s)}
         with tempfile.TemporaryDirectory() as tmp:
             d, ref = Path(tmp) / "v5", Path(tmp) / "ref"
             d.mkdir(), ref.mkdir()
-            clean, offset = near(0.012), near(0.012)
-            raw = {k: v + rng.normal(-0.004, 0.01) for k, v in clean.items()}
+            sets = {"full": near(0.01), "shift": near(0.012), "rel": near(0.04)}
+            sets["full"]["dino"] += np.repeat([0.2, -0.2, 0], [rng.integers(9), 9, 183])[-192:] if rng.random() < 0.5 else 0
+            raw = {k: v + rng.normal(-0.004, 0.01) for k, v in sets["full"].items()}
             for m in vs.IDMS:
-                scores(192).to_csv(ref / f"full_{m}.csv", index=False)
-                scores(64).to_csv(ref / f"shift_16k_{m}.csv", index=False)
-                for name, shift, n in (("full_v5", clean, 192), ("full_v5raw", raw, 192), ("shift_v5", offset, 64), ("shift_v5raw", offset, 64)):
-                    scores(n, **shift).to_csv(d / f"{name}_{m}.csv", index=False)
+                for part, shift in sets.items():
+                    n = 192 if part == "full" else 64
+                    scores(n).to_csv(ref / f"{part}_16k_{m}.csv", index=False)
+                    scores(n, **shift).to_csv(d / f"{part}_v5_{m}.csv", index=False)
+                    scores(n, **(raw if part == "full" else shift)).to_csv(d / f"{part}_v5raw_{m}.csv", index=False)
             get = lambda folder, name: {m: vs.table(folder / f"{name}_{m}.csv") for m in vs.IDMS}
-            arms = lambda a, b: {("t20", m): x for m, x in get(d, a).items()} | {("raw", m): x for m, x in get(d, b).items()}
-            ours = vs.judge(arms("full_v5", "full_v5raw"), arms("shift_v5", "shift_v5raw"), get(ref, "full"), get(ref, "shift_16k"))
-            with mock.patch.object(v5_gate, "baseline_full", lambda m: v5_gate.per_window(ref / f"full_{m}.csv")), \
+            arms = lambda p: {(a, m): x for a, sfx in (("t20", ""), ("raw", "raw")) for m, x in get(d, f"{p}_v5{sfx}").items()}
+            ours = vs.judge({p: arms(p) for p in sets}, {p: get(ref, f"{p}_16k") for p in sets}, net_blowups)
+            with mock.patch.object(v5_gate, "baseline_full", lambda m: v5_gate.per_window(ref / f"full_16k_{m}.csv")), \
                     mock.patch.object(v5_gate, "D1", ref), mock.patch("wmgen.c2_gate.BOOTSTRAP", 10):
-                lead = v5_gate.gate(d)
+                lead = v5_gate.gate(d, net_blowups)
             sfx = "raw" if ours["anchor"] == "none" else ""
             dT = lambda name, base: vs.table(d / f"{name}{sfx}_idm_v2.csv")["T"] - vs.table(ref / f"{base}_idm_v2.csv")["T"]
-            extra = (dT("shift_v5", "shift_16k") - dT("full_v5", "full")).mean()  # only the shifted windows are in both
+            extra = (dT("shift_v5", "shift_16k") - dT("full_v5", "full_16k")).mean()  # only the shifted windows are in both
             self.assertAlmostEqual(ours["extra_loss_under_offset"]["idm_v2"], extra)
         return ours, lead
 
     def test_two_implementations_agree(self):
         rng, seen = np.random.default_rng(0), set()
-        for _ in range(25):
-            ours, lead = self.both(rng)
-            a = (ours["anchor"], ours["G1"], ours["G2"], ours["PASS"])
-            self.assertEqual(a, (lead["anchor_choice"]["anchor"], lead["G1"]["pass"], lead["G2"]["pass"], lead["PASS"]))
+        for i in range(40):
+            ours, lead = self.both(rng, net_blowups=i % 2 == 1)
+            a = (ours["anchor"], *(ours[g] for g in ("G1", "G2", "G3")), ours["PASS"])
+            self.assertEqual(a, (lead["anchor_choice"]["anchor"], *(lead[g]["pass"] for g in ("G1", "G2", "G3")), lead["PASS"]))
+            self.assertEqual(ours["ruined_windows"], lead["G1"]["ruined_windows"])
             seen.add(a)
-        self.assertGreaterEqual(len(seen), 4)  # the random cases must cover passes, failures and both anchor choices
+        for values in zip(*seen):  # the random cases must show every part passing and failing, and both anchor choices
+            self.assertEqual(len(set(values)), 2)
+
+    def test_registered_limits_are_the_gates_limits(self):
+        self.assertEqual(vs.RULE, {k: getattr(v5_gate, k) for k in vs.RULE})
+
+    def test_a_missing_set_fails(self):
+        one = {(a, m): scores(192).set_index("sample_id").assign(T=0.2, visual=0.1).drop(columns="user") for a in ("t20", "raw") for m in vs.IDMS}
+        v = vs.judge({"full": one}, {"full": {m: one["t20", m] for m in vs.IDMS}})
+        self.assertEqual((v["G1"], v["G2"], v["G3"], v["PASS"]), (True, False, False, False))
+
+
+class SettingsTest(unittest.TestCase):
+    def test_guidance_rule(self):
+        self.assertEqual(vs.choose_guidance({0: 0.260, 1: 0.252, 2: 0.2445, 3: 0.2430}), 2)  # close to the best: the smaller one
+        self.assertEqual(vs.choose_guidance({0: 0.260, 1: 0.252, 2: 0.2451, 3: 0.2430}), 3)
+
+    def test_a_set_generated_another_way_is_found(self):
+        want = {**vs.SETTINGS, "adapter_step": [1, 2], "abs_mode": "rel"}
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "raw").mkdir()
+            write = lambda **kw: (Path(tmp) / "raw" / "gen_stats.json").write_text(json.dumps({**want, "adapter": "x/soup.pt", **kw}))
+            write()
+            self.assertEqual(vs.check_settings(tmp, os.path.join("x", "soup.pt"), want), [])
+            write(abs_mode="auto")  # the relative set must not have come from the normal pipeline
+            self.assertEqual(len(vs.check_settings(tmp, "x/soup.pt", want)), 1)
+            write(adapter="y/soup.pt")  # another run's checkpoint has the same file name
+            self.assertEqual(len(vs.check_settings(tmp, "x/soup.pt", want)), 1)
 
 
 class SoupTest(unittest.TestCase):
