@@ -27,11 +27,35 @@ from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
 from wmgen.c3.pose import ActionInput
 from wmgen.c3.train import load_trainable
+from wmgen.mirrored import looks_mirrored, turn_round
 from wmgen.offset_route import ENVELOPES, load_envelope, routed_joints
 from wmgen.video_io import NUM_FRAMES, write_mp4
 from wmscore import data as wdata
 
 LATENT_FRAMES = 1 + (cl.CLIP - 1) // tw.TEMPORAL
+MIRRORED_AT = 3.0  # threshold of wmgen.mirrored, chosen before any result (docs/STATUS.md 29)
+
+
+def read_commands(actions: np.ndarray, mode: str, action_input: ActionInput, trained: dict,
+                  env: dict | None = None) -> tuple[np.ndarray, np.ndarray | None, bool, bool]:
+    """(16, 6) commands of a clip -> commands, joints to read relative to their start, hide the release's ten numbers?,
+    turned? The order is that of docs/STATUS.md 29, for every use of a trained model:
+
+    1. A model whose training robots all count lift and elbow the same way (--fix-mirrored) gets the commands of a robot that
+       counts them backwards turned; wmgen.mirrored recognizes one by its commands.
+    2. auto: joints outside the range of the training robots are read relative to their start; rel: all joints.
+    3. A model that has learned to do without the ten numbers (--pose-dropout) does not get them if a joint that they need is
+       read relative.
+    keep judges nothing: the commands stay as they are, and since the zero points may then be wrong, such a model does not get
+    the ten numbers."""
+    can_hide = trained.get("pose_dropout", 0) > 0
+    if mode == "keep":
+        return actions, None, can_hide, False
+    turned = bool(trained.get("fix_mirrored")) and looks_mirrored(actions, MIRRORED_AT)
+    if turned:
+        actions = turn_round(actions)
+    rel = np.ones(actions.shape[-1], bool) if mode == "rel" else routed_joints(actions, env)
+    return actions, rel, can_hide and action_input.needs(rel), turned
 
 
 @dataclass
@@ -136,7 +160,7 @@ def main() -> None:
     ap.add_argument("--guidance", type=float, default=0.0)
     ap.add_argument("--abs-mode", choices=["keep", "auto", "rel"], default="keep",
                     help="keep: absolute reading as trained; auto: relative for joints outside the training envelope "
-                         "(wmgen.offset_route, sub5 rule); rel: relative for every joint")
+                         "(wmgen.offset_route, sub5 rule); rel: relative for every joint; see read_commands")
     ap.add_argument("--reader", type=Path, default=None, help="motion reader of wmgen.c3.reader")
     ap.add_argument("--reader-weight", type=float, default=0.0, help="strength of its gradient (0: it only chooses)")
     ap.add_argument("--reader-limit", type=float, default=0.5, help="largest push relative to the velocity")
@@ -158,27 +182,26 @@ def main() -> None:
     model, state, (height, width), action_input = load_adapted(snapshot, args.adapter, device, args.store, args.size,
                                                                (args.adapter or args.out).parent, untouched)
     shift = args.shift if args.shift is not None else float(state["args"]["shift"])
+    trained = state["args"]
     vae = wt.Vae(snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32)
-    env = load_envelope(ENVELOPES["sub5"]) if args.abs_mode == "auto" else None
+    env = load_envelope(ENVELOPES["turned" if trained.get("fix_mirrored") else "sub5"]) if args.abs_mode == "auto" else None
     steer = Steer(rd.load(args.reader, device), args.reader_weight, args.reader_limit, *args.reader_range) if args.reader else None
     std = torch.from_numpy(wdata.load_action_stats()[1]).float()
     paths = sorted((args.eval_root / "images").glob("*.png"))[: args.limit or None]
     todo = [p for p in paths if not (args.out / f"{p.stem}.mp4").exists()]
-    routed, t0 = {}, time.time()
+    routed, hidden, turned, t0 = {}, [], [], time.time()
     for i in range(0, len(todo), args.batch):
         chunk = todo[i : i + args.batch]
         images = [np.asarray(Image.open(p).convert("RGB")) for p in chunk]
         feats, want, notes = [], [], []
         for p in chunk:
             actions = np.load(args.eval_root / "actions" / f"{p.stem}.npy")
-            rel = None
-            if args.abs_mode == "rel":
-                rel = np.ones(actions.shape[-1], bool)
-            elif env is not None:
-                rel = routed_joints(actions, env)
-                if rel.any():
-                    routed[p.stem] = [int(j) for j in np.flatnonzero(rel)]
-            feats.append(action_input.features(actions, rel))
+            commands, rel, hide, turn = read_commands(actions, args.abs_mode, action_input, trained, env)
+            if env is not None and rel.any():
+                routed[p.stem] = [int(j) for j in np.flatnonzero(rel)]
+            hidden += [p.stem] * hide
+            turned += [p.stem] * turn
+            feats.append(action_input.features(commands, rel, hide))
             want.append(rd.relative_z(torch.from_numpy(actions)[None].float(), std)[0])
         videos = generate(model, vae, images, torch.stack(feats), height, width, args.steps, shift, args.guidance, args.seed,
                           steer, torch.stack(want), args.samples, notes)
@@ -189,6 +212,7 @@ def main() -> None:
                 f.writelines(json.dumps({"id": p.stem, "errors": [round(e, 4) for e in row]}) + "\n" for p, row in zip(chunk, notes))
     stats = {"adapter": str(args.adapter), "adapter_step": state["step"], "adapter_clips": state["seen"], "steps": args.steps,
              "shift": shift, "guidance": args.guidance, "seed": args.seed, "abs_mode": args.abs_mode, "routed": routed,
+             **({"turned": turned, "mirrored_at": MIRRORED_AT, "pose_hidden": hidden} if action_input.robot else {}),
              "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,
              **({"reader": str(args.reader), "reader_weight": args.reader_weight, "reader_limit": args.reader_limit,
                  "reader_range": args.reader_range, "samples": args.samples} if args.reader else {}),

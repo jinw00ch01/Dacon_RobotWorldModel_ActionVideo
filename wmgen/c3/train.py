@@ -32,7 +32,8 @@ from wmgen.c3 import clips as cl
 from wmgen.c3 import reader as rd
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
-from wmgen.c3.pose import ActionInput
+from wmgen.c3.pose import POSE_NUMBERS, ActionInput, turned_robots
+from wmgen.mirrored import turn_round
 from wmscore import data as wdata
 
 VAL_WINDOWS = wdata.REPO / "configs" / "splits" / "holdout_v1_val_windows.csv"
@@ -250,7 +251,8 @@ class Mirror:
 
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
-          "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "ema", "seed")
+          "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored",
+          "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -396,6 +398,11 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--action-dropout", type=float, default=0.1)
     ap.add_argument("--action-input", type=lambda s: str(ActionInput.parse(s)), default="joints",
                     help="joints, or pose:<robot>:<scaled|raw>:<roll offset|none> to start from what the release knows")
+    ap.add_argument("--pose-dropout", type=float, default=0.0,
+                    help="share of the clips in which the release's ten numbers of a pose input are hidden, so that the model also "
+                         "learns to follow the joint features alone (robots with another zero point)")
+    ap.add_argument("--fix-mirrored", action="store_true",
+                    help="read the training robots that count lift and elbow backwards (wmgen.mirrored) like the others")
     ap.add_argument("--view", choices=["third_person_view", "ego_view"], default=wt.VIEW, help="camera sentence of the prompt")
     ap.add_argument("--joint-prob", type=float, default=0.0,
                     help="share of clips whose actions are noised like the video and have to be predicted too")
@@ -507,6 +514,7 @@ def main() -> None:
     grid = wt.make_scheduler(30, args.shift).sigmas[:-1].float()
     latents = LatentLog(args.save_latents)
     rms = torch.tensor(FEATURE_RMS, device=device)
+    backwards = turned_robots(plan) if args.fix_mirrored else None
     start = saved = mark = time.time()
     mark_seen, waited, losses, bins, joint_losses, motion_losses, rows = seen, 0.0, [], {}, [], [], []
     before = seen  # clips seen at the last optimizer step
@@ -518,6 +526,9 @@ def main() -> None:
         x0 = vae.encode(frames) if encode else kept.get(clips).to(device, torch.float32)
         b = len(x0)
         used = torch.rand(b, device=device, generator=rng) >= args.action_dropout
+        recorded = actions  # as in the files
+        if backwards is not None and backwards[clips].any():
+            actions = torch.where(backwards[clips][:, None, None], turn_round(actions), actions)
         feats = action_input.features(actions).to(device) * used[:, None, None]
         sigma = wt.sample_sigma(b, device, args.shift, args.grid_prob, grid, rng)
         noise = torch.randn(x0.shape, device=device, generator=rng)
@@ -536,6 +547,8 @@ def main() -> None:
         if judge is not None:  # a clip whose actions were hidden cannot follow them
             drawn, want = judge.draw(x0.shape, rng, device), rd.relative_z(actions.float(), action_std).to(device)
             told = used if noisy is None else used & ~noisy
+        if args.pose_dropout and action_input.robot:  # the last draw, so that all others stay those of a run without it
+            feats[torch.rand(b, device=device, generator=rng) < args.pose_dropout, :, :POSE_NUMBERS] = 0
         errors = []
 
         def loss_fn(v: torch.Tensor, v_act: torch.Tensor | None = None) -> torch.Tensor:
@@ -554,7 +567,7 @@ def main() -> None:
         model.loss_backward(xt, sigma, feats, loss_fn, keep=keep, noisy=noisy)
         seen += b
         if encode:
-            latents.add(clips, x0, actions)
+            latents.add(clips, x0, recorded)
         for c, lvl, e in zip(clips.tolist(), sigma.tolist(), errors[0].tolist()):
             bins.setdefault(min(int(lvl * 4), 3), []).append(e)
             losses.append(e)

@@ -28,7 +28,8 @@ from wmscore.data import load_action_stats
 REPO = Path(__file__).resolve().parents[1]
 ENVELOPE_PATH = REPO / "configs" / "offset_envelope.json"
 ENVELOPE_S6_PATH = REPO / "configs" / "offset_envelope_s6.json"  # submission 6: shoulder_lift lower side at delta 0
-ENVELOPES = {"sub5": ENVELOPE_PATH, "s6": ENVELOPE_S6_PATH}
+ENVELOPE_TURNED_PATH = REPO / "configs" / "offset_envelope_turned.json"  # after wmgen.mirrored has corrected nine training robots
+ENVELOPES = {"sub5": ENVELOPE_PATH, "s6": ENVELOPE_S6_PATH, "turned": ENVELOPE_TURNED_PATH}
 DATASETS_CSV = Path(r"C:\Dacon\WM_Shared\data_index\datasets.csv")
 HOLDOUT = Path(r"C:\Dacon\WM_Shared\holdout_v1")
 DELTAS = (0.0, 0.25, 0.5, 0.75, 1.0)
