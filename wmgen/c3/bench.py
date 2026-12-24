@@ -46,8 +46,41 @@ def random_model(cfg: tw.C3Config, store_kind: str, rank: int, device, distinct:
     return tw.GenModel(cfg, store, small, text, text_len, 18, lora, train_small=True).to(device)
 
 
+def bench_vae(sizes: list[tuple[int, int]], batch: int, device) -> None:
+    """Seconds per 17-frame clip for the Wan2.2 VAE (random weights, the released architecture)."""
+    from diffusers import AutoencoderKLWan
+
+    vae = AutoencoderKLWan(base_dim=160, decoder_base_dim=256, z_dim=48, dim_mult=[1, 2, 4, 4], num_res_blocks=2,
+                           attn_scales=[], temperal_downsample=[False, True, True], is_residual=True, in_channels=12,
+                           out_channels=12, patch_size=2, scale_factor_spatial=16, scale_factor_temporal=4).to(device, torch.bfloat16).eval()
+    for h, w in sizes:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        x = torch.rand(batch, 3, 17, h, w, device=device, dtype=torch.bfloat16) * 2 - 1
+        out = {"vae": [h, w], "batch": batch}
+        try:
+            with torch.no_grad():
+                for name, fn, arg in (("encode", lambda v: vae.encode(v).latent_dist.mode(), x),
+                                      ("decode", lambda z: vae.decode(z, return_dict=False)[0],
+                                       torch.randn(batch, 48, 5, h // 16, w // 16, device=device, dtype=torch.bfloat16))):
+                    fn(arg)
+                    torch.cuda.synchronize()
+                    t0 = time.time()
+                    for _ in range(2):
+                        fn(arg)
+                    torch.cuda.synchronize()
+                    out[f"{name}_s_per_clip"] = round((time.time() - t0) / 2 / batch, 3)
+                    out[f"{name}_peak_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+                    torch.cuda.reset_peak_memory_stats()
+        except torch.cuda.OutOfMemoryError as e:
+            out["oom"] = str(e)[:120]
+        print(json.dumps(out), flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--vae", type=int, nargs="*", default=None, metavar="H W",
+                    help="time the Wan2.2 VAE instead, at these sizes (pairs of height and width)")
     ap.add_argument("--model", choices=sorted(PRESETS), default="nano")
     ap.add_argument("--size", type=int, nargs=2, default=(480, 640))
     ap.add_argument("--batch", type=int, nargs="+", default=[1])
@@ -60,6 +93,9 @@ def main() -> None:
     ap.add_argument("--no-pin", action="store_true", help="pageable RAM buffers through two pinned staging buffers")
     args = ap.parse_args()
     device = torch.device("cuda")
+    if args.vae is not None:
+        bench_vae(list(zip(args.vae[::2], args.vae[1::2])), args.batch[0], device)
+        return
     cfg = PRESETS[args.model]
     torch.cuda.reset_peak_memory_stats()
     t0 = time.time()
