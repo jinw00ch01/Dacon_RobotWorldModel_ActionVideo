@@ -1,0 +1,94 @@
+"""The registered N1 training as one GPU job (docs/STATUS.md 26): three short runs over the same first clips with different
+learning rates, the registered choice between them, and the chosen run continued to 64,000 clips. Resumable: finished
+steps are skipped and a stopped training continues where it was.
+
+python -m wmgen.c3.n1 --out C:/Dacon/WM_Shared/c3/runs/n1 --save-latents C:/Dacon/WM_Shared/c3/latents_256x320
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from tools.analysis.compare_runs import compare, last_validation
+
+CREATE_NO_WINDOW = 0x08000000
+COMMON = ["--batch", "4", "--workers", "1", "--seed", "0"]
+ARMS = {  # in the order of their learning rates; the warmup is 400 clips in each
+    "a": ["--accum", "2", "--lr", "1e-4", "--small-lr", "5e-5", "--action-lr", "3e-4", "--ema", "0.999", "--warmup", "50"],
+    "b": ["--accum", "1", "--lr", "2e-4", "--small-lr", "5e-5", "--action-lr", "6e-4", "--ema", "0.9995", "--warmup", "100"],
+    "c": ["--accum", "1", "--lr", "4e-4", "--small-lr", "5e-5", "--action-lr", "1.2e-3", "--ema", "0.9995", "--warmup", "100"],
+}
+COMPARED = (800, 1_600)  # the arms stop at the second number and are compared on the clips in between
+TOTAL, FINAL = 64_000, 16_000
+
+
+def call(args: list[str]) -> int:
+    cmd = [sys.executable, "-m", "wmgen.c3.train", *args]
+    print("running:", " ".join(cmd), flush=True)
+    return subprocess.call(cmd, creationflags=CREATE_NO_WINDOW, stdout=sys.stdout, stderr=sys.stderr)
+
+
+def last_row(folder: Path) -> dict:
+    log = folder / "log.jsonl"
+    return json.loads(log.read_text(encoding="utf-8").splitlines()[-1]) if log.exists() else {}
+
+
+def train(folder: Path, samples: int, flags: list[str]) -> bool:
+    """False if the run diverged. Any other failure stops the job, which can then be started again."""
+    row = last_row(folder)
+    if not (row.get("done") and row["clip"] >= samples or row.get("failed")):
+        code, row = call(["--out", str(folder), "--samples", str(samples), *COMMON, *flags]), last_row(folder)
+        if code and not row.get("failed"):
+            raise SystemExit(f"{folder.name} stopped with code {code}")
+    return not row.get("failed")
+
+
+def replaces(chosen: Path, other: Path) -> tuple[bool, dict]:
+    """The registered rule: the training error is lower by more than two standard errors of the paired difference, and the
+    validation error with the actions (mean over the noise levels) is lower too."""
+    pair = compare([chosen, other], *COMPARED)[1]
+    val = [last_validation(r)["act_mean"] for r in (chosen, other)]
+    better = pair["minus_first"] < -2 * pair["se"] and val[1] < val[0]
+    return better, {"against": chosen.name, **pair, "val": val, "replaces": better}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", type=Path, required=True, help="run folder; the short runs go to <out>_a, _b and _c")
+    ap.add_argument("--size", nargs=2, default=["256", "320"], metavar=("H", "W"))
+    ap.add_argument("--save-latents", type=Path, default=None)
+    args = ap.parse_args()
+    size = ["--size", *args.size]
+    keep = [] if args.save_latents is None else ["--save-latents", str(args.save_latents)]
+    note = args.out.with_name(args.out.name + "_choice.json")
+    if not note.exists():
+        folders = {arm: args.out.with_name(f"{args.out.name}_{arm}") for arm in ARMS}
+        steps, chosen = [], "a"
+        for arm, flags in ARMS.items():  # one after the other; every arm sees the same clips, so one of them writes the latents
+            ok = train(folders[arm], COMPARED[1], [*size, *flags, "--val-every", str(COMPARED[0]), *(keep if arm == "a" else [])])
+            if arm == "a" and not ok:
+                raise SystemExit("the first setting diverged")
+            if arm == "a":
+                continue
+            better, row = replaces(folders[chosen], folders[arm]) if ok else (False, {"run": folders[arm].name, "failed": True})
+            steps.append(row)
+            print(json.dumps(row), flush=True)
+            chosen = arm if better else chosen
+        note.write_text(json.dumps({"chosen": chosen, "flags": ARMS[chosen], "steps": steps}, indent=1), encoding="utf-8")
+    chosen = json.loads(note.read_text(encoding="utf-8"))["chosen"]
+    if not args.out.exists():  # the short run is the beginning of the long one
+        tmp = args.out.with_name(args.out.name + "_tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.copytree(args.out.with_name(f"{args.out.name}_{chosen}"), tmp)
+        tmp.rename(args.out)
+    print(f"continuing {chosen} to {TOTAL} clips", flush=True)
+    if not train(args.out, TOTAL, [*size, *ARMS[chosen], "--final-clips", str(FINAL), *keep]):
+        raise SystemExit("the long run diverged")
+
+
+if __name__ == "__main__":
+    main()

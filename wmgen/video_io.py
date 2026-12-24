@@ -31,6 +31,7 @@ def write_mp4(frames: np.ndarray, path: Path, fps: int = 6, crf: int = 0) -> Non
 
 def read_mp4(path: Path) -> np.ndarray:
     """Decode every frame the same way the submission kit does (PyAV, rgb24)."""
+    av.logging.set_level(None)  # codec messages can hang the process once torchvision is loaded, see wmscore.data
     with av.open(str(path)) as container:
         frames = [f.to_ndarray(format="rgb24") for f in container.decode(container.streams.video[0])]
     return np.stack(frames, axis=0)
