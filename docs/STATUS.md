@@ -177,7 +177,7 @@
    - 실행 순서와 명령 (가중치 약 32GB 는 JINWOO 의 허락을 받고 나서 받는다. `$SH` = `C:\Dacon\WM_Shared`):
      1. `python -m wmgen.fetch nvidia/Cosmos3-Nano --revision 2cb71cf6eccc2a8146b1fe1de958835cdb6266d1 --include "transformer/*" "vae/*" "text_tokenizer/*" model_index.json`
      2. VAE 왕복: `python tools/analysis/vae_floor.py --holdout $SH/holdout_v1_sub64 --vae cosmos3 --sizes 256x320 288x384 480x640` (GPU 작업)
-     3. 학습: `python -m wmgen.c3.train --out $SH/c3/runs/n1` (GPU 작업, `wmgen.when_on_ac` 로 감싼다. 끊겨도 같은 명령으로 이어진다). 첫 검증 줄(1 스텝)에서 sigma 0.6 의 오차가 0.5 를 넘으면 불러오기가 잘못된 것이므로 멈추고 고친다.
+     3. 학습: `python -m wmgen.c3.train --out $SH/c3/runs/n1` (GPU 작업, `wmgen.when_on_ac` 로 감싼다. 끊겨도 같은 명령으로 이어진다). 첫 검증 줄(1 스텝)에서 sigma 0.6 의 오차가 1 을 넘으면 (가중치를 못 읽은 모델은 2 안팎) 불러오기가 잘못된 것이므로 멈추고 고친다.
      4. guidance 고르기, 판정, 통과하면 CSV: `python -m wmgen.c3.stage --adapter $SH/c3/runs/n1/adapter_0064000.pt --out $SH/c3_gates/n1 --submission $SH/submissions/c3_n1`
    - 예상: 제출 5 를 이길 확률 약 60%. 공개 팀의 학습량(약 27만 창)보다 적고 해상도도 낮아서 첫 점수는 0.16~0.20 으로 본다.
    - 규칙 확인: 학습 데이터, 증강, 손실, 해상도는 학습 영상, 학습 홀드아웃, 공개된 해법의 설정에서 온 이유로만 정했다. eval 입력은 추론에만 쓰고, 제출킷 출력은 쓰지 않는다.
