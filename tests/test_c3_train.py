@@ -158,6 +158,25 @@ class TrainAndGenerateTest(unittest.TestCase):
         a, b = (torch.load(d / "resume.pt", weights_only=False) for d in (here, self.root / "second"))
         self.assertEqual((a["step"], b["step"], b["fresh_at"]), (6, 8, 6))
 
+    def test_a_session_ends_with_falling_learning_rates(self):
+        """The end is fixed once, when the time left is that of the final clips."""
+        end = lambda seconds, seen=1_000, last=400_000: train.session_end(seen, last, seconds, 0.5, 16_000, 8)
+        self.assertEqual(end(36_000), 400_000)  # ten hours: too early to say
+        self.assertEqual(end(8_400), 1_000 + 15_960)  # 16,800 clips of time, a twentieth to spare
+        self.assertEqual(end(8_401, seen=1_004), 16_960)  # whole optimizer steps
+        self.assertEqual(end(8_400, last=10_000), 10_000)  # the run ends before the session
+        self.assertEqual(end(0), 1_000)
+        with self.assertRaisesRegex(SystemExit, "needs --final-clips and --max-hours"):
+            self.train(self.root / "run", 40, "--finish-in-session", "--final-clips", "8")
+        asked = []
+        with mock.patch.object(train, "session_end", lambda seen, last, *a: asked.append((seen, last, *a[2:])) or 12):
+            log = self.train(self.root / "run", 40, "--finish-in-session", "--final-clips", "16", "--max-hours", "1")
+        self.assertEqual(asked, [(4, 40, 16, 4)])  # once
+        self.assertEqual([r["ends_at"] for r in log if "ends_at" in r], [12])
+        self.assertEqual([r["lr_scale"] for r in log if "lr_scale" in r], [1.0, 0.325])  # 4 of 16 clips left after the second step
+        self.assertEqual((log[-1]["done"], log[-1]["clip"]), (True, 12))
+        self.assertTrue((self.root / "run" / "adapter_0000012.pt").exists())
+
     def test_a_reader_of_the_old_file_does_not_stop_the_training(self):
         path, tries = self.root / "state.pt", []
         replace = Path.replace
@@ -179,8 +198,8 @@ class TrainAndGenerateTest(unittest.TestCase):
             compile(re.sub(r"(?m)^( *)!.*$", r"\1pass", "".join(cell["source"])), "cell", "exec")
         lines = [line for line in text.splitlines() if "wmgen.c3.train" in line or "python -m $PROGRAM" in line]
         self.assertEqual(len(lines), 2)
-        used = {w.strip("\"'") for line in lines for w in line.split() if w.startswith("--")}
-        self.assertLessEqual({"--shared", "--mirror", "--out", "--samples", "--max-hours"}, used)
+        used = {w.strip("\"'") for line in (*lines, *re.findall(r"END = .*", text)) for w in line.split() if w.startswith(("--", "'--"))}
+        self.assertLessEqual({"--shared", "--mirror", "--out", "--samples", "--max-hours", "--finish-in-session"}, used)
         self.assertLessEqual(used - {"--shared"}, {o for a in train.parser()._actions for o in a.option_strings})
 
     def test_recipe_flags(self):
