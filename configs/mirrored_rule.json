@@ -1,0 +1,105 @@
+{
+ "coef": [
+  0.997243,
+  -2.46767,
+  0.633258,
+  -0.382438,
+  5.84015,
+  0.751604,
+  -2.22569,
+  -0.772881,
+  -1.18979,
+  -1.13778,
+  0.239659,
+  -0.0952119,
+  0.729232,
+  0.409719,
+  -2.22281,
+  2.80135,
+  -2.43475,
+  2.72716
+ ],
+ "threshold": 6.0,
+ "max_wrong": 0.001,
+ "split": "holdout_v1",
+ "windows": 23200,
+ "ordinary_datasets": 107,
+ "mirrored_datasets": [
+  "paszea/so100_lego_2cam",
+  "sihyun77/mond_1",
+  "sihyun77/sihyun_3_17_2",
+  "sihyun77/sihyun_3_17_5",
+  "sihyun77/sihyun_main_2",
+  "sihyun77/sihyun_main_3",
+  "sihyun77/suho_3_17_1",
+  "sihyun77/suho_3_17_3",
+  "sihyun77/suho_main_2"
+ ],
+ "uploader_left_out": [
+  {
+   "threshold": 0.0,
+   "mirrored_found": 0.9744,
+   "ordinary_turned_round_found": 0.9531,
+   "ordinary_wrongly_flagged": 0.04687
+  },
+  {
+   "threshold": 1.0,
+   "mirrored_found": 0.9317,
+   "ordinary_turned_round_found": 0.8703,
+   "ordinary_wrongly_flagged": 0.01636
+  },
+  {
+   "threshold": 2.0,
+   "mirrored_found": 0.895,
+   "ordinary_turned_round_found": 0.7966,
+   "ordinary_wrongly_flagged": 0.00668
+  },
+  {
+   "threshold": 3.0,
+   "mirrored_found": 0.8739,
+   "ordinary_turned_round_found": 0.7224,
+   "ordinary_wrongly_flagged": 0.00327
+  },
+  {
+   "threshold": 4.0,
+   "mirrored_found": 0.8572,
+   "ordinary_turned_round_found": 0.6475,
+   "ordinary_wrongly_flagged": 0.00201
+  },
+  {
+   "threshold": 5.0,
+   "mirrored_found": 0.84,
+   "ordinary_turned_round_found": 0.5746,
+   "ordinary_wrongly_flagged": 0.00121
+  },
+  {
+   "threshold": 6.0,
+   "mirrored_found": 0.8222,
+   "ordinary_turned_round_found": 0.4993,
+   "ordinary_wrongly_flagged": 0.00056
+  },
+  {
+   "threshold": 7.0,
+   "mirrored_found": 0.8011,
+   "ordinary_turned_round_found": 0.4271,
+   "ordinary_wrongly_flagged": 9e-05
+  },
+  {
+   "threshold": 8.0,
+   "mirrored_found": 0.7822,
+   "ordinary_turned_round_found": 0.3603,
+   "ordinary_wrongly_flagged": 5e-05
+  }
+ ],
+ "mirrored_found_by_dataset": {
+  "paszea/so100_lego_2cam": 0.025,
+  "sihyun77/mond_1": 0.995,
+  "sihyun77/sihyun_3_17_2": 1.0,
+  "sihyun77/sihyun_3_17_5": 1.0,
+  "sihyun77/sihyun_main_2": 0.97,
+  "sihyun77/sihyun_main_3": 0.75,
+  "sihyun77/suho_3_17_1": 0.885,
+  "sihyun77/suho_3_17_3": 0.99,
+  "sihyun77/suho_main_2": 0.785
+ }
+}
