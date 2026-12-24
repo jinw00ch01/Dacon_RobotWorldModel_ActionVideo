@@ -174,6 +174,11 @@
    - v5 를 멈출 때: 대기 중인 세 작업(`bfeecd4ea867`, `47d97dcca04a`, `19785ad596cd`)을 먼저 취소하고, 체크포인트가 저장된 직후 학습을 멈춘다. 다시 띄울 때 판정 작업은 G3 이 들어간 코드로 띄운다. v5 를 L4 로 옮기면 Ultra 대기열에는 v5 학습을 남기지 않는다.
    - 행동 입력의 근거 (학습 데이터와 백본 문서만): 첫 프레임이 팔의 시작 자세를 보여 주므로 움직임은 첫 스텝 대비 상대값으로 주고, 절대값은 보조로만 준다. 학습 데이터셋끼리 영점이 달라서 관절별 분산의 20~57% 가 데이터셋 평균 자세의 차이로 설명된다. 상대값은 16스텝 창 안의 중앙값 움직임이 관절별 10~38도로 신호가 충분하다. Cosmos3 의 행동 입력도 첫 상태 대비 변화량을 쓴다. fps 6 은 학습 영상의 실제 값이다.
    - 실측 (Ultra, 임의 가중치, `wmgen/c3/bench.py`): 256x320 배치 4 에서 클립당 학습 0.89초와 인코딩 0.28초, 최대 5.1GB. 층 가중치는 RAM 에서 흘려보내므로 양자화가 없다. 학습 영상 읽기는 프로세스 하나로 클립당 0.075초. eval 216클립은 30스텝에 guidance 를 쓰면 약 1시간이고, RTX PRO 6000 에서는 1시간 안에 충분히 든다.
+   - 실행 순서와 명령 (가중치 약 32GB 는 JINWOO 의 허락을 받고 나서 받는다. `$SH` = `C:\Dacon\WM_Shared`):
+     1. `python -m wmgen.fetch nvidia/Cosmos3-Nano --revision 2cb71cf6eccc2a8146b1fe1de958835cdb6266d1 --include "transformer/*" "vae/*" "text_tokenizer/*" model_index.json`
+     2. VAE 왕복: `python tools/analysis/vae_floor.py --holdout $SH/holdout_v1_sub64 --vae cosmos3 --sizes 256x320 288x384 480x640` (GPU 작업)
+     3. 학습: `python -m wmgen.c3.train --out $SH/c3/runs/n1` (GPU 작업, `wmgen.when_on_ac` 로 감싼다. 끊겨도 같은 명령으로 이어진다). 첫 검증 줄(1 스텝)에서 sigma 0.6 의 오차가 0.5 를 넘으면 불러오기가 잘못된 것이므로 멈추고 고친다.
+     4. guidance 고르기, 판정, 통과하면 CSV: `python -m wmgen.c3.stage --adapter $SH/c3/runs/n1/adapter_0064000.pt --out $SH/c3_gates/n1 --submission $SH/submissions/c3_n1`
    - 예상: 제출 5 를 이길 확률 약 60%. 공개 팀의 학습량(약 27만 창)보다 적고 해상도도 낮아서 첫 점수는 0.16~0.20 으로 본다.
    - 규칙 확인: 학습 데이터, 증강, 손실, 해상도는 학습 영상, 학습 홀드아웃, 공개된 해법의 설정에서 온 이유로만 정했다. eval 입력은 추론에만 쓰고, 제출킷 출력은 쓰지 않는다.
 

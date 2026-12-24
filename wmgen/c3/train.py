@@ -408,9 +408,12 @@ def main() -> None:
         opt.zero_grad(set_to_none=True)
         ema.update(step)
         if step % 50 == 0 or step <= 2:
+            pace = (time.time() - mark) / (seen - mark_seen)
+            left = args.max_hours * 3600 - (time.time() - start) if args.max_hours else math.inf  # seconds of this session
             log({"step": step, "clip": seen, "loss": round(float(np.mean(losses)), 4), "grad": round(norm, 3),
                  "by_sigma": [round(float(np.mean(bins[k])), 3) if k in bins else None for k in range(4)],
-                 "s_per_clip": round((time.time() - mark) / (seen - mark_seen), 3),
+                 "s_per_clip": round(pace, 3), "hours_to_go": round((args.samples - seen) * pace / 3600, 1),
+                 "session_reaches": int(min(args.samples, seen + max(left, 0) / pace)),
                  "wait_share": round(waited / (time.time() - mark), 2),
                  "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device.type == "cuda" else 0})
             losses, bins, waited, mark, mark_seen = [], {}, 0.0, time.time(), seen
