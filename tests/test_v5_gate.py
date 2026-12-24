@@ -7,6 +7,7 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
+import torch
 
 from wmgen import gen_cosmos_ac, v5_gate, v5_run
 from wmgen.c3 import gen as c3_gen
@@ -27,10 +28,10 @@ def scores(n: int, **shift: float) -> pd.DataFrame:
 class V5GateTest(unittest.TestCase):
     """The gate decides without a person whether the eval videos are generated, so a broken model must not get through."""
 
-    def judge(self, clean=None, offset=None, rel=None, raw=None, edit=None, net_blowups=False) -> dict:
+    def judge(self, clean=None, offset=None, rel=None, raw=None, edit=None, net_blowups=False, newer=None, true_angles=False) -> dict:
         """clean, offset, rel: term shifts of v5 against 16k on the 192 clean windows, the 64 offset windows and the 64
         windows read relatively (False: not scored); raw: what leaving out the anchor adds to clean (default: a little
-        worse)."""
+        worse); newer: what the newer way of counting adds to the model's own clean windows."""
         clean = clean or {}
         raw = {k: clean.get(k, 0) + (raw or {"dino": 0.01}).get(k, 0) for k in ("dino", "r3d", "action")}
         with tempfile.TemporaryDirectory() as tmp:
@@ -44,11 +45,16 @@ class V5GateTest(unittest.TestCase):
                     scores(64).to_csv(ref / f"{part}_16k_{idm}.csv", index=False)
                     for sfx in ("", "raw") if shift is not False else ():
                         scores(64, **(shift or {})).to_csv(d / f"{part}_v5{sfx}_{idm}.csv", index=False)
+                for sfx, own in (("", clean), ("raw", raw)) if true_angles and newer is not False else ():
+                    t = scores(192, **own).iloc[::3]
+                    for k, v in (newer or {}).items():
+                        t[k] += v
+                    t.to_csv(d / f"newer_v5{sfx}_{idm}.csv", index=False)
             if edit:
                 edit(d)
             with mock.patch.object(v5_gate, "baseline_full", lambda idm: v5_gate.per_window(ref / f"full_{idm}.csv")), \
                     mock.patch.object(v5_gate, "D1", ref):
-                return v5_gate.gate(d, net_blowups)
+                return v5_gate.gate(d, net_blowups, true_angles)
 
     def test_equal_model_passes_with_the_anchor(self):
         v = self.judge()
@@ -96,6 +102,22 @@ class V5GateTest(unittest.TestCase):
         self.assertFalse(v["PASS"])
         self.assertFalse(self.judge(offset=False)["PASS"])
 
+    def test_a_model_that_needs_true_angles(self):
+        """Judged on the clean windows and on the ones written in the newer way; the two others are only reported."""
+        v = self.judge(true_angles=True, offset={"action": 0.3}, rel={"action": 0.3})
+        self.assertTrue(v["PASS"])
+        self.assertAlmostEqual(v["not_judged"]["offset_set"]["idm_v2"]["dT"], 0.12)
+        self.assertAlmostEqual(v["not_judged"]["relative_route"]["idm_v2"]["dT"], 0.12)
+        self.assertNotIn("G3", v)
+        self.assertEqual((v["G2"]["idm_v2"]["n"], v["G2"]["idm_v2"]["dT"]), (64, 0))
+        better = {"dino": -0.1}  # the newer set is compared with the model itself, not with 16k
+        self.assertTrue(self.judge(true_angles=True, clean=better, newer={"action": 0.012})["PASS"])  # dT +0.0048
+        self.assertFalse(self.judge(true_angles=True, clean=better, newer={"action": 0.013})["PASS"])  # dT +0.0052
+        self.assertFalse(self.judge(true_angles=True, clean={"action": 0.015})["PASS"])
+        for missing in ("newer", "offset", "rel"):
+            self.assertFalse(self.judge(true_angles=True, **{missing: False})["PASS"], missing)
+        self.assertEqual(self.judge(true_angles=True, raw={"dino": -0.02})["G2"]["idm_v2"]["dT"], 0)  # without the anchor on both sides
+
     def test_missing_windows_or_nan_fail(self):
         def drop(d):
             for idm in v5_gate.IDMS:
@@ -121,7 +143,8 @@ class V5RunPipelineTest(unittest.TestCase):
         """-> [(module, {option: last value}, name of the input or target folder)] of one run with every step faked."""
         with tempfile.TemporaryDirectory() as tmp:
             tmp, seen = Path(tmp), []
-            at = {p: tmp / name for p, name in ((v5_run.FULL, "clean192"), (v5_run.SUB64, "clean64"), (v5_run.SIM, "offset64"), (v5_run.EVAL, "eval"))}
+            at = {p: tmp / name for p, name in ((v5_run.FULL, "clean192"), (v5_run.SUB64, "clean64"), (v5_run.SIM, "offset64"),
+                                                (v5_run.NEWER, "newer64"), (v5_run.EVAL, "eval"))}
             for p in at.values():
                 (p / "images").mkdir(parents=True)
                 (p / "images" / "a.png").write_bytes(b"")
@@ -135,8 +158,8 @@ class V5RunPipelineTest(unittest.TestCase):
 
             argv = ["v5_run", "--soup", str(tmp / "soup_x.pt"), "--gen-flags", "--guidance 3 --abs-mode auto", "--out", str(tmp / "gate"),
                     "--submission", str(tmp / "sub"), *extra]
-            parts = tuple((part, at[root], at[targets], mode) for part, root, targets, mode in v5_run.PARTS)
-            with mock.patch.multiple(v5_run, PARTS=parts, EVAL=at[v5_run.EVAL], run=run), mock.patch.object(sys, "argv", argv):
+            parts, more = (tuple((part, at[root], at[targets], mode) for part, root, targets, mode in p) for p in (v5_run.PARTS, v5_run.TRUE_ANGLES))
+            with mock.patch.multiple(v5_run, PARTS=parts, TRUE_ANGLES=more, EVAL=at[v5_run.EVAL], run=run), mock.patch.object(sys, "argv", argv):
                 v5_run.main()
             return seen
 
@@ -159,24 +182,35 @@ class V5RunPipelineTest(unittest.TestCase):
         self.assertNotIn("wmgen.gen_cosmos_ac", [module for module, *_ in seen])
         self.assertIn("--net-blowups", next(o for module, o, _ in seen if module == "wmgen.v5_gate"))
 
-    def test_the_cosmos3_job_hands_over_options_this_script_knows(self):
-        """wmgen.c3.stage gets here after an hour of guidance clips, so a renamed option would cost a night."""
+    def hand_over(self, **trained) -> list[tuple]:
+        """What this script does when wmgen.c3.stage calls it for an adapter with these training options. The stage gets there
+        after an hour of guidance clips, so a renamed option would cost a night."""
         handed = []
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "n1_guidance").mkdir()
-            (tmp / "a.pt").touch()
+            torch.save({"args": trained}, tmp / "a.pt")
             argv = ["stage", "--adapter", str(tmp / "a.pt"), "--out", str(tmp / "n1"), "--submission", str(tmp / "sub")]
             with mock.patch.multiple(stage, sweep=lambda *_: {0: 0.26, 1: 0.25, 2: 0.24, 3: 0.25}, run=lambda *cmd: handed.append(cmd)), \
                     mock.patch.object(sys, "argv", argv):
                 stage.main()
         ((module, *cmd),) = handed
         self.assertEqual(module, "wmgen.v5_run")
-        opts = dict(zip(cmd[::2], cmd[1::2]))
-        seen = self.calls(True, *(x for k, v in opts.items() if k not in ("--soup", "--out", "--submission") for x in (k, v)))
-        made = [(folder, o["--abs-mode"], o["--guidance"], o["--steps"]) for module, o, folder in seen if module == "wmgen.c3.gen"]
-        self.assertEqual(made, [("clean192", "auto", "2", "30"), ("offset64", "keep", "2", "30"), ("clean64", "rel", "2", "30"), ("eval", "auto", "2", "30")])
-        self.assertIn("--net-blowups", next(o for module, o, _ in seen if module == "wmgen.v5_gate"))
+        for own in ("--soup", "--out", "--submission"):
+            del cmd[cmd.index(own):cmd.index(own) + 2]
+        return self.calls(True, *cmd)
+
+    def test_the_cosmos3_job_and_this_script_fit_together(self):
+        plain = [("clean192", "auto", "2", "30"), ("offset64", "keep", "2", "30"), ("clean64", "rel", "2", "30")]
+        for trained, more in (({}, []), ({"action_input": "joints"}, []), ({"action_input": "pose:x:scaled:-90"}, [("newer64", "auto", "2", "30")])):
+            seen = self.hand_over(**trained)
+            made = [(folder, o["--abs-mode"], o["--guidance"], o["--steps"]) for module, o, folder in seen if module == "wmgen.c3.gen"]
+            self.assertEqual(made, [*plain, *more, ("eval", "auto", "2", "30")])
+            gate = next(o for module, o, _ in seen if module == "wmgen.v5_gate")
+            self.assertIn("--net-blowups", gate)
+            self.assertEqual("--true-angles" in gate, bool(more))
+            if more:  # against the true clips, which the original commands describe
+                self.assertEqual([folder for module, o, folder in seen if module == "wmscore.score" and "newer_v5" in o["--out"]], ["clean64"] * 4)
 
     def test_both_generators_take_the_flags(self):
         argv = ["gen", "--adapter", "a.pt", "--eval-root", "x", "--out", "y", "--guidance", "2", "--steps", "30", "--seed", "0",

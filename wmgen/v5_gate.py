@@ -19,6 +19,12 @@ G3, the relative route: clean holdout_v1_sub64 with every joint read relatively,
     clean windows do, so G1 cannot see it break. The limit is loose: it looks for breakage only.
 PASS = G1, G2 and G3. Also reported: per-uploader dT, the components, the window and uploader-cluster CIs.
 
+--true-angles, for a model that also gets the gripper's path, which only follows from true joint angles (docs/STATUS.md 31):
+the offset set and the relative route take the zero points away, so both are generated and reported but not judged. G2 is
+instead holdout_v1_sub64_newdegrees, the 64 windows with their commands written the way newer LeRobot versions count, which
+the pipeline has to recognize and rewrite: mean dT(idm_v2) <= G2_MAX_DT against the model's own videos of the same windows.
+PASS = G1 and this G2, with the two other sets complete.
+
 python -m wmgen.v5_gate --dir C:/Dacon/WM_Shared/v5_gates
 """
 from __future__ import annotations
@@ -59,15 +65,15 @@ def anchor_choice(d: Path) -> dict:
             "T": {f"{'raw' if a else 't20'}_{idm}": v for (a, idm), v in t.items()}}
 
 
-def side_set(d: Path, name: str, reference: str, max_dt: float) -> dict:
-    """G2 and G3: 64 windows against the 16k model on the same inputs."""
+def side_set(d: Path, name: str, reference: Path, max_dt: float) -> dict:
+    """G2 and G3: 64 windows against the reference scores, by default the 16k model's on the same inputs."""
     if not all((d / f"{name}_{idm}.csv").exists() for idm in IDMS):
         return {"pass": False, "note": "not run"}
-    g = {idm: summary(diff(per_window(d / f"{name}_{idm}.csv"), per_window(D1 / f"{reference}_{idm}.csv"))) for idm in IDMS}
+    g = {idm: summary(diff(per_window(d / f"{name}_{idm}.csv"), per_window(reference.with_name(f"{reference.name}_{idm}.csv")))) for idm in IDMS}
     return {**g, "pass": bool(g["idm_v2"]["n"] == 64 and g["idm_v2"]["dT"] <= max_dt)}
 
 
-def gate(d: Path, net_blowups: bool = False) -> dict:
+def gate(d: Path, net_blowups: bool = False, true_angles: bool = False) -> dict:
     choice = anchor_choice(d)
     sfx = choice["suffix"]
     g1 = {idm: summary(diff(per_window(d / f"full_v5{sfx}_{idm}.csv"), baseline_full(idm))) for idm in IDMS}
@@ -75,11 +81,17 @@ def gate(d: Path, net_blowups: bool = False) -> dict:
     G1 = {**g1, "ruined_windows": ruined,
           "pass": bool(g1["idm_v2"]["n"] == 192 and g1["idm_v2"]["dT"] <= G1_MAX_DT and g1["idm_v1"]["dT"] <= G1_MAX_DT
                        and g1["idm_v2"]["d_visual"] <= G1_MAX_VISUAL and ruined <= G1_MAX_BLOWUPS)}
-    G2 = side_set(d, f"shift_v5{sfx}", "shift_16k", G2_MAX_DT)
-    G3 = side_set(d, f"rel_v5{sfx}", "rel_16k", G3_MAX_DT)
+    shift = side_set(d, f"shift_v5{sfx}", D1 / "shift_16k", G2_MAX_DT)
+    rel = side_set(d, f"rel_v5{sfx}", D1 / "rel_16k", G3_MAX_DT)
+    if true_angles:
+        G2 = side_set(d, f"newer_v5{sfx}", d / f"full_v5{sfx}", G2_MAX_DT)
+        complete = all(s.get("idm_v2", {}).get("n") == 64 for s in (shift, rel))
+        sets = {"G2": G2, "not_judged": {"offset_set": shift, "relative_route": rel}, "PASS": G1["pass"] and G2["pass"] and complete}
+    else:
+        sets = {"G2": shift, "G3": rel, "PASS": G1["pass"] and shift["pass"] and rel["pass"]}
     thresholds = {k: v for k, v in globals().items() if k.isupper() and isinstance(v, (int, float))}
-    return {"anchor_choice": choice, "G1": G1, "G2": G2, "G3": G3, "PASS": G1["pass"] and G2["pass"] and G3["pass"],
-            "thresholds": {**thresholds, "net_blowups": net_blowups},
+    return {"anchor_choice": choice, "G1": G1, **sets,
+            "thresholds": {**thresholds, "net_blowups": net_blowups, "true_angles": true_angles},
             "bootstrap": BOOTSTRAP, "board_tie_band_216": 2 * 0.13 * np.sqrt(216) / 216}
 
 
@@ -87,8 +99,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", type=Path, required=True)
     ap.add_argument("--net-blowups", action="store_true", help="G1 counts much worse minus much better windows (another backbone)")
+    ap.add_argument("--true-angles", action="store_true", help="the model needs true joint angles: other G2, no G3")
     args = ap.parse_args()
-    verdict = gate(args.dir, args.net_blowups)
+    verdict = gate(args.dir, args.net_blowups, args.true_angles)
     (args.dir / "verdict.json").write_text(json.dumps(verdict, indent=1))
     print(json.dumps(verdict, indent=1))
 
