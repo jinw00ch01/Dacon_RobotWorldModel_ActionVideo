@@ -7,6 +7,7 @@ import torch
 from unittest import mock
 
 from wmgen.c3 import gen, pose
+from wmgen.conventions import to_newer
 from wmgen.mirrored import turn_round
 from wmscore.data import load_action_stats
 
@@ -47,44 +48,56 @@ class PoseTest(unittest.TestCase):
         torch.testing.assert_close(ramp[2:16, 0] - ramp[1:15, 0], torch.ones(14))
 
     def test_reading_order_of_a_trained_model(self):
-        """Turn a robot that counts backwards, then find the joints outside the range, then hide the ten numbers if they need one."""
+        """Rewrite the commands of a robot that counts otherwise, find the joints outside the range, then hide the ten numbers if
+        they need one."""
         mean, std = load_action_stats()
         env = {"lo": [-1.0] * 6, "hi": [1.0] * 6, "delta": 0.0}
         clip = lambda **z: (mean + std * np.array([z.get(k, 0) for k in ("pan", "lift", "elbow", "flex", "roll", "grip")]))[None] + np.zeros((16, 1))
         new, old = pose.ActionInput.parse("pose:bridge_orig_lerobot:scaled:-90"), pose.ActionInput()
         trained = {"pose_dropout": 0.25, "fix_mirrored": True}
 
-        def read(a, mode, turned=False):
-            with mock.patch.object(gen, "looks_mirrored", lambda commands, threshold: turned):
+        def read(a, mode, counts="usual"):
+            with mock.patch.object(gen, "looks_mirrored", lambda commands, threshold: counts == "backwards"), \
+                    mock.patch.object(gen, "looks_newer", lambda commands: counts == "newer"):
                 return gen.read_commands(a, mode, new, trained, env)
 
         joints = lambda rel: None if rel is None else np.flatnonzero(rel).tolist()
-        for a, mode, turned, want in ((clip(), "auto", False, ([], False, False)), (clip(pan=2), "auto", False, ([0], False, False)),
-                                      (clip(grip=2), "auto", False, ([5], False, False)), (clip(lift=2), "auto", False, ([1], True, False)),
-                                      (clip(roll=-2), "auto", False, ([4], True, False)), (clip(), "rel", False, ([0, 1, 2, 3, 4, 5], True, False)),
-                                      (clip(), "keep", True, (None, True, False))):
-            commands, rel, hide, turn = read(a, mode, turned)
-            self.assertEqual((joints(rel), hide, turn), want)
+        for a, mode, counts, want in ((clip(), "auto", "usual", ([], False)), (clip(pan=2), "auto", "usual", ([0], False)),
+                                      (clip(grip=2), "auto", "usual", ([5], False)), (clip(lift=2), "auto", "usual", ([1], True)),
+                                      (clip(roll=-2), "auto", "usual", ([4], True)), (clip(), "rel", "usual", ([0, 1, 2, 3, 4, 5], True)),
+                                      (clip(), "keep", "backwards", (None, True)), (clip(), "keep", "newer", (None, True))):
+            commands, rel, hide, noted = read(a, mode, counts)
+            self.assertEqual((joints(rel), hide, noted), (*want, "usual"))
             np.testing.assert_array_equal(commands, a)
-        backwards = turn_round(clip(lift=0.5, elbow=-0.5))  # as such a robot writes a pose in the middle of the range
-        self.assertEqual(joints(read(backwards, "auto", False)[1]) != [], True)
-        commands, rel, hide, turn = read(backwards, "auto", True)
-        self.assertEqual((joints(rel), hide, turn), ([], False, True))
-        np.testing.assert_allclose(commands, clip(lift=0.5, elbow=-0.5))
-        # a model that was trained without either gets its commands as before
-        self.assertEqual(gen.read_commands(backwards, "keep", old, {})[1:], (None, False, False))
-        commands, rel, hide, turn = gen.read_commands(backwards, "auto", old, {}, env)
-        self.assertEqual((commands is backwards, joints(rel) != [], hide, turn), (True, True, False, False))
+        middle = clip(lift=0.5, elbow=-0.5)
+        for counts, write in (("backwards", turn_round), ("newer", to_newer)):  # as such a robot writes a pose in the middle of the range
+            written = write(middle)
+            self.assertNotEqual(joints(read(written, "auto")[1]), [])
+            for mode, moved in (("auto", []), ("rel", [0, 1, 2, 3, 4, 5])):
+                commands, rel, hide, noted = read(written, mode, counts)
+                self.assertEqual((joints(rel), hide, noted), (moved, mode == "rel", counts))
+                np.testing.assert_allclose(commands, middle)
+        # a model that was trained without either gets the commands of a robot that counts backwards as before
+        self.assertEqual(gen.read_commands(turn_round(middle), "keep", old, {})[1:], (None, False, "usual"))
+        given = turn_round(middle)
+        with mock.patch.object(gen, "looks_newer", lambda commands: False):
+            commands, rel, hide, noted = gen.read_commands(given, "auto", old, {}, env)
+        self.assertEqual((commands is given, joints(rel) != [], hide, noted), (True, True, False, "usual"))
 
-    def test_folded_pose_of_a_robot_that_counts_backwards(self):
-        """The rule of wmgen.mirrored in the generator: only for a model whose training robots were corrected too."""
+    def test_reaching_robots_that_count_otherwise(self):
+        """The rules themselves in the generator. The one of wmgen.mirrored is only for a model whose training robots were
+        corrected too, and it can take a robot that counts the newer way for a backwards one, so it comes second."""
+        reach = np.linspace([0.0, 190, 166, 60, 0, 5], [0.0, 100, 40, 80, 0, 5], 16)
         folded, new = np.tile([0.0, 190, 166, 60, 0, 5], (16, 1)), pose.ActionInput.parse("pose:bridge_orig_lerobot:scaled:-90")
         env = {"lo": [-9.0] * 6, "hi": [9.0] * 6, "delta": 0.0}
-        for actions, trained, want in ((folded, {"fix_mirrored": True}, False), (turn_round(folded), {"fix_mirrored": True}, True),
-                                       (turn_round(folded), {}, False)):
-            commands, _, _, turned = gen.read_commands(actions, "auto", new, trained, env)
-            self.assertEqual(turned, want)
-            np.testing.assert_allclose(commands, folded if trained else actions)
+        fixed = {"fix_mirrored": True}
+        for actions, trained, want in ((reach, fixed, "usual"), (turn_round(reach), fixed, "backwards"), (turn_round(reach), {}, "usual"),
+                                       (to_newer(reach), fixed, "newer"), (to_newer(reach), {}, "newer")):
+            commands, _, _, counts = gen.read_commands(actions, "auto", new, trained, env)
+            self.assertEqual(counts, want)
+            np.testing.assert_allclose(commands, actions if want == "usual" else reach)
+        self.assertTrue(gen.looks_mirrored(to_newer(folded), gen.MIRRORED_AT))
+        self.assertEqual(gen.read_commands(to_newer(folded), "auto", new, fixed, env)[3], "newer")
 
     def test_clips_of_robots_that_count_backwards(self):
         plan = {"names": np.array(["a/b", "sihyun77/mond_1", "paszea/so100_lego_2cam"]), "dataset": np.array([0, 1, 0, 2, 2])}
