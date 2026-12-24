@@ -80,10 +80,16 @@ scripts\new_agent_checkout.ps1 -Name lead      # 에이전트 복제본 (verifie
 - 확인함: 연결, 셀 실행, 도는 중 출력 읽기, 호출을 취소해도 셀이 끝까지 도는 것, 런타임 유형을 바꿔도 연결이 유지되는 것. Ultra 에서 새로 연 프로젝트 스레드가 서버를 띄우고 도구 목록을 읽는 것.
 - 확인하지 않음: 실제 Claude 세션에서 노트북에 연결하기, GPU 학습, Drive 연결, 돌고 있는 노트북에 다시 붙기(모의 연결로만 확인), 셀에서 `runtime.unassign()` 으로 런타임 반납하기.
 
-**등록 내용**: Ultra 의 `~/.claude.json` 에 이 폴더 전용으로 들어 있고 git 에는 없다. README 의 설정과 두 값이 다르다. `UV_PYTHON_INSTALL_DIR` 은 Claude 앱 안에서 uv 가 AppData 에 Python 을 설치하지 못해 서버가 뜨지 않기 때문에 넣었고, `timeout` 은 30초면 Connect 를 기다리는 호출이 끊겨서 10분으로 늘렸다. `C:\Dacon\WM_Runtime\uv\python` 은 서버가 쓰는 Python 이므로 지우지 않는다. 다시 등록할 때는 Git Bash 에서 아래를 실행하고, 뺄 때는 `claude mcp remove colab-mcp -s local` 을 쓴다.
+**등록 내용**: Ultra 의 `~/.claude.json` 에 이 폴더 전용으로 들어 있고 git 에는 없다. README 의 설정과 다른 점은 세 가지다.
+
+- 버전 고정: README 대로 등록하면 서버가 뜰 때마다 GitHub 의 최신 커밋과 그때의 최신 패키지를 쓴다. 단위를 쓰는 학습 중에 시험하지 않은 버전이 뜨지 않도록 시험한 커밋을 주소 끝에 붙이고, 패키지는 `UV_EXCLUDE_NEWER` 시각까지 나온 것만 쓰게 했다. 버전을 올릴 때는 두 값을 함께 바꾸고 CPU 런타임에서 연결을 다시 시험한다.
+- `UV_PYTHON_INSTALL_DIR`: Claude 앱 안에서는 uv 가 AppData 에 Python 을 설치하지 못해 서버가 뜨지 않는다. `C:\Dacon\WM_Runtime\uv\python` 은 서버가 쓰는 Python 이므로 지우지 않는다.
+- `timeout`: 30초면 Connect 를 기다리는 호출이 끊겨서 10분으로 늘렸다.
+
+다시 등록할 때는 `claude mcp remove colab-mcp -s local` 로 빼고 Git Bash 에서 아래를 실행한다.
 
 ```
-claude mcp add-json colab-mcp '{"type":"stdio","command":"uvx","args":["git+https://github.com/googlecolab/colab-mcp"],"env":{"UV_PYTHON_INSTALL_DIR":"C:\\Dacon\\WM_Runtime\\uv\\python"},"timeout":600000}' --scope local
+claude mcp add-json colab-mcp '{"type":"stdio","command":"uvx","args":["git+https://github.com/googlecolab/colab-mcp@b9ab3899e0f1fa493390b1fd6d54aa2e464ecdf1"],"env":{"UV_PYTHON_INSTALL_DIR":"C:\\Dacon\\WM_Runtime\\uv\\python","UV_EXCLUDE_NEWER":"2026-12-24T17:00:00Z"},"timeout":600000}' --scope local
 ```
 
 ## DACON 제출 (공식 API)
