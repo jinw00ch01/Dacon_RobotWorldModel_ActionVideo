@@ -77,7 +77,7 @@ scripts\new_agent_checkout.ps1 -Name lead      # 에이전트 복제본 (verifie
 
 **확인한 범위** (2026-12-25, CPU 런타임, 등록한 설정을 그대로 읽는 시험용 클라이언트)
 
-- 확인함: 연결, 셀 실행, 도는 중 출력 읽기, 호출을 취소해도 셀이 끝까지 도는 것, 런타임 유형을 바꿔도 연결이 유지되는 것. Claude Code 가 서버를 띄우는 것(`claude mcp get colab-mcp` 가 Connected).
+- 확인함: 연결, 셀 실행, 도는 중 출력 읽기, 호출을 취소해도 셀이 끝까지 도는 것, 런타임 유형을 바꿔도 연결이 유지되는 것. Ultra 에서 새로 연 프로젝트 스레드가 서버를 띄우고 도구 목록을 읽는 것.
 - 확인하지 않음: 실제 Claude 세션에서 노트북에 연결하기, GPU 학습, Drive 연결, 돌고 있는 노트북에 다시 붙기(모의 연결로만 확인), 셀에서 `runtime.unassign()` 으로 런타임 반납하기.
 
 **등록 내용**: Ultra 의 `~/.claude.json` 에 이 폴더 전용으로 들어 있고 git 에는 없다. README 의 설정과 두 값이 다르다. `UV_PYTHON_INSTALL_DIR` 은 Claude 앱 안에서 uv 가 AppData 에 Python 을 설치하지 못해 서버가 뜨지 않기 때문에 넣었고, `timeout` 은 30초면 Connect 를 기다리는 호출이 끊겨서 10분으로 늘렸다. `C:\Dacon\WM_Runtime\uv\python` 은 서버가 쓰는 Python 이므로 지우지 않는다. 다시 등록할 때는 Git Bash 에서 아래를 실행하고, 뺄 때는 `claude mcp remove colab-mcp -s local` 을 쓴다.
