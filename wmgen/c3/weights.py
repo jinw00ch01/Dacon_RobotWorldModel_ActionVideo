@@ -9,12 +9,26 @@ import torch
 
 from wmgen.c3 import tower as tw
 
-REPO = "nvidia/Cosmos3-Nano"
+REPO = "nvidia/Cosmos3-Nano"  # licence OpenMDW 1.1
+REVISION = "2cb71cf6eccc2a8146b1fe1de958835cdb6266d1"
 NEEDED = ["transformer/*", "vae/*", "text_tokenizer/*", "model_index.json"]  # about 32GB; no sound or vision encoder
-FPS = 6.0  # frame rate of the training videos
 FRAMES = 17
 CAPTION = "A small six-joint robot arm on a table moves its joints and gripper to handle the objects in front of it."
 BRIDGE_DOMAIN = "bridge_orig_lerobot"  # a small arm filmed from outside, the closest of the released embodiments
+
+
+def find_snapshot(path: Path | None = None) -> Path:
+    """The given folder, or the pinned release in the Hugging Face cache (this never downloads)."""
+    if path is not None:
+        return Path(path)
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        return Path(snapshot_download(REPO, revision=REVISION, allow_patterns=NEEDED, local_files_only=True))
+    except LocalEntryNotFoundError:
+        raise SystemExit(f"weights not found, get them with: python -m wmgen.fetch {REPO} --revision {REVISION} "
+                         f"--include {' '.join(NEEDED)}") from None
 
 
 class Reader:
@@ -35,7 +49,7 @@ class Reader:
         return self.handles[file].get_tensor(name)
 
 
-def prompt_ids(snapshot: Path, height: int, width: int, caption: str = CAPTION, fps: float = FPS) -> list[int]:
+def prompt_ids(snapshot: Path, height: int, width: int, caption: str = CAPTION, fps: float = tw.FPS) -> list[int]:
     """Token ids of the structured action caption, as Cosmos3OmniPipeline.tokenize_prompt builds them."""
     from diffusers import Cosmos3OmniPipeline
     from transformers import AutoTokenizer
@@ -71,12 +85,21 @@ def action_bias(read: Reader, domain: str = BRIDGE_DOMAIN) -> torch.Tensor:
     return read("action_proj_in.bias.weight")[_EMBODIMENT_TO_DOMAIN_ID[domain]].float()
 
 
+def pick_store(device) -> str:
+    device = torch.device(device)
+    big = device.type != "cuda" or torch.cuda.get_device_properties(device).total_memory > 20 * 2**30
+    return "resident" if big else "stream"
+
+
 def load_model(snapshot: Path, height: int, width: int, device, store: str = "resident", lora: tw.LoraSet | None = None,
                features: int = 18, train_small: bool = False, slots: int = 3, cache_dir: Path | None = None) -> tw.GenModel:
+    """store: resident (all layer weights on the device), stream (from RAM), or auto by the size of the GPU."""
     snapshot = Path(snapshot)
     cfg = tw.C3Config.from_json(snapshot / "transformer" / "config.json")
     read = Reader(snapshot / "transformer")
     text, n_text = text_cache(snapshot, cfg, read, height, width, device, cache_dir)
+    if store == "auto":
+        store = pick_store(device)
     if store == "resident":
         flats = []
         for i in range(cfg.layers):
@@ -113,15 +136,18 @@ class Vae:
 
     @torch.no_grad()
     def encode(self, frames: torch.Tensor) -> torch.Tensor:
-        """uint8 (B, T, H, W, 3) -> normalised latents (B, 48, T', H/16, W/16) float32."""
-        x = frames.to(self.device, non_blocking=True).permute(0, 4, 1, 2, 3).float() / 127.5 - 1
-        z = self.vae.encode(x.to(self.dtype)).latent_dist.mode().float()
-        return (z - self.mean) / self.std
+        """uint8 (B, T, H, W, 3) -> normalised latents (B, 48, T', H/16, W/16) float32, one clip at a time (memory)."""
+        out = []
+        for clip in frames.split(1):
+            x = clip.to(self.device, non_blocking=True).permute(0, 4, 1, 2, 3).float() / 127.5 - 1
+            out.append(self.vae.encode(x.to(self.dtype)).latent_dist.mode().float())
+        return (torch.cat(out) - self.mean) / self.std
 
     @torch.no_grad()
     def decode(self, latents: torch.Tensor) -> torch.Tensor:
-        """-> (B, 3, T, H, W) in [-1, 1], float32."""
-        return self.vae.decode((latents * self.std + self.mean).to(self.dtype), return_dict=False)[0].float().clamp(-1, 1)
+        """-> (B, 3, T, H, W) in [-1, 1], float32, one clip at a time."""
+        z = (latents.to(self.device) * self.std + self.mean).to(self.dtype)
+        return torch.cat([self.vae.decode(c, return_dict=False)[0].float().clamp(-1, 1) for c in z.split(1)])
 
 
 def sample_sigma(n: int, device, shift: float = 5.0, grid_prob: float = 0.0, grid: torch.Tensor | None = None,

@@ -14,37 +14,22 @@ def shard(path: Path, n: int, value: float) -> None:
                 "episode": torch.arange(n), "start": torch.arange(n)}, path)
 
 
-class LatentClipsExcludeTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        root = Path(self.tmp.name)
-        self.roots = [root / "a", root / "b"]
-        for r in self.roots:
-            r.mkdir()
-        shard(self.roots[0] / "u__keep.pt", 3, 1.0)
-        shard(self.roots[0] / "u__wrist.pt", 5, 2.0)
-        shard(self.roots[1] / "u__wrist.pt", 7, 2.0)
-        self.patch = mock.patch.object(tr, "load_action_stats", lambda: (np.zeros(6, np.float32), np.ones(6, np.float32)))
-        self.patch.start()
-
-    def tearDown(self):
-        self.patch.stop()
-        self.tmp.cleanup()
-
-    def test_excluded_dataset_is_never_drawn(self):
-        data = tr.LatentClips(self.roots, 0, motion_weight=1.0, exclude=["u/wrist"])
-        self.assertEqual((data.total, data.n_datasets), (3, 1))
-        lat, act = data.batch(16)
-        self.assertEqual(tuple(act.shape), (16, 16, 6))
-        self.assertTrue(bool((lat == 1.0).all()))
-
-    def test_no_exclusion_keeps_everything(self):
-        data = tr.LatentClips(self.roots, 0)
-        self.assertEqual((data.total, data.n_datasets), (15, 2))
-
-    def test_unknown_name_is_an_error(self):
-        with self.assertRaises(ValueError):
-            tr.LatentClips(self.roots, 0, exclude=["u/typo"])
+class LatentClipsTest(unittest.TestCase):
+    def test_a_dataset_split_over_two_caches_counts_once(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            roots = [Path(tmp) / "a", Path(tmp) / "b"]
+            for r in roots:
+                r.mkdir()
+            shard(roots[0] / "u__one.pt", 4, 1.0)
+            shard(roots[0] / "u__two.pt", 5, 2.0)
+            shard(roots[1] / "u__two.pt", 11, 3.0)
+            with mock.patch.object(tr, "load_action_stats", lambda: (np.zeros(6, np.float32), np.ones(6, np.float32))):
+                data = tr.LatentClips(roots, 0, motion_weight=1.0)
+                lat, act = data.batch(16)
+            self.assertEqual((data.total, data.n_datasets), (20, 2))
+            np.testing.assert_allclose(data.p, np.array([2, 4 * 5 / 16, 4 * 11 / 16]) / 6)  # sqrt(4) : sqrt(16)
+            self.assertEqual(tuple(act.shape), (16, 16, 6))
+            self.assertTrue(set(lat.unique().tolist()) <= {1.0, 2.0, 3.0})
 
 
 if __name__ == "__main__":

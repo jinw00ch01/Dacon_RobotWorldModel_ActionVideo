@@ -1,0 +1,149 @@
+"""The Cosmos3 trainer and generator end to end on a tiny random model and two synthetic episodes (CPU)."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import av
+import numpy as np
+import pandas as pd
+import torch
+from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
+from PIL import Image
+
+from wmgen.c3 import gen, train, weights
+from wmgen.video_io import read_mp4
+
+H, W, FRAMES = 64, 96, 30
+
+
+def save_snapshot(folder: Path) -> None:
+    torch.manual_seed(0)
+    Cosmos3OmniTransformer(hidden_size=64, intermediate_size=96, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                           num_hidden_layers=2, hidden_act="silu", qk_norm_for_text=True, rms_norm_eps=1e-6, rope_theta=5e6,
+                           vocab_size=50, action_gen=True, action_dim=8, num_embodiment_domains=32, sound_gen=False,
+                           rope_axes_dim=(4, 2, 2)).to(torch.bfloat16).save_pretrained(folder / "transformer")
+    AutoencoderKLWan(base_dim=8, decoder_base_dim=8, z_dim=48, dim_mult=[1, 2, 4, 4], num_res_blocks=1, attn_scales=[],
+                     temperal_downsample=[False, True, True], is_residual=True, in_channels=12, out_channels=12, patch_size=2,
+                     scale_factor_spatial=16, scale_factor_temporal=4, latents_mean=[0.1] * 48,
+                     latents_std=[0.9] * 48).save_pretrained(folder / "vae")
+
+
+def save_episodes(root: Path) -> dict:
+    rng = np.random.default_rng(0)
+    videos, parquets = [], []
+    for e in range(2):
+        video, parquet = f"u/d{e}/videos/episode_{e:06d}.mp4", f"u/d{e}/data/episode_{e:06d}.parquet"
+        (root / video).parent.mkdir(parents=True)
+        (root / parquet).parent.mkdir(parents=True)
+        with av.open(str(root / video), mode="w") as out:
+            stream = out.add_stream("libx264", rate=6)
+            stream.width, stream.height, stream.pix_fmt = W, H, "yuv420p"
+            for t in range(FRAMES):
+                frame = np.full((H, W, 3), 90 + 40 * e, np.uint8)
+                frame[20:36, 2 * t : 2 * t + 16] = (200, 40, 30)
+                for packet in stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")):
+                    out.mux(packet)
+            for packet in stream.encode():
+                out.mux(packet)
+        actions = np.cumsum(rng.normal(size=(FRAMES, 6)), axis=0).astype(np.float32)
+        pd.DataFrame({"action": list(actions)}).to_parquet(root / parquet)
+        videos.append(video)
+        parquets.append(parquet)
+    n = 40
+    return {"video": np.array(videos), "parquet": np.array(parquets), "episode": rng.integers(2, size=n).astype(np.int32),
+            "start": rng.integers(FRAMES - 17 + 1, size=n).astype(np.int32), "dataset": np.zeros(n, np.int32),
+            "names": np.array(["u/d0", "u/d1"]), "windows": np.int64(28), "seed": np.int64(0), "stride": np.int64(1)}
+
+
+class TrainAndGenerateTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.tmp.name)
+        save_snapshot(self.root / "snap")
+        plan = save_episodes(self.root / "data")
+        windows = pd.DataFrame({"parquet": plan["parquet"], "video": plan["video"], "start_frame": [3, 9]})
+        windows.to_csv(self.root / "windows.csv", index=False)
+        for m in (mock.patch.object(weights, "prompt_ids", lambda *a, **k: [3, 7, 11, 2, 40]),
+                  mock.patch.object(train, "VAL_WINDOWS", self.root / "windows.csv"),
+                  mock.patch.object(train.cl, "build_plan", lambda *a, **k: plan),
+                  mock.patch("wmgen.actions.load_action_stats", lambda: (np.zeros(6, np.float32), np.ones(6, np.float32)))):
+            m.start()
+            self.addCleanup(m.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def train(self, out: Path, samples: int, *extra: str) -> list[dict]:
+        argv = ["train", "--snapshot", str(self.root / "snap"), "--out", str(out), "--train-root", str(self.root / "data"),
+                "--size", str(H), str(W), "--samples", str(samples), "--batch", "2", "--accum", "2", "--rank", "4", "--lr", "1e-2",
+                "--warmup", "1", "--workers", "0", "--val-clips", "2", "--val-every", "8", "--milestone", "8", "--device", "cpu", *extra]
+        with mock.patch.object(sys, "argv", argv):
+            train.main()
+        return [json.loads(line) for line in (out / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def test_train_resume_move_and_generate(self):
+        out, mirror = self.root / "run", self.root / "drive"
+        log = self.train(out, 10, "--mirror", str(mirror), "--mirror-keep", "1")
+        self.assertEqual([r["clip"] for r in log if "loss" in r], [4, 8])  # the 5th pair of clips has no partner
+        self.assertTrue(all(np.isfinite(r["loss"]) for r in log if "loss" in r))
+        self.assertIn("act_skill", next(r["val"] for r in log if "val" in r))
+        first = torch.load(out / "adapter_0000008.pt", weights_only=False)
+        self.assertEqual((first["step"], first["seen"]), (2, 8))
+        self.assertGreater(max(float(v.abs().max()) for n, v in first["ema"].items() if n.startswith("lora.b")), 0)
+        self.assertGreater(float(first["ema"]["act_in.weight"].abs().max()), 0)
+
+        # the same machine: exact state, moments included
+        log = self.train(out, 16, "--mirror", str(mirror), "--mirror-keep", "1")
+        self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [0, 8])
+        self.assertEqual(log[-1]["clip"], 16)
+        state = torch.load(out / "resume.pt", weights_only=False)
+        self.assertEqual((state["step"], state["fresh_at"]), (4, 0))
+
+        # another machine that sees only the mirror: parameters and average, moments start again
+        self.assertEqual([p.name for p in mirror.glob("adapter_*.pt")], ["adapter_0000016.pt"])
+        moved = self.root / "moved"
+        log = self.train(moved, 20, "--mirror", str(mirror))
+        self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [0, 8, 16])
+        state = torch.load(moved / "resume.pt", weights_only=False)
+        self.assertEqual((state["step"], state["seen"], state["fresh_at"]), (5, 20, 4))
+
+        # a damaged copy falls back to the older one
+        notes = train.Mirror(self.root / "x", mirror, 1).notes()
+        self.assertEqual(sorted(notes.values()), [16, 20])
+        newest = max(notes, key=notes.get)
+        (mirror / f"{newest}.pt").write_bytes(b"\0" * (mirror / f"{newest}.pt").stat().st_size)
+        (self.root / "x").mkdir()
+        train.Mirror(self.root / "x", mirror, 1).pull()
+        self.assertEqual(torch.load(self.root / "x" / "resume.pt", weights_only=False)["seen"], 16)
+
+        self.generate(moved / "adapter_0000020.pt")
+
+    def generate(self, adapter: Path):
+        root = self.root / "holdout"
+        for d in ("images", "actions"):
+            (root / d).mkdir(parents=True)
+        rng = np.random.default_rng(1)
+        images = {}
+        for i in range(3):
+            images[f"sample_{i}"] = np.kron(rng.integers(0, 256, (H // 8, W // 8, 3), np.uint8), np.ones((16, 16, 1), np.uint8))
+            Image.fromarray(images[f"sample_{i}"]).save(root / "images" / f"sample_{i}.png")
+            np.save(root / "actions" / f"sample_{i}.npy", np.cumsum(rng.normal(size=(16, 6)), axis=0))
+        videos = {}
+        for name, batch in (("a", "2"), ("b", "3")):
+            argv = ["gen", "--snapshot", str(self.root / "snap"), "--adapter", str(adapter), "--eval-root", str(root),
+                    "--out", str(self.root / name / "videos"), "--guidance", "3", "--steps", "4", "--batch", batch, "--device", "cpu"]
+            with mock.patch.object(sys, "argv", argv):
+                gen.main()
+            videos[name] = {p.stem: read_mp4(p) for p in sorted((self.root / name / "videos").glob("*.mp4"))}
+        self.assertEqual(sorted(videos["a"]), sorted(images))
+        for k, image in images.items():
+            self.assertEqual(videos["a"][k].shape, (16, 2 * H, 2 * W, 3))
+            self.assertLessEqual(int(np.abs(videos["a"][k][0].astype(int) - image).max()), 3)  # RGB to YUV and back
+            self.assertLess(float(np.abs(videos["a"][k].astype(int) - videos["b"][k]).mean()), 1.0)  # batching changes nothing
+        stats = json.loads((self.root / "a" / "gen_stats.json").read_text())
+        self.assertEqual((stats["n"], stats["size"], stats["adapter_clips"]), (3, [H, W], 20))
+
+
+if __name__ == "__main__":
+    unittest.main()
