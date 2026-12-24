@@ -76,6 +76,12 @@ class SubmitDaconTest(unittest.TestCase):
         self.assertEqual(self.run_main("submit", write_csv(self.csv, header="id,component,json"))[0], 1)
         self.assertEqual(self.calls, [])
 
+    def test_badly_pasted_token_is_refused(self):
+        self.token_file.write_text("\x16".encode("utf-16-le").hex(), encoding="utf-8")
+        code, out = self.run_main("submit", write_csv(self.csv))
+        self.assertEqual((code, self.calls), (1, []))
+        self.assertIn("save it again", out)
+
     def test_rejected_file_can_be_sent_again(self):
         sha = write_csv(self.csv)
         self.reply = {"isSubmitted": False, "detail": "daily limit"}

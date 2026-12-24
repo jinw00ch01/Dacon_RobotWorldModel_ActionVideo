@@ -84,8 +84,8 @@ def _unprotect(blob: bytes) -> bytes:
 def read_token(path: Path) -> str:
     """Token saved by ConvertFrom-SecureString: hex of a DPAPI blob that holds UTF-16 text."""
     token = _unprotect(bytes.fromhex(path.read_text(encoding="utf-8-sig").strip())).decode("utf-16-le").strip()
-    if not token:
-        raise ValueError(f"{path} holds an empty token")
+    if not token or not token.isprintable() or " " in token:  # e.g. Ctrl+V typed into the prompt as a control character
+        raise ValueError(f"{path} does not hold a usable token ({len(token)} characters): save it again")
     return token
 
 
@@ -119,14 +119,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         info = check_csv(args.csv, args.sha256)
+        before = previous(info["sha256"], args.log)
+        if before:
+            raise ValueError(f"these bytes were already sent at {before['utc']} (submitted={before['submitted']})")
+        token = read_token(args.token_file)
     except ValueError as error:
         print(f"refused: {error}")
         return 1
-    before = previous(info["sha256"], args.log)
-    if before:
-        print(f"refused: these bytes were already sent at {before['utc']} (submitted={before['submitted']})")
-        return 1
-    token = read_token(args.token_file)
     print(json.dumps({**info, "team": args.team, "competition": COMPETITION}, ensure_ascii=False), flush=True)
     if args.action == "check":
         load_api()
