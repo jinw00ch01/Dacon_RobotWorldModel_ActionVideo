@@ -6,6 +6,10 @@ python tools/submit_dacon.py submit --csv <file> --sha256 <hex> --memo "sub8 v5 
 --sha256 is the value the verifier reported, so the uploaded bytes are the verified ones. One call sends one file and
 never retries: a daily limit applies and a submission cannot be withdrawn. Scores are shown only on the submission page.
 
+The request is the one DACON's own client (dacon_submit_api 0.2.2) makes. The client is not used because it needs one more
+package just for zip uploads, reports a connection lost during the upload as "not submitted", and drops every refusal
+message it does not know.
+
 The personal token is stored once, encrypted for the Windows account (DPAPI), by its owner in PowerShell:
     Read-Host "DACON token" -AsSecureString | ConvertFrom-SecureString | Set-Content C:\\Dacon\\WM_Runtime\\dacon_token.txt
 It is never printed or logged.
@@ -13,17 +17,19 @@ It is never printed or logged.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import csv
 import ctypes
 import hashlib
-import io
 import json
 import sys
 import time
 from collections import Counter
 from pathlib import Path
 
+import requests
+
+API = "https://openapi.dacon.io/submission"
+REPLIES = {"ok": True, "over_max_count": False, "day_max_count": False, "wrong": False}  # total limit, daily limit, bad file
 COMPETITION = "236736"
 TEAM = "JIN_W00_CH01"
 TOKEN_FILE = Path(r"C:\Dacon\WM_Runtime\dacon_token.txt")
@@ -56,11 +62,18 @@ def check_csv(path: Path, sha256: str) -> dict:
 
 
 def previous(sha256: str, log: Path) -> dict | None:
-    """The log entry that already sent these bytes (or may have: an error after sending counts)."""
+    """The last log entry for these bytes, unless it says DACON did not take them. An unknown outcome counts as sent."""
     if not log.exists():
         return None
     entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return next((e for e in entries if e["sha256"] == sha256 and e["submitted"] is not False), None)
+    last = next((e for e in reversed(entries) if e["sha256"] == sha256), None)
+    return last if last and last["submitted"] is not False else None
+
+
+def record(log: Path, entry: dict) -> None:
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **entry}, ensure_ascii=False) + "\n")
 
 
 def _unprotect(blob: bytes) -> bytes:
@@ -89,21 +102,19 @@ def read_token(path: Path) -> str:
     return token
 
 
-def load_api():
-    from dacon_submit_api import dacon_submit_api
-    return dacon_submit_api
-
-
 def send(path: Path, token: str, memo: str, team: str) -> dict:
-    """Call the API once. "submitted" is None when an error leaves it unknown whether DACON got the file."""
-    api, printed = load_api(), io.StringIO()
+    """POST the file once. "submitted" is None unless DACON's reply settles whether it took the file."""
+    fields = {"cpt_id": COMPETITION, "team_name": team, "file_name": path.name, "memo": memo, "api_token": token, "api_version": "2.0"}
     try:
-        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
-            result = api.post_submission_file(str(path), token, COMPETITION, team, memo)
-        submitted, detail = result.get("isSubmitted") is True, str(result.get("detail"))
-    except Exception as error:  # the package can fail before or after the upload
-        submitted, detail = None, f"{type(error).__name__}: {error}"
-    return {"submitted": submitted, "detail": detail.replace(token, "***"), "printed": printed.getvalue().replace(token, "***").strip()}
+        with path.open("rb") as f:  # redirects are not followed, so the token goes to DACON's address only
+            response = requests.post(API, data=fields, files={"file": f}, timeout=600, allow_redirects=False)
+    except requests.RequestException as error:
+        return {"submitted": None, "detail": f"{type(error).__name__}: {error}".replace(token, "***")}
+    try:
+        submitted = REPLIES.get(response.json()["message"])
+    except (ValueError, KeyError, TypeError):  # an error page, or JSON of another shape
+        submitted = None
+    return {"submitted": submitted, "detail": f"HTTP {response.status_code} {response.text[:2000]}".replace(token, "***")}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -128,15 +139,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(json.dumps({**info, "team": args.team, "competition": COMPETITION}, ensure_ascii=False), flush=True)
     if args.action == "check":
-        load_api()
-        print("ready: file, token and API package are in place; nothing was sent")
+        print("ready: file and token are in place; nothing was sent")
         return 0
 
+    entry = {**info, "memo": args.memo}
+    record(args.log, {**entry, "submitted": None, "detail": "sending"})  # still blocks a second try if this process is killed
     outcome = send(args.csv, token, args.memo, args.team)
-    entry = {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **info, "memo": args.memo, **outcome}
-    args.log.parent.mkdir(parents=True, exist_ok=True)
-    with args.log.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    record(args.log, {**entry, **outcome})
     print(json.dumps(outcome, ensure_ascii=False))
     if outcome["submitted"] is None:
         print("unknown outcome: look at the submission page before sending anything again")
