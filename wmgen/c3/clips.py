@@ -27,14 +27,10 @@ STEPS = CLIP - 1
 MOTION_FLOOR = 0.1
 
 
-def train_episodes(train_root: Path, split: str, exclude: list[str]) -> pd.DataFrame:
+def train_episodes(train_root: Path, split: str) -> pd.DataFrame:
     eps = episodes_from_meta(train_root)
     eps["key"] = eps.user + "/" + eps.dataset
-    keep = set(wdata.load_split(split)["train_datasets"])
-    unknown = set(exclude) - keep
-    if unknown:
-        raise ValueError(f"excluded datasets not in the split: {sorted(unknown)}")
-    eps = eps[eps.key.isin(keep - set(exclude)) & (eps.rows >= CLIP)]
+    eps = eps[eps.key.isin(set(wdata.load_split(split)["train_datasets"])) & (eps.rows >= CLIP)]
     return eps.sort_values(["key", "episode_index"]).reset_index(drop=True)
 
 
@@ -62,9 +58,8 @@ def draw_order(dataset: np.ndarray, motion: np.ndarray, total: int, seed: int) -
     return out
 
 
-def build_plan(train_root: Path, total: int, seed: int = 0, stride: int = 1, split: str = "holdout_v1",
-               exclude: list[str] | None = None) -> dict:
-    eps = train_episodes(train_root, split, exclude or [])
+def build_plan(train_root: Path, total: int, seed: int = 0, stride: int = 1, split: str = "holdout_v1") -> dict:
+    eps = train_episodes(train_root, split)
     _, std = wdata.load_action_stats()
     with ThreadPoolExecutor(8) as pool:
         actions = list(pool.map(lambda rel: wdata.read_actions(train_root / rel), eps.parquet))
@@ -78,20 +73,9 @@ def build_plan(train_root: Path, total: int, seed: int = 0, stride: int = 1, spl
     ep_of, start_of, motion = np.concatenate(ep_of), np.concatenate(start_of), np.concatenate(motion)
     names, codes = np.unique(eps.key.to_numpy(), return_inverse=True)
     order = draw_order(codes[ep_of], motion, total, seed)
-    zmean = np.stack([np.concatenate([a for a, c in zip(actions, codes) if c == d]).mean(axis=0)
-                      for d in range(len(names))])
     return {"video": eps.video.to_numpy(str), "parquet": eps.parquet.to_numpy(str), "episode": ep_of[order].astype(np.int32),
             "start": start_of[order].astype(np.int32), "dataset": codes[ep_of][order].astype(np.int32), "names": names.astype(str),
-            "pose_mean": zmean.astype(np.float32), "windows": np.int64(len(ep_of)), "seed": np.int64(seed), "stride": np.int64(stride)}
-
-
-def pose_offsets(plan: dict, idx: np.ndarray, prob: float, max_scale: float, rng: np.random.Generator) -> np.ndarray:
-    """(n, 6) raw offsets: with probability prob, the difference between another dataset's mean pose and the clip's own,
-    scaled by U(0, max_scale). It changes only the absolute action channel (a robot whose joint zero differs)."""
-    own = plan["dataset"][idx]
-    other = rng.integers(len(plan["names"]), size=len(idx))
-    scale = rng.uniform(0, max_scale, size=len(idx)) * (rng.random(len(idx)) < prob)
-    return (plan["pose_mean"][other] - plan["pose_mean"][own]) * scale[:, None]
+            "windows": np.int64(len(ep_of)), "seed": np.int64(seed), "stride": np.int64(stride)}
 
 
 def resize_clip(frames: np.ndarray, height: int, width: int) -> np.ndarray:
@@ -125,10 +109,8 @@ def main() -> None:
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--split", default="holdout_v1")
     ap.add_argument("--train-root", type=Path, default=wdata.TRAIN_ROOT)
-    ap.add_argument("--exclude-list", type=Path, default=None, help='JSON whose "datasets" are left out (default: none)')
     args = ap.parse_args()
-    exclude = json.loads(args.exclude_list.read_text(encoding="utf-8"))["datasets"] if args.exclude_list else []
-    plan = build_plan(args.train_root, args.total, args.seed, args.stride, args.split, exclude)
+    plan = build_plan(args.train_root, args.total, args.seed, args.stride, args.split)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.out, **plan)
     first = plan["episode"][:64_000].astype(np.int64) * 100_000 + plan["start"][:64_000]

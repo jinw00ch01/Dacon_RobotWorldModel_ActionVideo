@@ -1,7 +1,8 @@
 """Action features for the generator: relative to the first action, step deltas, and absolute z-scores.
 
-Eval robots have joint offsets the training data never shows (docs/DATA_ANALYSIS.md section 3),
-so relative and delta features carry the motion while the absolute z-score is a weak hint.
+The clip's motion is in the relative and delta features, as in the released action-conditioned backbones, which take
+relative motion. The absolute reading is only a weak hint because it says more about the robot than about the motion:
+over the 116 training datasets, the mean pose of a dataset explains 20 to 57% of a joint's variance.
 """
 from __future__ import annotations
 

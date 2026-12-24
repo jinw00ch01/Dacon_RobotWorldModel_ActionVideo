@@ -26,6 +26,7 @@ from diffusers.models.transformers.transformer_cosmos3 import Cosmos3VLTextRotar
 from diffusers.pipelines.cosmos.pipeline_cosmos3_omni import get_3d_mrope_ids_text_tokens, get_3d_mrope_ids_vae_tokens
 
 ACTION_STEPS = 16
+FPS = 6.0  # frame rate of the training videos
 TEMPORAL = 4  # VAE frames per latent frame
 
 
@@ -390,7 +391,7 @@ class GenModel(nn.Module):
         return layer_forward(self.cfg, x, mats, self.norms(i), self.lora, i, self.text_k[i][None], self.text_v[i][None], cos, sin)
 
     @torch.no_grad()
-    def velocity(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, fps: float = 30.0) -> torch.Tensor:
+    def velocity(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, fps: float = FPS) -> torch.Tensor:
         """Inference: velocity of latent frames 1.. (B, C, T-1, H, W)."""
         c = self.cfg
         t, h, w = xt.shape[2], xt.shape[3] // c.patch, xt.shape[4] // c.patch
@@ -402,7 +403,7 @@ class GenModel(nn.Module):
             self.store.done()
         return self.head(x, t, h, w)
 
-    def loss_backward(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, loss_fn, fps: float = 30.0,
+    def loss_backward(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, loss_fn, fps: float = FPS,
                       keep: int = 0) -> torch.Tensor:
         """Forward, loss_fn(velocity) -> scalar, and backward into every trainable parameter; returns the loss.
 

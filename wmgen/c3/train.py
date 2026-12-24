@@ -1,0 +1,442 @@
+"""LoRA training of Cosmos3's generation pathway on SO-100 clips, on anything from an 8GB laptop card to a 96GB one.
+
+Input: the released snapshot and open/data/train. Clips are decoded, encoded by the Wan2.2 VAE and used once, in the
+fixed order of wmgen.c3.clips, so there is no latent cache, and a stopped run continues at the next unseen clip.
+Trainable: LoRA on the seven matrices of every generation layer, all small generation modules (norms, input and output
+projections, time embedder), and a new projection of the 18 action features per step.
+
+python -m wmgen.c3.train --out <run folder> --size 256 320 --samples 64000
+
+GPUs with more than 20GB hold all weights; smaller ones stream them from RAM. How many layers keep their activations
+instead of being recomputed follows from the free memory. A run may move between machines through --mirror (Google Drive
+on Colab). Creating a file named STOP in the run folder saves and ends the run.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import shutil
+import subprocess
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import DataLoader, Subset
+
+from wmgen.actions import FEATURES_PER_STEP, action_features
+from wmgen.c3 import clips as cl
+from wmgen.c3 import tower as tw
+from wmgen.c3 import weights as wt
+from wmscore import data as wdata
+
+VAL_WINDOWS = wdata.REPO / "configs" / "splits" / "holdout_v1_val_windows.csv"
+VAL_SIGMAS = (0.3, 0.6, 0.85, 1.0)
+PLAN_LENGTH = 400_000
+
+
+def git_commit() -> str:
+    flags = {"creationflags": 0x08000000} if hasattr(subprocess, "CREATE_NO_WINDOW") else {}
+    try:
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, capture_output=True, text=True,
+                              **flags).stdout.strip()
+    except OSError:
+        return "unknown"
+
+
+def groups(model: tw.GenModel) -> dict[str, list[tuple[str, torch.nn.Parameter]]]:
+    out = {"lora": [], "small": [], "action": []}
+    for n, p in model.named_parameters():
+        if p.requires_grad:
+            out["lora" if n.startswith("lora.") else "action" if n.startswith("act_in.") else "small"].append((n, p))
+    return out
+
+
+class Ema:
+    """Running average of the trainable parameters, on the GPU if there is room and in RAM otherwise."""
+
+    def __init__(self, named: list[tuple[str, torch.nn.Parameter]], decay: float, every: int, device):
+        self.named, self.decay, self.every = named, decay, every
+        self.avg = {n: p.detach().to(device, copy=True) for n, p in named}
+
+    @torch.no_grad()
+    def update(self, step: int) -> None:
+        if step % self.every:
+            return
+        d = min(self.decay, (1 + step) / (10 + step)) ** self.every  # a short memory at the start
+        for n, p in self.named:
+            a = self.avg[n]
+            a.mul_(d).add_(p.detach().to(a.device), alpha=1 - d)
+
+
+def pack(named) -> dict[str, torch.Tensor]:
+    """CPU copy: LoRA in bf16 (as it is applied), the small modules in fp32."""
+    return {n: t.detach().to("cpu", torch.bfloat16 if n.startswith("lora.") else torch.float32, copy=True) for n, t in named}
+
+
+def load_trainable(model: tw.GenModel, state: dict[str, torch.Tensor]) -> None:
+    own = {n: p for n, p in model.named_parameters() if n in state or p.requires_grad}
+    if set(own) != set(state):
+        raise ValueError(f"adapter does not fit this model: {sorted(set(own) ^ set(state))[:6]}")
+    with torch.no_grad():
+        for n, p in own.items():
+            p.copy_(state[n].to(p.device, p.dtype))
+
+
+def write(path: Path, state: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(state, tmp)
+    tmp.replace(path)
+
+
+class Mirror:
+    """A second copy of the run in a slow or unreliable folder (Google Drive on Colab), written in the background.
+
+    Two resume files take turns, each declared complete by a small .json written after it, so a session that dies during
+    a copy still leaves the older one. Files are overwritten in place, and emptied before they are deleted, because
+    Drive's trash counts as used space.
+    """
+
+    SLOTS = ("resume_a", "resume_b")
+
+    def __init__(self, local: Path, remote: Path | None, keep: int):
+        self.local, self.remote, self.keep = local, remote, keep
+        self.job: Future | None = None
+        self.pool = ThreadPoolExecutor(1)
+        if remote is not None:
+            remote.mkdir(parents=True, exist_ok=True)
+
+    def notes(self) -> dict[str, int]:
+        """slot -> clips seen, for the slots whose file is complete."""
+        out = {}
+        for s in self.SLOTS:
+            pt, note = self.remote / f"{s}.pt", self.remote / f"{s}.json"
+            try:
+                n = json.loads(note.read_text(encoding="utf-8"))
+                if n["bytes"] == pt.stat().st_size:
+                    out[s] = n["seen"]
+            except (OSError, ValueError, KeyError):
+                continue
+        return out
+
+    def pull(self) -> None:
+        """Before a run: fetch the plan, the log and the newest complete state unless this machine has a state."""
+        if self.remote is None or (self.local / "resume.pt").exists():
+            return
+        for name in ("plan.npz", "log.jsonl"):
+            if (self.remote / name).exists():
+                shutil.copyfile(self.remote / name, self.local / name)
+        for s, seen in sorted(self.notes().items(), key=lambda x: -x[1]):
+            try:
+                state = torch.load(self.remote / f"{s}.pt", map_location="cpu", weights_only=False)
+            except Exception as e:  # a damaged copy: use the other one
+                print(f"mirror: {s} unreadable ({e})", flush=True)
+                continue
+            write(self.local / "resume.pt", state)
+            print(f"mirror: fetched the state at clip {seen}", flush=True)
+            return
+
+    def wait(self) -> None:
+        if self.job is not None:
+            try:
+                self.job.result()
+            except Exception as e:  # the run goes on without the mirror; the next save tries again
+                print(f"mirror: copy failed ({e})", flush=True)
+            self.job = None
+
+    def push(self, state: dict, milestone: Path | None) -> None:
+        if self.remote is None:
+            return
+        self.wait()
+        self.job = self.pool.submit(self._copy, state, milestone)
+
+    def _copy(self, state: dict, milestone: Path | None) -> None:
+        notes = self.notes()
+        slot = min(self.SLOTS, key=lambda s: notes.get(s, -1))
+        note = self.remote / f"{slot}.json"
+        note.write_text(json.dumps({"seen": state["seen"], "bytes": -1}), encoding="utf-8")
+        with open(self.remote / f"{slot}.pt", "wb") as f:
+            torch.save(state, f)
+        note.write_text(json.dumps({"seen": state["seen"], "bytes": (self.remote / f"{slot}.pt").stat().st_size}), encoding="utf-8")
+        for name in ("plan.npz", "log.jsonl", "config.json"):
+            if (self.local / name).exists():
+                shutil.copyfile(self.local / name, self.remote / name)
+        if milestone is not None:
+            shutil.copyfile(milestone, self.remote / milestone.name)
+            for old in sorted(self.remote.glob("adapter_*.pt"))[: -self.keep]:
+                open(old, "wb").close()
+                old.unlink()
+
+
+class Run:
+    """Checkpoints of one run folder: resume.pt (parameters, optimizer moments, average) and adapter_<clips>.pt."""
+
+    def __init__(self, out: Path, mirror: Mirror, ema: Ema, opt, args):
+        self.out, self.mirror, self.ema, self.opt = out, mirror, ema, opt
+        self.meta = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+        self.fresh_at = 0  # step at which the optimizer moments were empty
+
+    def save(self, step: int, seen: int, milestone: bool) -> None:
+        self.mirror.wait()  # its thread may still be reading the previous state
+        meta = {"step": step, "seen": seen, "args": self.meta}
+        ema = pack(self.ema.avg.items())
+        moments = [{k: v.detach().to("cpu", torch.bfloat16 if v.ndim else v.dtype) for k, v in self.opt.state[p].items()}
+                   for _, p in self.ema.named]
+        write(self.out / "resume.pt", {"params": {n: p.detach().cpu() for n, p in self.ema.named}, "moments": moments,
+                                       "fresh_at": self.fresh_at, "ema": ema, **meta})
+        path = None
+        if milestone:
+            path = self.out / f"adapter_{seen:07d}.pt"
+            write(path, {"ema": ema, **meta})
+        if self.mirror.remote is not None:
+            self.mirror.push({"params": pack(self.ema.named), "ema": ema, **meta}, path)  # a third of the full state
+
+    def restore(self) -> tuple[int, int]:
+        state = torch.load(self.out / "resume.pt", map_location="cpu", weights_only=False)
+        if set(state["params"]) != {n for n, _ in self.ema.named}:
+            raise SystemExit(f"{self.out / 'resume.pt'} belongs to a different model or rank")
+        with torch.no_grad():
+            for n, p in self.ema.named:
+                p.copy_(state["params"][n].to(p.device, p.dtype))
+                self.ema.avg[n].copy_(state["ema"][n])
+        self.fresh_at = state.get("fresh_at", state["step"])  # a mirrored state has no moments: warm up again
+        for (_, p), m in zip(self.ema.named, state.get("moments", [])):
+            self.opt.state[p] = {k: v.to(p.device, torch.float32) for k, v in m.items()}
+        return state["step"], state["seen"]
+
+
+def auto_keep(model: tw.GenModel, batch: int, tokens: int, reserve_gib: float) -> int:
+    """How many layers can hold their activations: the memory of one layer, measured, against what is free."""
+    cfg, device = model.cfg, model.text_k.device
+    if device.type != "cuda":
+        return cfg.layers
+    model.store.plan([0])
+    mats = model.store.get()
+    cos = torch.ones(tokens, cfg.head_dim, device=device, dtype=model.dtype)
+    x = torch.randn(batch, tokens, cfg.hidden, device=device, dtype=model.dtype, requires_grad=True)
+    before = torch.cuda.memory_allocated()
+    y = model.layer(0, x, mats, cos, torch.zeros_like(cos))
+    per_layer = torch.cuda.memory_allocated() - before
+    del y, x
+    model.store.done()
+    torch.cuda.empty_cache()
+    free, _ = torch.cuda.mem_get_info()
+    grads_and_moments = 3 * 4 * sum(p.numel() for p in model.parameters() if p.requires_grad)
+    room = free - grads_and_moments - reserve_gib * 2**30 - 2 * per_layer
+    return int(min(max(room // per_layer, 0), cfg.layers))
+
+
+class Validation:
+    """Velocity error on fixed holdout clips and noise, with the actions and with the actions removed.
+
+    skill = 1 - error of the clean-latent estimate at sigma 1 / error of repeating the first latent frame: how much of
+    the coming motion the model knows from the image and the actions alone.
+    """
+
+    def __init__(self, vae: wt.Vae, rows: pd.DataFrame, train_root: Path, height: int, width: int, count: int, batch: int):
+        rows = rows.iloc[np.unique(np.linspace(0, len(rows) - 1, count).astype(int))]
+        lat, act = [], []
+        for r in rows.itertuples():
+            a = wdata.read_actions(Path(train_root) / r.parquet)
+            s = max(0, min(int(r.start_frame), len(a) - cl.CLIP))
+            frames = wdata.decode_frames((Path(train_root) / r.video).resolve(), range(s, s + cl.CLIP))
+            lat.append(vae.encode(torch.from_numpy(cl.resize_clip(frames, height, width))[None]).cpu())
+            act.append(torch.from_numpy(a[s : s + cl.STEPS]))
+        self.x0, self.feats = torch.cat(lat), action_features(torch.stack(act))
+        self.noise = torch.randn(self.x0.shape, generator=torch.Generator().manual_seed(1234))
+        self.still = float((self.x0[:, :, 1:] - self.x0[:, :, :1]).pow(2).mean())
+        self.batch = batch
+
+    @torch.no_grad()
+    def run(self, model: tw.GenModel) -> dict:
+        device, out = model.text_k.device, {}
+        for name, keep in (("act", 1.0), ("noact", 0.0)):
+            for s in VAL_SIGMAS:
+                err = []
+                for x0, noise, feats in zip(*(t.split(self.batch) for t in (self.x0, self.noise, self.feats))):
+                    x0, noise = x0.to(device), noise.to(device)
+                    xt = (1 - s) * x0 + s * noise
+                    xt[:, :, 0] = x0[:, :, 0]
+                    v = model.velocity(xt, torch.full((len(x0),), s, device=device), feats.to(device) * keep)
+                    err.append((v.float() - (noise - x0)[:, :, 1:]).pow(2).mean(dim=(1, 2, 3, 4)).cpu())
+                e = float(torch.cat(err).mean())
+                out[f"{name}_{s}"] = round(e, 4)
+                if s == 1.0:
+                    out[f"{name}_skill"] = round(1 - e / self.still, 4)
+        return out
+
+
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--snapshot", type=Path, default=None, help="default: the pinned weights in the Hugging Face cache")
+    ap.add_argument("--out", type=Path, required=True, help="run folder on a local disk")
+    ap.add_argument("--mirror", type=Path, default=None, help="second copy of the state, e.g. a Google Drive folder")
+    ap.add_argument("--mirror-keep", type=int, default=4, help="newest adapters kept in the mirror (0: all)")
+    ap.add_argument("--train-root", type=Path, default=wdata.TRAIN_ROOT)
+    ap.add_argument("--size", type=int, nargs=2, default=[256, 320], metavar=("H", "W"))
+    ap.add_argument("--samples", type=int, default=64_000, help="stop at this position of the clip order")
+    ap.add_argument("--max-hours", type=float, default=0, help="save and stop after this long (0: no limit)")
+    ap.add_argument("--batch", type=int, default=4, help="clips per forward pass")
+    ap.add_argument("--accum", type=int, default=2, help="forward passes per optimizer step")
+    ap.add_argument("--rank", type=int, default=64)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--small-lr", type=float, default=5e-5, help="norms, input and output projections, time embedder")
+    ap.add_argument("--action-lr", type=float, default=3e-4)
+    ap.add_argument("--warmup", type=int, default=200)
+    ap.add_argument("--shift", type=float, default=5.0, help="flow shift of the noise levels, also used for sampling")
+    ap.add_argument("--grid-prob", type=float, default=0.5, help="share of noise levels taken from the 30-step sampler")
+    ap.add_argument("--action-dropout", type=float, default=0.1)
+    ap.add_argument("--ema", type=float, default=0.999)
+    ap.add_argument("--store", choices=["auto", "resident", "stream"], default="auto")
+    ap.add_argument("--slots", type=int, default=3, help="layers on the GPU at a time when streaming")
+    ap.add_argument("--keep", type=int, default=-1, help="layers that hold their activations (-1: from the free memory)")
+    ap.add_argument("--reserve-gib", type=float, default=1.5)
+    ap.add_argument("--workers", type=int, default=2, help="processes that decode videos")
+    ap.add_argument("--save-minutes", type=float, default=25)
+    ap.add_argument("--milestone", type=int, default=16_000, help="keep an adapter every this many clips")
+    ap.add_argument("--val-every", type=int, default=4_000, help="clips between validation passes (0: never)")
+    ap.add_argument("--val-clips", type=int, default=24)
+    ap.add_argument("--init-adapter", type=Path, default=None, help="start from this adapter's average")
+    ap.add_argument("--first-sample", type=int, default=0, help="where a new run starts in the clip order")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--device", default="cuda")
+    return ap
+
+
+def main() -> None:
+    args = parser().parse_args()
+    device = torch.device(args.device)
+    if device.type == "cuda" and not torch.cuda.is_bf16_supported(including_emulation=False):
+        raise SystemExit(f"{torch.cuda.get_device_name(0)} has no bf16 units: use an L4, A100 or newer GPU")
+    height, width = args.size
+    if height % 32 or width % 32:
+        raise SystemExit("--size must be multiples of 32")
+    args.snapshot = wt.find_snapshot(args.snapshot)
+    torch.manual_seed(args.seed)
+    args.out.mkdir(parents=True, exist_ok=True)
+    mirror = Mirror(args.out, args.mirror, args.mirror_keep)
+    mirror.pull()
+    args.commit = git_commit()
+    (args.out / "config.json").write_text(json.dumps(vars(args), default=str, indent=1), encoding="utf-8")
+
+    def log(row: dict) -> None:
+        print(json.dumps(row), flush=True)
+        with (args.out / "log.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+
+    plan_path = args.out / "plan.npz"
+    if not plan_path.exists():
+        np.savez_compressed(plan_path, **cl.build_plan(args.train_root, PLAN_LENGTH, seed=args.seed))
+    plan = dict(np.load(plan_path))
+
+    vae = wt.Vae(args.snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32, parts="encode")
+    val = None
+    if args.val_every:
+        val = Validation(vae, pd.read_csv(VAL_WINDOWS), args.train_root, height, width, args.val_clips, args.batch)
+    store = wt.pick_store(device) if args.store == "auto" else args.store
+    lora = tw.LoraSet(tw.C3Config.from_json(args.snapshot / "transformer" / "config.json"), args.rank)
+    model = wt.load_model(args.snapshot, height, width, device, store, lora, FEATURES_PER_STEP, train_small=True,
+                          slots=args.slots, cache_dir=args.out)
+    if args.init_adapter is not None:
+        load_trainable(model, torch.load(args.init_adapter, map_location="cpu", weights_only=False)["ema"])
+    g = groups(model)
+    lrs = {"lora": args.lr, "small": args.small_lr, "action": args.action_lr}
+    opt = torch.optim.AdamW([{"params": [p for _, p in g[k]], "lr": 0.0, "peak": lrs[k]} for k in g], betas=(0.9, 0.99),
+                            weight_decay=0.0, fused=device.type == "cuda")
+    named = [x for k in g for x in g[k]]
+    params = [p for _, p in named]
+    ema = Ema(named, args.ema, *((1, device) if store == "resident" else (10, "cpu")))
+    run = Run(args.out, mirror, ema, opt, args)
+    step, seen = 0, args.first_sample
+    if (args.out / "resume.pt").exists():
+        step, seen = run.restore()
+        print(f"resumed at step {step}, clip {seen}", flush=True)
+    tokens = 5 * (height // 32) * (width // 32) + tw.ACTION_STEPS
+    keep = args.keep if args.keep >= 0 else auto_keep(model, args.batch, tokens, args.reserve_gib)
+    log({"gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu", "store": store, "keep": keep,
+         "batch": args.batch, "accum": args.accum, "tokens": tokens, "windows": int(plan["windows"]),
+         "datasets": len(plan["names"]), "from_clip": seen, "commit": args.commit,
+         "trainable_m": {k: round(sum(p.numel() for _, p in g[k]) / 1e6, 2) for k in g}})
+
+    data = cl.PlannedClips(plan, args.train_root, height, width)
+    loader = DataLoader(Subset(data, range(seen, max(seen, min(args.samples, len(data))))), batch_size=args.batch,
+                        num_workers=args.workers, pin_memory=device.type == "cuda", drop_last=True,
+                        prefetch_factor=4 if args.workers else None)
+    grid = wt.make_scheduler(30, args.shift).sigmas[:-1].float()
+    start = saved = mark = time.time()
+    mark_seen, waited, losses, bins = seen, 0.0, [], {}
+    before = seen  # clips seen at the last optimizer step
+    fetch = time.time()
+    for micro, (frames, actions, _) in enumerate(loader, 1):
+        waited += time.time() - fetch
+        rng = torch.Generator(device).manual_seed(args.seed * 1_000_003 + seen)  # the noise depends only on the position
+        x0 = vae.encode(frames)
+        b = len(x0)
+        used = torch.rand(b, device=device, generator=rng) >= args.action_dropout
+        feats = action_features(actions).to(device) * used[:, None, None]
+        sigma = wt.sample_sigma(b, device, args.shift, args.grid_prob, grid, rng)
+        noise = torch.randn(x0.shape, device=device, generator=rng)
+        s = sigma.view(b, 1, 1, 1, 1)
+        xt = (1 - s) * x0 + s * noise
+        xt[:, :, 0] = x0[:, :, 0]  # the first latent frame is the given image
+        target = (noise - x0)[:, :, 1:]
+        errors = []
+
+        def loss_fn(v: torch.Tensor) -> torch.Tensor:
+            e = (v.float() - target).pow(2).mean(dim=(1, 2, 3, 4))
+            errors.append(e.detach())
+            return e.mean() / args.accum
+
+        model.loss_backward(xt, sigma, feats, loss_fn, keep=keep)
+        seen += b
+        for lvl, e in zip(sigma.tolist(), errors[0].tolist()):
+            bins.setdefault(min(int(lvl * 4), 3), []).append(e)
+            losses.append(e)
+        if micro % args.accum:
+            fetch = time.time()
+            continue
+        step += 1
+        for group in opt.param_groups:
+            group["lr"] = group["peak"] * min(1.0, (step - run.fresh_at) / args.warmup)
+        norm = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
+        if not math.isfinite(norm):
+            raise SystemExit(f"gradient is not finite at step {step}")
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        ema.update(step)
+        if step % 50 == 0 or step <= 2:
+            pace = (time.time() - mark) / (seen - mark_seen)
+            left = args.max_hours * 3600 - (time.time() - start) if args.max_hours else math.inf  # seconds of this session
+            log({"step": step, "clip": seen, "loss": round(float(np.mean(losses)), 4), "grad": round(norm, 3),
+                 "by_sigma": [round(float(np.mean(bins[k])), 3) if k in bins else None for k in range(4)],
+                 "s_per_clip": round(pace, 3), "hours_to_go": round((args.samples - seen) * pace / 3600, 1),
+                 "session_reaches": int(min(args.samples, seen + max(left, 0) / pace)),
+                 "wait_share": round(waited / (time.time() - mark), 2),
+                 "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device.type == "cuda" else 0})
+            losses, bins, waited, mark, mark_seen = [], {}, 0.0, time.time(), seen
+        crossed = lambda every, was=before: bool(every) and seen // every > was // every
+        before = seen
+        if val is not None and (crossed(args.val_every) or step == 1):
+            t = time.time()
+            log({"step": step, "clip": seen, "val": val.run(model), "sec": round(time.time() - t, 1)})
+            mark += time.time() - t
+        over = args.max_hours and time.time() - start > args.max_hours * 3600
+        if over or (args.out / "STOP").exists():
+            break
+        if crossed(args.milestone) or time.time() - saved > args.save_minutes * 60:
+            t = time.time()
+            run.save(step, seen, milestone=crossed(args.milestone))
+            saved = time.time()
+            mark += saved - t
+        fetch = time.time()
+    run.save(step, before, milestone=True)
+    mirror.wait()
+    log({"done": before >= min(args.samples, len(data)) - args.batch * args.accum, "step": step, "clip": before,
+         "hours": round((time.time() - start) / 3600, 2)})
+
+
+if __name__ == "__main__":
+    main()
