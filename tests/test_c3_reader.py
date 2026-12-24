@@ -1,0 +1,155 @@
+"""wmgen.c3.reader and its uses in wmgen.c3.gen on small synthetic inputs (CPU)."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import torch
+
+from wmgen.c3 import gen
+from wmgen.c3 import reader as rd
+
+TAU = 0.5  # noise of the measured "action" in the Gaussian example
+
+
+class GaussianWorld:
+    """Every latent number is N(0, 1) and the wanted motion is one number a = x_0 + TAU n per latent number: the exact
+    velocity, the exact likelihood and the exact posterior are known."""
+
+    def velocity(self, lat, sigma, feats):
+        s, x = float(sigma[0]), lat[:, :, 1:]
+        return (2 * s - 1) * x / ((1 - s) ** 2 + s**2)
+
+    @staticmethod
+    def grad(reader, lat, sigma, want):
+        s = float(sigma[0])
+        var = (1 - s) ** 2 + s**2
+        g = (want - (1 - s) * lat / var) / (s**2 / var + TAU**2) * (1 - s) / var
+        g[:, :, 0] = 0
+        return g, None
+
+
+class SteerTest(unittest.TestCase):
+    def test_steered_sampler_reaches_the_posterior(self):
+        first, feats = torch.zeros(1, 48, 1, 16, 20), torch.zeros(1, 16, 18)
+        plain = gen.sample(GaussianWorld(), first, feats, 30, 5.0, 0.0, 0)[:, :, 1:]
+        self.assertAlmostEqual(float(plain.mean()), 0.0, delta=0.03)
+        self.assertAlmostEqual(float(plain.std()), 1.0, delta=0.05)
+        steer = gen.Steer(None, 1.0, limit=1e9, low=0.0, high=1.0 - 1e-6)
+        with mock.patch.object(rd, "log_likelihood_grad", GaussianWorld.grad):
+            for a in (0.0, 1.5):
+                x = gen.sample(GaussianWorld(), first, feats, 30, 5.0, 0.0, 0, steer, torch.tensor(a))[:, :, 1:]
+                self.assertAlmostEqual(float(x.mean()), a / (1 + TAU**2), delta=0.05)
+                self.assertAlmostEqual(float(x.std()), (TAU**2 / (1 + TAU**2)) ** 0.5, delta=0.05)
+
+    def test_push_is_limited_and_only_in_range(self):
+        steer = gen.Steer(None, 100.0, limit=0.5, low=0.2, high=0.99)
+        lat, v = torch.randn(2, 48, 5, 4, 4), torch.randn(2, 48, 4, 4, 4)
+        with mock.patch.object(rd, "log_likelihood_grad", GaussianWorld.grad):
+            for s, active in ((0.1, False), (0.6, True), (0.995, False)):
+                push = steer.push(lat, torch.full((2,), s), torch.tensor(3.0), v)
+                ratio = push.flatten(1).norm(dim=1) / v.flatten(1).norm(dim=1)
+                self.assertTrue(torch.allclose(ratio, torch.full((2,), 0.5 if active else 0.0), atol=1e-4), (s, ratio))
+
+    def test_the_best_sample_stays(self):
+        """Three samples per image; the reader's error picks a different one for each image."""
+        class Vae:
+            device = torch.device("cpu")
+
+            def encode(self, small):
+                return torch.zeros(len(small), 48, 1, 2, 2)
+
+            def decode(self, lat):
+                return [x[:3, :1, :1, :1].expand(3, 17, 32, 32) for x in lat]
+
+        images = [np.zeros((48, 64, 3), np.uint8)] * 2
+        fake = lambda model, first, feats, steps, shift, guidance, seed, steer, want: torch.full((2, 48, 5, 2, 2), seed * 0.5 - 0.5)
+        errors = {0: [0.3, 0.1], 1: [0.2, 0.4], 2: [0.5, 0.2]}
+        score = lambda reader, x, want: torch.tensor(errors[int((float(x[0, 0, 0, 0, 0]) + 0.5) * 2)])
+        notes = []
+        with mock.patch.object(gen, "sample", fake), mock.patch.object(rd, "error", score):
+            videos = gen.generate(None, Vae(), images, torch.zeros(2, 16, 18), 32, 32, 30, 5.0, 0.0, 0, gen.Steer(None, 0.0),
+                                  torch.zeros(2, 16, 6), 3, notes)
+        self.assertEqual([int(v[1, 0, 0, 0]) for v in videos], [128, 64])  # image 0 keeps seed 1 (latent 0), image 1 seed 0 (-0.5)
+        self.assertEqual([[round(e, 1) for e in row] for row in notes], [[0.3, 0.2, 0.5], [0.1, 0.4, 0.2]])
+
+
+def blobs(n: int, gen_: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+    """Clips with one blob whose horizontal path is the motion of joint 0."""
+    speed = torch.rand(n, generator=gen_) * 2 - 1
+    start = torch.rand(n, generator=gen_) * 4 + 6
+    xs = torch.arange(16.0)
+    lat = torch.zeros(n, 4, 5, 8, 16)
+    for t in range(5):
+        pos = start + speed * t
+        lat[:, :, t] = (3 * torch.exp(-0.5 * (xs[None] - pos[:, None]) ** 2))[:, None, None, :]
+    act = torch.zeros(n, 16, 6)
+    act[:, :, 0] = speed[:, None] * torch.arange(16) / 4
+    return lat, act
+
+
+class ReaderTest(unittest.TestCase):
+    def test_learns_a_simple_motion_and_its_gradient_points_there(self):
+        torch.manual_seed(0)
+        g = torch.Generator().manual_seed(0)
+        model = rd.Reader(c_in=4, width=16, dim=64, blocks=1, layers=1, grid=(2, 4))
+        opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
+        for _ in range(250):
+            x0, act = blobs(32, g)
+            sigma = rd.draw_sigma(32, 1.0, 0.3, g, "cpu")
+            mean, scale = model(rd.noised(x0, sigma, g), sigma)
+            loss = rd.nll(mean, scale, act, soft=0.02).mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        x0, act = blobs(64, g)
+        still = act[:, 1:].abs().mean()
+        self.assertLess(float(rd.error(model, x0, act).mean()), 0.4 * float(still))
+        # a step along the gradient makes the wanted (opposite) motion more likely
+        sigma, want = torch.full((64,), 0.4), -act
+        xt = rd.noised(x0, sigma, g)
+        grad, before = rd.log_likelihood_grad(model, xt, sigma, want)
+        self.assertEqual(float(grad[:, :, 0].abs().max()), 0.0)
+        step = grad / grad.flatten(1).norm(dim=1).view(-1, 1, 1, 1, 1)
+        after = rd.log_likelihood_grad(model, xt + 2 * step, sigma, want)[1]
+        self.assertLess(float(after.mean()), float(before.mean()))
+
+    def test_both_shard_layouts(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            plan = {"names": np.array(["ann/x", "bob/y"]), "dataset": np.array([0, 1, 0, 1, 0])}
+            np.savez(d / "plan.npz", **plan)
+            (d / "a").mkdir()
+            (d / "b").mkdir()
+            lat = torch.arange(5.0).view(5, 1, 1, 1, 1).expand(5, 4, 5, 8, 16).half().clone()
+            act = torch.arange(5.0).view(5, 1, 1).expand(5, 16, 6).clone()
+            torch.save({"clip": torch.arange(3), "latents": lat[:3].clone(), "actions": act[:3].clone()}, d / "a" / "clips_0000000_0000002.pt")
+            torch.save({"clip": torch.arange(2, 5), "latents": lat[2:].clone(), "actions": act[2:].clone()}, d / "a" / "clips_0000002_0000004.pt")
+            torch.save({"latents": lat[:2].clone(), "actions": act[:2].clone(), "episode": torch.zeros(2), "start": torch.zeros(2)},
+                       d / "b" / "cid__z.pt")
+            torch.save({"latents": lat[:1].clone(), "actions": act[:1].clone(), "names": ["dan/w"]}, d / "c.pt")
+            one = rd.Shards([d / "a"], d / "plan.npz")
+            two = rd.Shards([d / "b", d / "c.pt"])
+            bob = rd.Shards([d / "a"], d / "plan.npz", use=lambda names, clips: (names == "bob/y") & (clips > 1))
+            x, a = one.fetch(np.array([4, 2, 0]), "cpu")
+            pool = rd.Shards([d / "a"], d / "plan.npz", keep=2, renew=1)
+            held = {tuple(pool.draw(4, "cpu")[1][:, 0, 0].tolist()) for _ in range(30)}
+        self.assertEqual(list(one.names), ["ann/x", "bob/y", "ann/x", "bob/y", "ann/x"])
+        self.assertEqual(list(two.names), ["cid/z", "cid/z", "dan/w"])
+        self.assertEqual((list(bob.names), bob.actions[:, 0, 0].tolist()), (["bob/y"], [3.0]))
+        self.assertEqual(x[:, 0, 0, 0, 0].tolist(), [4.0, 2.0, 0.0])
+        self.assertEqual(a[:, 0, 0].tolist(), [4.0, 2.0, 0.0])
+        self.assertEqual(len(pool.latents), 2)
+        self.assertEqual({v for t in held for v in t}, {0.0, 1.0, 2.0, 3.0, 4.0})  # over time every clip gets its turn
+
+    def test_moved_clips_repeat_the_edge(self):
+        x = torch.arange(20.0).view(1, 1, 1, 4, 5).expand(8, 2, 5, 4, 5)
+        y = rd.moved(x, 1, torch.Generator().manual_seed(3))
+        self.assertEqual(y.shape, x.shape)
+        self.assertTrue(all(set(v.flatten().tolist()) <= set(range(20)) for v in y))
+        self.assertTrue(torch.equal(rd.moved(x, 0, torch.Generator()), x))
+
+
+if __name__ == "__main__":
+    unittest.main()

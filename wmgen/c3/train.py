@@ -3,7 +3,7 @@
 Input: the released snapshot and open/data/train. Clips are decoded, encoded by the Wan2.2 VAE and used once, in the
 fixed order of wmgen.c3.clips, so there is no latent cache, and a stopped run continues at the next unseen clip.
 Trainable: LoRA on the seven matrices of every generation layer, all small generation modules (norms, input and output
-projections, time embedder), and a new projection of the 18 action features per step.
+projections, time embedder), and the projection of the actions (--action-input, see wmgen.c3.pose).
 
 python -m wmgen.c3.train --out <run folder> --size 256 320 --samples 64000
 
@@ -25,12 +25,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 
-from wmgen.actions import FEATURES_PER_STEP, action_features
 from wmgen.c3 import clips as cl
+from wmgen.c3 import reader as rd
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
+from wmgen.c3.pose import ActionInput
 from wmscore import data as wdata
 
 VAL_WINDOWS = wdata.REPO / "configs" / "splits" / "holdout_v1_val_windows.csv"
@@ -121,6 +123,53 @@ class LatentLog:
         self.rows = []
 
 
+class SavedLatents:
+    """Clips that a run over the same plan wrote with --save-latents: read back instead of decoded and encoded again. The
+    last two files stay in RAM; none stays mapped, because Windows counts a mapped file as memory in use."""
+
+    def __init__(self, folder: Path | None):
+        self.files, self.at, self.open = [], {}, {}
+        for path in sorted(folder.glob("clips_*.pt")) if folder is not None else []:
+            clips = torch.load(path, map_location="cpu", mmap=True, weights_only=True)["clip"].tolist()
+            self.at.update({c: (len(self.files), i) for i, c in enumerate(clips)})
+            self.files.append(path)
+
+    def whole_batches(self, first: int, last: int, batch: int) -> set[int]:
+        """The clips of all batches that need no video."""
+        starts = [s for s in range(first, last, batch) if all(c in self.at for c in range(s, min(s + batch, last)))]
+        return {c for s in starts for c in range(s, min(s + batch, last))}
+
+    def get(self, clips: torch.Tensor) -> torch.Tensor:
+        out = []
+        for k, i in map(self.at.__getitem__, clips.tolist()):
+            if k not in self.open:
+                self.open = dict(list(self.open.items())[-1:])
+                self.open[k] = torch.load(self.files[k], map_location="cpu", weights_only=True)["latents"]
+            out.append(self.open[k][i])
+        return torch.stack(out)
+
+
+class MotionJudge:
+    """How far the motion in the video that a velocity points to is from the commanded one, for a frozen motion reader.
+
+    The clean estimate x_t - sigma v is noised again to a random level, which the reader knows: it then looks at the
+    motion and not at fine detail, and a blurred estimate looks to it like the clips it was trained on.
+    """
+
+    def __init__(self, path: Path, device, low: float, high: float):
+        self.reader, self.low, self.high = rd.load(path, device), low, high
+
+    def draw(self, shape: torch.Size, rng: torch.Generator, device) -> tuple[torch.Tensor, torch.Tensor]:
+        level = self.low + (self.high - self.low) * torch.rand(shape[0], device=device, generator=rng)
+        return level, torch.randn(shape, device=device, generator=rng)
+
+    def __call__(self, v: torch.Tensor, xt: torch.Tensor, sigma: torch.Tensor, want: torch.Tensor, drawn: tuple) -> torch.Tensor:
+        (level, noise), wide = drawn, (-1, 1, 1, 1, 1)
+        x0, s = xt[:, :, 1:].float() - sigma.view(wide) * v.float(), level.view(wide)
+        mean, _ = self.reader(torch.cat([xt[:, :, :1].float(), (1 - s) * x0 + s * noise[:, :, 1:]], dim=2), level)
+        return F.smooth_l1_loss(mean[:, 1:], want[:, 1:], beta=0.05, reduction="none").mean(dim=(1, 2))
+
+
 class Mirror:
     """A second copy of the run in a slow or unreliable folder (Google Drive on Colab), written in the background.
 
@@ -201,13 +250,13 @@ class Mirror:
 
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
-          "joint_weight", "ema", "seed")
+          "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
     """Settings that shape the training and differ from the saved run. Batch and accumulation may trade places when a run
-    moves to another GPU, only their product counts."""
-    pairs = {k: (saved[k], now[k]) for k in RECIPE if k in saved}
+    moves to another GPU, only their product counts. A run from before an option existed was trained with its default."""
+    pairs = {k: (saved.get(k, parser().get_default(k)), now[k]) for k in RECIPE}
     pairs["batch x accum"] = tuple(a["batch"] * a["accum"] for a in (saved, now))
     return {k: (a, b) for k, (a, b) in pairs.items() if a != b}
 
@@ -277,10 +326,12 @@ class Validation:
     """Velocity error on fixed holdout clips and noise, with the actions and with the actions removed.
 
     skill = 1 - error of the clean-latent estimate at sigma 1 / error of repeating the first latent frame: how much of
-    the coming motion the model knows from the image and the actions alone.
+    the coming motion the model knows from the image and the actions alone. With a judge also the error of the motion
+    that it reads from these estimates.
     """
 
-    def __init__(self, vae: wt.Vae, rows: pd.DataFrame, train_root: Path, height: int, width: int, count: int, batch: int):
+    def __init__(self, vae: wt.Vae, rows: pd.DataFrame, train_root: Path, height: int, width: int, count: int, batch: int,
+                 action_input: ActionInput, judge: MotionJudge | None = None):
         rows = rows.iloc[np.unique(np.linspace(0, len(rows) - 1, count).astype(int))]
         lat, act = [], []
         for r in rows.itertuples():
@@ -289,25 +340,33 @@ class Validation:
             frames = wdata.decode_frames((Path(train_root) / r.video).resolve(), range(s, s + cl.CLIP))
             lat.append(vae.encode(torch.from_numpy(cl.resize_clip(frames, height, width))[None]).cpu())
             act.append(torch.from_numpy(a[s : s + cl.STEPS]))
-        self.x0, self.feats = torch.cat(lat), action_features(torch.stack(act))
+        self.x0, self.feats = torch.cat(lat), action_input.features(torch.stack(act))
         self.noise = torch.randn(self.x0.shape, generator=torch.Generator().manual_seed(1234))
         self.still = float((self.x0[:, :, 1:] - self.x0[:, :, :1]).pow(2).mean())
-        self.batch = batch
+        self.batch, self.judge = batch, judge
+        self.want = rd.relative_z(torch.stack(act).float(), torch.from_numpy(wdata.load_action_stats()[1]).float())
+        self.again = None if judge is None else judge.draw(self.x0.shape, torch.Generator().manual_seed(4321), "cpu")
 
     @torch.no_grad()
     def run(self, model: tw.GenModel) -> dict:
         device, out = model.text_k.device, {}
         for name, keep in (("act", 1.0), ("noact", 0.0)):
             for s in VAL_SIGMAS:
-                err = []
-                for x0, noise, feats in zip(*(t.split(self.batch) for t in (self.x0, self.noise, self.feats))):
+                err, moved = [], []
+                for i, (x0, noise, feats) in enumerate(zip(*(t.split(self.batch) for t in (self.x0, self.noise, self.feats)))):
                     x0, noise = x0.to(device), noise.to(device)
                     xt = (1 - s) * x0 + s * noise
                     xt[:, :, 0] = x0[:, :, 0]
                     v = model.velocity(xt, torch.full((len(x0),), s, device=device), feats.to(device) * keep)
                     err.append((v.float() - (noise - x0)[:, :, 1:]).pow(2).mean(dim=(1, 2, 3, 4)).cpu())
+                    if self.judge is not None:
+                        part = slice(i * self.batch, i * self.batch + len(x0))
+                        moved.append(self.judge(v, xt, torch.full((len(x0),), s, device=device), self.want[part].to(device),
+                                                tuple(t[part].to(device) for t in self.again)).cpu())
                 e = float(torch.cat(err).mean())
                 out[f"{name}_{s}"] = round(e, 4)
+                if moved:
+                    out[f"{name}_motion_{s}"] = round(float(torch.cat(moved).mean()), 4)
                 if s == 1.0:
                     out[f"{name}_skill"] = round(1 - e / self.still, 4)
         return out
@@ -335,9 +394,17 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--shift", type=float, default=5.0, help="flow shift of the noise levels, also used for sampling")
     ap.add_argument("--grid-prob", type=float, default=0.5, help="share of noise levels taken from the 30-step sampler")
     ap.add_argument("--action-dropout", type=float, default=0.1)
+    ap.add_argument("--action-input", type=lambda s: str(ActionInput.parse(s)), default="joints",
+                    help="joints, or pose:<robot>:<scaled|raw>:<roll offset|none> to start from what the release knows")
+    ap.add_argument("--view", choices=["third_person_view", "ego_view"], default=wt.VIEW, help="camera sentence of the prompt")
     ap.add_argument("--joint-prob", type=float, default=0.0,
                     help="share of clips whose actions are noised like the video and have to be predicted too")
     ap.add_argument("--joint-weight", type=float, default=0.1, help="weight of the action error of those clips")
+    ap.add_argument("--motion-reader", type=Path, default=None, help="reader of wmgen.c3.reader for --motion-loss")
+    ap.add_argument("--motion-loss", type=float, default=0.0, help="weight of its error of the commanded motion")
+    ap.add_argument("--motion-noise", type=float, nargs=2, default=[0.1, 0.7], metavar=("LOW", "HIGH"),
+                    help="noise levels at which the reader looks at the clean estimate")
+    ap.add_argument("--val-reader", type=Path, default=None, help="another reader, for the motion errors of the validation")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--store", choices=["auto", "resident", "stream"], default="auto")
     ap.add_argument("--slots", type=int, default=3, help="layers on the GPU at a time when streaming")
@@ -349,6 +416,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--val-every", type=int, default=4_000, help="clips between validation passes (0: never)")
     ap.add_argument("--val-clips", type=int, default=24)
     ap.add_argument("--save-latents", type=Path, default=None, help="also write every encoded clip to this folder")
+    ap.add_argument("--read-latents", type=Path, default=None, help="take clips from this folder if they are there")
     ap.add_argument("--init-adapter", type=Path, default=None, help="start from this adapter's average")
     ap.add_argument("--first-sample", type=int, default=0, help="where a new run starts in the clip order")
     ap.add_argument("--change-settings", action="store_true", help="let a resumed run go on with other learning settings")
@@ -371,6 +439,7 @@ def main() -> None:
     mirror = Mirror(args.out, args.mirror, args.mirror_keep)
     mirror.pull()
     args.commit = git_commit()
+    action_input = ActionInput.parse(args.action_input)
     (args.out / "config.json").write_text(json.dumps(vars(args), default=str, indent=1), encoding="utf-8")
 
     def log(row: dict) -> None:
@@ -392,11 +461,19 @@ def main() -> None:
     vae = wt.Vae(args.snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32, parts="encode")
     val = None
     if args.val_every:
-        val = Validation(vae, pd.read_csv(VAL_WINDOWS), args.train_root, height, width, args.val_clips, args.batch)
+        val_judge = MotionJudge(args.val_reader, device, 0.3, 0.3) if args.val_reader is not None else None
+        val = Validation(vae, pd.read_csv(VAL_WINDOWS), args.train_root, height, width, args.val_clips, args.batch, action_input,
+                         val_judge)
+    if args.motion_loss and args.motion_reader is None:
+        raise SystemExit("--motion-loss needs --motion-reader")
+    if args.joint_prob and action_input.robot:
+        raise SystemExit("--joint-prob only knows the noise scale of the joint features")
+    judge = MotionJudge(args.motion_reader, device, *args.motion_noise) if args.motion_loss else None
+    action_std = torch.from_numpy(wdata.load_action_stats()[1]).float()
     store = wt.pick_store(device) if args.store == "auto" else args.store
     lora = tw.LoraSet(tw.C3Config.from_json(args.snapshot / "transformer" / "config.json"), args.rank)
-    model = wt.load_model(args.snapshot, height, width, device, store, lora, FEATURES_PER_STEP, train_small=True,
-                          slots=args.slots, cache_dir=args.out, joint=args.joint_prob > 0)
+    model = wt.load_model(args.snapshot, height, width, device, store, lora, action_input, train_small=True,
+                          slots=args.slots, cache_dir=args.out, joint=args.joint_prob > 0, view=args.view)
     if args.init_adapter is not None:
         load_trainable(model, torch.load(args.init_adapter, map_location="cpu", weights_only=False)["ema"])
     g = groups(model)
@@ -419,23 +496,29 @@ def main() -> None:
          "trainable_m": {k: round(sum(p.numel() for _, p in g[k]) / 1e6, 2) for k in g}})
 
     data = cl.PlannedClips(plan, args.train_root, height, width)
-    loader = DataLoader(Subset(data, range(seen, max(seen, min(args.samples, len(data))))), batch_size=args.batch,
+    last = max(seen, min(args.samples, len(data)))
+    kept = SavedLatents(args.read_latents)
+    data.without_video = kept.whole_batches(seen, last, args.batch)
+    if data.without_video:
+        print(f"{len(data.without_video)} of {last - seen} clips are read from {args.read_latents}", flush=True)
+    loader = DataLoader(Subset(data, range(seen, last)), batch_size=args.batch,
                         num_workers=args.workers, pin_memory=device.type == "cuda", drop_last=True,
                         prefetch_factor=4 if args.workers else None)
     grid = wt.make_scheduler(30, args.shift).sigmas[:-1].float()
     latents = LatentLog(args.save_latents)
     rms = torch.tensor(FEATURE_RMS, device=device)
     start = saved = mark = time.time()
-    mark_seen, waited, losses, bins, joint_losses, rows = seen, 0.0, [], {}, [], []
+    mark_seen, waited, losses, bins, joint_losses, motion_losses, rows = seen, 0.0, [], {}, [], [], []
     before = seen  # clips seen at the last optimizer step
     fetch = time.time()
     for micro, (frames, actions, clips) in enumerate(loader, 1):
         waited += time.time() - fetch
         rng = torch.Generator(device).manual_seed(args.seed * 1_000_003 + seen)  # the noise depends only on the position
-        x0 = vae.encode(frames)
+        encode = frames.numel() > 0
+        x0 = vae.encode(frames) if encode else kept.get(clips).to(device, torch.float32)
         b = len(x0)
         used = torch.rand(b, device=device, generator=rng) >= args.action_dropout
-        feats = action_features(actions).to(device) * used[:, None, None]
+        feats = action_input.features(actions).to(device) * used[:, None, None]
         sigma = wt.sample_sigma(b, device, args.shift, args.grid_prob, grid, rng)
         noise = torch.randn(x0.shape, device=device, generator=rng)
         s = sigma.view(b, 1, 1, 1, 1)
@@ -445,11 +528,14 @@ def main() -> None:
         noisy = act_target = None
         if args.joint_prob > 0:
             noisy = torch.rand(b, device=device, generator=rng) < args.joint_prob
-            clean = action_features(actions).to(device)
+            clean = action_input.features(actions).to(device)
             act_noise = torch.randn(clean.shape, device=device, generator=rng)
             act_target = act_noise - clean / rms
             level = sigma.view(b, 1, 1)
             feats = torch.where(noisy[:, None, None], (1 - level) * clean + level * act_noise * rms, feats)
+        if judge is not None:  # a clip whose actions were hidden cannot follow them
+            drawn, want = judge.draw(x0.shape, rng, device), rd.relative_z(actions.float(), action_std).to(device)
+            told = used if noisy is None else used & ~noisy
         errors = []
 
         def loss_fn(v: torch.Tensor, v_act: torch.Tensor | None = None) -> torch.Tensor:
@@ -459,11 +545,16 @@ def main() -> None:
                 e_act = (v_act.float() - act_target).pow(2).mean(dim=(1, 2)) * noisy
                 joint_losses.append((e_act.sum().detach(), noisy.sum()))
                 e = e + args.joint_weight * e_act
+            if judge is not None:
+                e_motion = judge(v, xt, sigma, want, drawn) * told
+                motion_losses.append((e_motion.sum().detach(), told.sum()))
+                e = e + args.motion_loss * e_motion
             return e.mean() / args.accum
 
         model.loss_backward(xt, sigma, feats, loss_fn, keep=keep, noisy=noisy)
         seen += b
-        latents.add(clips, x0, actions)
+        if encode:
+            latents.add(clips, x0, actions)
         for c, lvl, e in zip(clips.tolist(), sigma.tolist(), errors[0].tolist()):
             bins.setdefault(min(int(lvl * 4), 3), []).append(e)
             losses.append(e)
@@ -491,12 +582,14 @@ def main() -> None:
                  "by_sigma": [round(float(np.mean(bins[k])), 3) if k in bins else None for k in range(4)],
                  **({"action": round(float(sum(e for e, _ in joint_losses) / max(sum(int(n) for _, n in joint_losses), 1)), 4)}
                     if joint_losses else {}),
+                 **({"motion": round(float(sum(e for e, _ in motion_losses) / max(sum(int(n) for _, n in motion_losses), 1)), 4)}
+                    if motion_losses else {}),
                  "s_per_clip": round(pace, 3), "hours_to_go": round((args.samples - seen) * pace / 3600, 1),
                  "session_reaches": int(min(args.samples, seen + max(left, 0) / pace)),
                  "wait_share": round(waited / (time.time() - mark), 2),
                  "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device.type == "cuda" else 0})
             log_clips(rows)
-            losses, bins, waited, mark, mark_seen, joint_losses, rows = [], {}, 0.0, time.time(), seen, [], []
+            losses, bins, waited, mark, mark_seen, joint_losses, motion_losses, rows = [], {}, 0.0, time.time(), seen, [], [], []
         crossed = lambda every, was=before: bool(every) and seen // every > was // every
         before = seen
         if val is not None and (crossed(args.val_every) or step == 1):
