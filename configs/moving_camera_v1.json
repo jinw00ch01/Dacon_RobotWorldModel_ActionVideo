@@ -1,0 +1,21 @@
+{
+ "name": "moving_camera_v1",
+ "reason": "camera mounted on the arm: the whole image moves with the action; eval cameras are fixed",
+ "measure": "tools/analysis/moving_camera.py, median border share > 0.6",
+ "border_share": {
+  "Chojins/chess_game_001_blue_stereo": 0.9,
+  "lirislab/guess_who_so100": 0.87,
+  "Chojins/chess_game_001_red_stereo": 0.85,
+  "Chojins/chess_game_000_white_red": 0.68
+ },
+ "next_highest": [
+  "lirislab/close_top_drawer_teabox",
+  0.49
+ ],
+ "datasets": [
+  "Chojins/chess_game_000_white_red",
+  "Chojins/chess_game_001_blue_stereo",
+  "Chojins/chess_game_001_red_stereo",
+  "lirislab/guess_who_so100"
+ ]
+}
