@@ -48,7 +48,7 @@ eval 216클립 가운데 **52클립(24%)** 은 어긋난 관절을 상대값으�
 - 큰 모델은 `wmgen/c3/stage.py` 가 guidance 를 고른 뒤 `v5_run` 을 부른다. 두 스크립트의 옵션이 서로 맞는지 `tests/test_v5_gate.py` 가 본다. 처음에는 옵션 이름이 달라서, 그대로 두었으면 guidance 클립 256개를 만든 뒤 판정 직전에 멈췄을 것이다.
 - 독립 검증은 `tools/verify/verify_stage.py` 다. 재채점과 판정 말고도 판정에 쓴 임계값이 등록한 값인지, 세트마다 `gen_stats.json` 의 설정이 등록한 대로인지, guidance 를 규칙대로 골랐는지 본다. N1 은 이렇게 건다 (학습 전 VAE 확인에서 해상도가 바뀌면 `size` 도 바꾼다):
   ```
-  & $py -m wm_ops job start --kind cpu --timeout 864000 --name verify-c3-n1 -- $py tools/verify/verify_stage.py --gate C:/Dacon/WM_Shared/c3_gates/n1 --submission C:/Dacon/WM_Shared/submissions/c3_n1 --adapter C:/Dacon/WM_Shared/c3/runs/n1/adapter_0064000.pt --sweep C:/Dacon/WM_Shared/c3_gates/n1_guidance --net-blowups --expect size=[256,320] shift=5.0 adapter_clips=64000
+  & $py -m wm_ops job start --kind cpu --timeout 864000 --name verify-c3-n1 -- $py tools/verify/verify_stage.py --gate C:/Dacon/WM_Shared/c3_gates/n1 --submission C:/Dacon/WM_Shared/submissions/c3_n1 --adapter C:/Dacon/WM_Shared/c3/runs/n1/adapter_0064000.pt --sweep C:/Dacon/WM_Shared/c3_gates/n1_guidance --net-blowups --expect "size=[256, 320]" shift=5.0 adapter_clips=64000
   ```
 - G3 이 없는 옛 코드로 돈 판정은 통과로 나와도 독립 검증에서 걸린다. 판정 작업은 뜰 때 리드 복제본에 있는 코드로 돌므로, v5 판정을 다시 걸기 전에 복제본에 이 변경을 합친다.
 

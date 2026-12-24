@@ -8,7 +8,9 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 
-from wmgen import v5_gate, v5_run
+from wmgen import gen_cosmos_ac, v5_gate, v5_run
+from wmgen.c3 import gen as c3_gen
+from wmgen.c3 import stage
 
 
 def scores(n: int, **shift: float) -> pd.DataFrame:
@@ -156,6 +158,33 @@ class V5RunPipelineTest(unittest.TestCase):
         self.assertEqual(sum(module == "wmgen.c3.gen" for module, *_ in seen), 4)
         self.assertNotIn("wmgen.gen_cosmos_ac", [module for module, *_ in seen])
         self.assertIn("--net-blowups", next(o for module, o, _ in seen if module == "wmgen.v5_gate"))
+
+    def test_the_cosmos3_job_hands_over_options_this_script_knows(self):
+        """wmgen.c3.stage gets here after an hour of guidance clips, so a renamed option would cost a night."""
+        handed = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "n1_guidance").mkdir()
+            (tmp / "a.pt").touch()
+            argv = ["stage", "--adapter", str(tmp / "a.pt"), "--out", str(tmp / "n1"), "--submission", str(tmp / "sub")]
+            with mock.patch.multiple(stage, sweep=lambda *_: {0: 0.26, 1: 0.25, 2: 0.24, 3: 0.25}, run=lambda *cmd: handed.append(cmd)), \
+                    mock.patch.object(sys, "argv", argv):
+                stage.main()
+        ((module, *cmd),) = handed
+        self.assertEqual(module, "wmgen.v5_run")
+        opts = dict(zip(cmd[::2], cmd[1::2]))
+        seen = self.calls(True, *(x for k, v in opts.items() if k not in ("--soup", "--out", "--submission") for x in (k, v)))
+        made = [(folder, o["--abs-mode"], o["--guidance"], o["--steps"]) for module, o, folder in seen if module == "wmgen.c3.gen"]
+        self.assertEqual(made, [("clean192", "auto", "2", "30"), ("offset64", "keep", "2", "30"), ("clean64", "rel", "2", "30"), ("eval", "auto", "2", "30")])
+        self.assertIn("--net-blowups", next(o for module, o, _ in seen if module == "wmgen.v5_gate"))
+
+    def test_both_generators_take_the_flags(self):
+        argv = ["gen", "--adapter", "a.pt", "--eval-root", "x", "--out", "y", "--guidance", "2", "--steps", "30", "--seed", "0",
+                "--abs-mode", "auto", "--abs-mode", "rel"]
+        for main, owner, first_step in ((gen_cosmos_ac.main, gen_cosmos_ac, "load_adapted"), (c3_gen.main, c3_gen.wt, "find_snapshot")):
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(owner, first_step, side_effect=KeyError):
+                with self.assertRaises(KeyError):  # argparse would have exited before
+                    main()
 
 
 class V5RunFolderTest(unittest.TestCase):
