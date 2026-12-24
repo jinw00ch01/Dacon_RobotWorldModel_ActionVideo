@@ -50,11 +50,11 @@
 | 모델 | Cosmos-Predict2.5-2B 행동 조건 모델(동결), LoRA r32, 새로 만든 6관절 행동 임베더, Wan2.1 VAE |
 | 실행 환경 | Windows 11 노트북(RTX 5060 Laptop 8GB)에서 데이터 준비, 생성, 채점. 본 학습은 Colab A100 |
 | 결과 | Public 0.2263, Private 0.2141. 공식 베이스라인은 Public 0.517, 첫 프레임 반복은 0.3021 |
-| 규모 | Python 약 7,100줄(외부 변환 스크립트 약 1,000줄 포함), 단위 테스트 36개, 리더보드 제출 6회 |
+| 규모 | Python 약 7,100줄(외부 변환 스크립트 약 1,000줄 포함), 단위 테스트 40여 개, 리더보드 제출 6회 |
 
 평가 장면 두 종류는 학습 데이터에 없고, 그중 하나는 관절 원점이 학습 로봇들과 다른 로봇이다. 대회 규칙은 제출킷의 평가 모델을 영상 선택에 쓰지 못하게 한다. 그래서 이 저장소에는 생성 모델(`wmgen`) 말고도 직접 만든 채점기(`wmscore`)와 GPU 한 장을 나눠 쓰는 작업 실행기(`wm_ops`)가 함께 들어 있다.
 
-시작할 때 세운 목표는 Public 0.15 였고, 거기에는 닿지 못했다. 원인으로 본 것과 준비만 해 둔 다음 학습은 [13장](#13-한계와-다음-단계)에 적었다.
+시작할 때 세운 목표는 Public 0.15 였고, 거기에는 닿지 못했다. 원인으로 본 것과 준비만 해 둔 다음 학습은 [13장](#13-한계와-다음-단계)에 적었다. 2026-12-25 부터 목표는 Public 1위다([`docs/TARGETS.md`](docs/TARGETS.md)).
 
 사람 한 명이 방향과 규칙을 정하고 제출을 판단했으며, 코드 작성과 실험은 Claude 에이전트 두 개(리드, 검증)가 맡았다. 나눈 방식은 [9장](#9-역할-분담)에 있다.
 
@@ -99,7 +99,7 @@ flowchart TB
   end
   subgraph SUB["제출"]
     direction LR
-    KIT["제출킷<br/>CSV 생성에만 사용"] --> UP["사람이 업로드"]
+    KIT["제출킷<br/>CSV 생성에만 사용"] --> UP["DACON 제출"]
   end
   PREP --> TRAIN --> GEN --> VAL
   VAL -->|통과| SUB
@@ -111,17 +111,17 @@ flowchart TB
 | [`wmscore/`](wmscore) | 자체 채점기와 홀드아웃 세트 | [`score.py`](wmscore/score.py), [`features.py`](wmscore/features.py), [`idm.py`](wmscore/idm.py), [`build_holdout.py`](wmscore/build_holdout.py) |
 | [`wm_ops/`](wm_ops) | 작업 대기열, 실행기, GPU 나눠 쓰기 | [`jobs.py`](wm_ops/jobs.py), [`worker.py`](wm_ops/worker.py), [`gpu_share.py`](wm_ops/gpu_share.py), [`gpu_turn.py`](wm_ops/gpu_turn.py) |
 | [`harness/`](harness) | 실행 환경 점검, 실행마다 증거 기록 | [`__main__.py`](harness/__main__.py) |
-| [`tools/`](tools) | 데이터 인덱스, 분할, 분석 스크립트 | [`data_index/build_index.py`](tools/data_index/build_index.py), [`data_index/make_split.py`](tools/data_index/make_split.py), [`analysis/`](tools/analysis) |
+| [`tools/`](tools) | 데이터 인덱스, 분할, 분석, 점수 판독 스크립트 | [`data_index/build_index.py`](tools/data_index/build_index.py), [`data_index/make_split.py`](tools/data_index/make_split.py), [`analysis/`](tools/analysis) |
 | [`colab/`](colab) | 본 학습 노트북(v1 ~ v5) | [`train_cosmos_ac_v4aug.ipynb`](colab/train_cosmos_ac_v4aug.ipynb), [`train_cosmos_ac_v5.ipynb`](colab/train_cosmos_ac_v5.ipynb) |
 | [`configs/`](configs) | 홀드아웃 분할, 오프셋 범위, 판정용 시험 세트 설계 | [`splits/holdout_v1.json`](configs/splits/holdout_v1.json), [`offset_envelope.json`](configs/offset_envelope.json) |
-| [`tests/`](tests) | 단위 테스트 36개 | [`test_offset_route.py`](tests/test_offset_route.py), [`test_wm_ops.py`](tests/test_wm_ops.py) |
+| [`tests/`](tests) | 단위 테스트 | [`test_offset_route.py`](tests/test_offset_route.py), [`test_wm_ops.py`](tests/test_wm_ops.py) |
 
 ### 에이전트와 작업 실행기
 
 ```mermaid
 %%{init: {"flowchart": {"subGraphTitleMargin": {"top": 4, "bottom": 18}}}}%%
 flowchart TB
-  P["사람<br/>방향, 규칙, 리더보드 업로드"]
+  P["사람<br/>방향, 규칙"]
   subgraph AG["노트북의 Claude 스레드"]
     direction LR
     LEAD["리드 에이전트<br/>모델 코드, GPU 작업,<br/>제출 후보"]
@@ -331,7 +331,7 @@ flowchart TB
   end
   subgraph S3["3 · 제출"]
     direction LR
-    CSV["평가 클립 생성<br/>CSV, 두 에이전트의 QA"] --> UP["사람이 업로드"]
+    CSV["평가 클립 생성<br/>CSV, 두 에이전트의 QA"] --> UP["DACON 제출"]
   end
   subgraph S4["4 · 리더보드 판독"]
     direction LR
@@ -372,7 +372,7 @@ GPU 작업 하나가 생성, 앵커, 채점, 판정을 끝내고([`c2_run.py`](w
 | 업로더 단위 홀드아웃 | 에피소드 무작위 분할 | 평가가 새 환경이라, 같은 업로더의 장면이 양쪽에 섞이면 검증이 쉬워진다 |
 | 평가 분포 차이는 추론 규칙으로 처리 | 평가 입력에 맞춘 학습 | 대회 규칙 3 이 평가 데이터를 학습에 쓰는 것을 금지한다. 규칙의 상수는 학습 데이터에서만 구했다 |
 | 본 학습만 Colab | 전부 노트북, 또는 GPU 대여 | 8k 스텝에 Colab 은 약 2.7시간이다. 대여는 알아보기만 하고 쓰지 않았다([`docs/GPU_RENTAL.md`](docs/GPU_RENTAL.md)) |
-| 에이전트는 사람이 보는 스레드로만 실행 | 무인 반복 실행 | 에이전트가 스스로 권한을 넓히는 구성을 권한 검사가 막았다. 리더보드 업로드도 사람만 하기로 정했다 |
+| 에이전트는 사람이 보는 스레드로만 실행 | 무인 반복 실행 | 에이전트가 스스로 권한을 넓히는 구성을 권한 검사가 막았다. 리더보드 업로드도 처음에는 사람만 했고, 2026-12-25 부터는 검증을 통과한 CSV 를 제출 스레드가 낸다 |
 
 ## 7. 문제 해결 사례
 
@@ -448,18 +448,19 @@ GPU 작업 하나가 생성, 앵커, 채점, 판정을 끝내고([`c2_run.py`](w
 python -m unittest discover -s tests -t .
 ```
 
-테스트 36개가 배경 앵커, 행동 임베더와 timestep 임베딩, 체크포인트 평균, 오프셋 라우팅과 판정 함수, 판정용 시험 세트 설계, 분할에서 업로더가 겹치지 않는지, 작업 대기열과 GPU 차례, mp4 입출력, 채점기 전처리를 확인한다.
+테스트가 배경 앵커, 행동 임베더와 timestep 임베딩, 체크포인트 평균, 오프셋 라우팅과 판정 함수, 판정용 시험 세트 설계, 분할에서 업로더가 겹치지 않는지, 작업 대기열과 GPU 차례, mp4 입출력, 채점기 전처리를 확인한다.
 
 ## 9. 역할 분담
 
 | 주체 | 맡은 일 |
 |---|---|
-| 사람 | 목표 설정, 대회 규칙 해석의 최종 결정, 장비와 Colab 사용 결정, 대회 데이터에서 만든 잠재 캐시의 Drive 복사, 제출 후보 검토와 리더보드 업로드, GPU 작업의 중단과 재개 지시 |
+| 사람 | 목표 설정, 대회 규칙 해석의 최종 결정, 장비와 Colab 사용 결정, 대회 데이터에서 만든 잠재 캐시의 Drive 복사, 최종 채점 파일 선택, GPU 작업의 중단과 재개 지시 |
 | 리드 에이전트(Claude) | 모델 코드와 통합, GPU 작업, 판정 사전 등록, 제출 후보 영상과 CSV 생성 |
 | 검증·데이터 에이전트(Claude) | 데이터 인덱스와 홀드아웃 분할, 리드가 보고한 점수의 독립 재계산, 생성 영상 QA, 사전 등록 내용 검토 |
+| 제출 에이전트(Claude) | 검증을 통과한 CSV 를 DACON 에 제출, 점수 기록 (2026-12-25 부터) |
 | PR 관리 에이전트(Claude) | PR 검토와 테스트, `main` 병합 |
 
-에이전트가 따르는 규칙은 [`CLAUDE.md`](CLAUDE.md) 와 [`.claude/roles/`](.claude/roles) 에 있다. 대회 규칙을 어길 수 있는 일은 작업 규칙으로 막아 두었다. 평가 데이터는 추론 입력으로만 쓰고, 제출킷은 CSV 를 만들 때만 별도 가상환경에서 실행하며, 리더보드 업로드는 사람만 한다. 에이전트 사이의 진행 상황은 [`docs/STATUS.md`](docs/STATUS.md) 한 곳에 날짜와 함께 쌓았다.
+에이전트가 따르는 규칙은 [`CLAUDE.md`](CLAUDE.md) 와 [`.claude/roles/`](.claude/roles) 에, 되풀이되는 절차는 [`.claude/skills/`](.claude/skills) 에 있다. 대회 규칙을 어길 수 있는 일은 작업 규칙으로 막아 두었다. 평가 데이터는 추론 입력으로만 쓰고, 제출킷은 CSV 를 만들 때만 별도 가상환경에서 실행하며, 리더보드에는 사전 등록한 판정과 독립 검증을 통과한 CSV 만 낸다. 에이전트 사이의 진행 상황은 [`docs/STATUS.md`](docs/STATUS.md) 한 곳에 날짜와 함께 쌓았다.
 
 ## 10. 빠른 시작
 
@@ -518,13 +519,14 @@ python -m wm_ops status
 ├── wmscore/          자체 채점기, 역동역학 모델, 홀드아웃 세트
 ├── wm_ops/           작업 대기열, 실행기, GPU 나눠 쓰기
 ├── harness/          환경 점검과 실행 증거
-├── tools/            데이터 인덱스, 분할, 분석
+├── tools/            데이터 인덱스, 분할, 분석, 점수 판독
 ├── colab/            학습 노트북 v1 ~ v5
 ├── configs/          분할, 오프셋 범위, 시험 세트 설계
 ├── scripts/          설치와 복제본 생성 (PowerShell)
 ├── tests/            단위 테스트
 ├── third_party/      Cosmos 가중치 변환 스크립트
-└── docs/             분석, 계획, 현황판, 실험 기록
+├── .claude/          에이전트 역할과 스킬
+└── docs/             분석, 계획, 목표, 현황판, 실험 기록
 ```
 
 대회 데이터(`open/`), 가중치, 생성 영상(mp4)은 저장소에 올리지 않는다.
@@ -533,18 +535,20 @@ python -m wm_ops status
 
 | 문서 | 내용 |
 |---|---|
+| [`docs/TARGETS.md`](docs/TARGETS.md) | Public 1위까지의 단계별 목표, 지표별 참고 목표와 근거 |
 | [`docs/DATA_ANALYSIS.md`](docs/DATA_ANALYSIS.md) | 과제, 학습·평가 데이터, 채점기 동작 분석과 거기서 나온 설계 결론 |
-| [`docs/MODEL_PLAN.md`](docs/MODEL_PLAN.md) | 8GB 에서 성립시키는 원칙, 백본 후보, 구조, 검증 체계, 단계별 목표 |
+| [`docs/MODEL_PLAN.md`](docs/MODEL_PLAN.md) | 8GB 에서 성립시키는 원칙, 백본 후보, 구조, 검증 체계, 2026-10-05 에 세운 단계 |
 | [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md) | 제출과 주요 실험을 한 줄씩. 설정, 커밋, 자체 점수, 리더보드 점수, 시간 |
 | [`docs/STATUS.md`](docs/STATUS.md) | 에이전트가 함께 쓰는 현황판. 결정, 사전 등록한 판정과 결과 |
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | 에이전트 구성, 작업 실행기, GPU 나눠 쓰기 |
 | [`docs/REMOTE.md`](docs/REMOTE.md) | 다른 노트북에서 Colab 학습을 돌릴 때의 안내 |
 | [`docs/GPU_RENTAL.md`](docs/GPU_RENTAL.md) | 클라우드 GPU 를 알아본 기록(사용하지 않음) |
 | [`CLAUDE.md`](CLAUDE.md) | 사람과 에이전트가 함께 따르는 작업 규칙 |
+| [`.claude/skills/`](.claude/skills) | 후보 판정, DACON 제출, Ultra 작업, PR 병합 절차 |
 
 ## 13. 한계와 다음 단계
 
-- 목표였던 Public 0.15 에 닿지 못했다. 최종은 Public 0.2263, Private 0.2141 이다.
+- 처음 목표였던 Public 0.15 에 닿지 못했다. 지금까지 최고는 Public 0.2263, Private 0.2141 이다. 새 목표와 단계는 [`docs/TARGETS.md`](docs/TARGETS.md) 에 있다.
 - 1차 잠재 캐시가 2.35만 클립뿐이어서 16k 스텝이면 이미 약 2.7 에폭이다. 그 뒤의 학습은 홀드아웃에서만 좋아졌다.
 - 업로더 단위 홀드아웃은 추론 규칙의 효과는 맞혔지만 더 학습한 가중치의 비교에는 쓸 수 없었다. 학습 데이터와 더 다른 환경을 검증 세트로 잡는 방법이 필요하다.
 - 화질 항목이 약하다. 16k 모델의 홀드아웃 DINO 거리는 0.22 로 첫 프레임 반복(0.10)보다 크다. 빠르고 큰 움직임과 팔이 둘인 장면에서 특히 흐트러진다.
