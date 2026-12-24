@@ -42,7 +42,8 @@ class LatentClips:
     where motion is the mean over joints of max_t |a_t - a_0| in z units, so nearly still clips (common in
     the data) are seen less often and the model has to learn to move the arm.
 
-    exclude: datasets ("owner/name") left out of training, e.g. the wrist-camera ones in configs/moving_camera_v1.json.
+    exclude: datasets ("owner/name") left out of training. The reason for leaving one out must not come from eval data
+    (rule 3, docs/STATUS.md 25).
     """
 
     def __init__(self, root: Path | list[Path], seed: int, motion_weight: float = 0.0, floor: float = 0.1,
@@ -176,7 +177,8 @@ def main() -> None:
                     help="start a new run from this adapter's LoRA and embedder (and its step count) with a fresh "
                          "optimizer and a 200-step warmup; ignored once the run has its own adapter_last.pt")
     ap.add_argument("--exclude-list", type=Path, default=None,
-                    help='JSON file whose "datasets" (owner/name) are left out of training, e.g. configs/moving_camera_v1.json')
+                    help='JSON file whose "datasets" (owner/name) are left out of training (never for a reason '
+                         'seen in eval data, rule 3)')
     ap.add_argument("--rel-only", action="store_true",
                     help="no absolute joint reading: the absolute slot carries the relative motion (as --abs-mode rel at "
                          "inference, which wmgen.gen_cosmos_ac then applies by itself)")

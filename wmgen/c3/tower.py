@@ -120,7 +120,7 @@ class LoraSet(nn.Module):
         for i in range(cfg.layers):
             for n in self.targets:
                 out, inp = shapes[n]
-                self.a[f"{i}_{n}"] = nn.Parameter(torch.randn(rank, inp) / rank)  # std 1/r as peft's "gaussian"
+                self.a[f"{i}_{n}"] = nn.Parameter(torch.randn(rank, inp) / math.sqrt(inp))  # same step size per rank at any rank
                 self.b[f"{i}_{n}"] = nn.Parameter(torch.zeros(out, rank))
 
     def pair(self, layer: int, name: str):
