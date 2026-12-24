@@ -84,8 +84,9 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--shift", type=float, default=None, help="default: as trained")
     ap.add_argument("--guidance", type=float, default=0.0)
-    ap.add_argument("--abs-mode", choices=["keep", "auto"], default="keep",
-                    help="auto: relative reading for joints outside the training envelope (wmgen.offset_route, sub5 rule)")
+    ap.add_argument("--abs-mode", choices=["keep", "auto", "rel"], default="keep",
+                    help="keep: absolute reading as trained; auto: relative for joints outside the training envelope "
+                         "(wmgen.offset_route, sub5 rule); rel: relative for every joint")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -109,9 +110,13 @@ def main() -> None:
         feats = []
         for p in chunk:
             actions = np.load(args.eval_root / "actions" / f"{p.stem}.npy")
-            rel = routed_joints(actions, env) if env is not None else None
-            if rel is not None and rel.any():
-                routed[p.stem] = [int(j) for j in np.flatnonzero(rel)]
+            rel = None
+            if args.abs_mode == "rel":
+                rel = np.ones(actions.shape[-1], bool)
+            elif env is not None:
+                rel = routed_joints(actions, env)
+                if rel.any():
+                    routed[p.stem] = [int(j) for j in np.flatnonzero(rel)]
             feats.append(action_features(actions, rel))
         videos = generate(model, vae, images, torch.stack(feats), height, width, args.steps, shift, args.guidance, args.seed)
         for p, frames in zip(chunk, videos):

@@ -88,7 +88,7 @@ class TowerTest(unittest.TestCase):
             xt, sigma, feats = self.inputs()
             target = torch.randn(2, 48, 2, 4, 6, generator=torch.Generator().manual_seed(2))
             loss_fn = lambda v: (v.float() - target).pow(2).mean()
-            loss = model.loss_backward(xt, sigma, feats, loss_fn, keep=keep)
+            loss = model.loss_backward(xt, sigma, feats, loss_fn, fps=30.0, keep=keep)
             got = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
             model.zero_grad(set_to_none=True)
             cos, sin = model.rope(3, 2, 3, 30.0, xt.device)
