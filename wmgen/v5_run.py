@@ -22,7 +22,7 @@ from wmgen.c2_run import IDMS, THRESHOLD, run
 
 SH = Path(r"C:\Dacon\WM_Shared")
 FULL, SUB64, SIM = SH / "holdout_v1", SH / "holdout_v1_sub64", SH / "holdout_v1_sub64_d1"
-NEWER = SH / "holdout_v1_sub64_newdegrees"
+NEWER = SH / "holdout_v1_sub64_newer"  # written as wmgen.conventions.to_newer does (docs/STATUS.md 40)
 EVAL = Path(r"C:\Dacon\RobotWorldModel_ActionVideo\open\data\eval")
 GENERATOR = "wmgen.gen_cosmos_ac"  # the backbone of submission 5, which every candidate is compared with
 # folder, inputs, scoring targets, --abs-mode (None: the candidate pipeline's own)

@@ -49,7 +49,7 @@ NN. (리드, 날짜 시각 KST, GPU 시험 전 사전 등록) 제출 N 후보 = 
    - 규칙 확인: <eval 입력의 통계를 보고 떠올린 설계면 그대로 적는다. 제출킷 출력은 쓰지 않았다>
 ```
 
-- 승과 패의 경계는 `python tools/targets.py read --public <기준의 Public> --private <기준의 Private> --changed <k>` 가 내는 `win_at`, `loss_at` 이다.
+- 승과 패의 경계는 `python tools/targets.py read --public <기준의 Public> --private <기준의 Private> --changed <k>` 가 내는 `win_at`, `loss_at` 이다. 기준 제출이 바뀌어도 이미 등록한 후보의 경계는 그대로 둔다. 그런 후보는 `tools/targets.py` 의 `REGISTERED` 에 이름과 함께 적어 둔다.
 - 추론 규칙 후보의 통과 기준에는 이것을 넣는다: idm_v2 와 idm_v1 각각의 평균 차이 임계값, 창 부트스트랩과 업로더 묶음 부트스트랩의 95% 상한 < 0, 화면 항목(0.3·DINO + 0.3·R3D)이 나빠지지 않음, DINO 가 0.15 넘게 나빠진 창의 수, 규칙이 필요 없는 창에서 치르는 비용.
 - 가중치 후보는 나빠지지 않았는지만 본다. v5 는 깨끗한 192창에서 dT ≤ +0.005 (두 IDM 모두), 화면 ≤ +0.005, DINO 가 0.15 넘게 나빠진 창 ≤ 4, 관절 기준점을 옮긴 64창(D1)에서 dT ≤ +0.005 (idm_v2), 깨끗한 64창을 전 관절 상대로 만들었을 때 dT ≤ +0.02 (idm_v2) 다.
 - 백본이 바뀐 후보는 같은 실력이어도 창마다 크게 갈린다. `wmgen.v5_run --generator <생성 모듈>` 로 판정하면 나빠진 창 수에서 좋아진 창 수를 빼서 센다. 보드의 동점 폭도 넓힌다 (STATUS 26, `docs/VERIFY_C3_GATE.md`).
@@ -113,7 +113,7 @@ CSV: C:\Dacon\WM_Shared\submissions\subN\<이름>.csv, <바이트>, sha256 <값>
 
 ## 5. 점수 판독과 기록
 
-`python tools/targets.py read --public <값> --private <값> --changed <k>` 의 `verdict` 를 따른다. 사전 등록한 동점 폭이 따로 있으면 `--band` 로 넣는다.
+`python tools/targets.py read --public <값> --private <값> --changed <k>` 의 `verdict` 를 따른다. 사전 등록한 동점 폭이 따로 있으면 `--band` 로 넣는다. 전의 기준 제출과 비교하기로 등록한 후보(v5 의 둘, N1, N12)는 `--changed` 대신 `--candidate <이름>` 으로 읽는다.
 
 | 결과 | 할 일 |
 |---|---|

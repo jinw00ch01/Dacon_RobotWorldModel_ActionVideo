@@ -21,7 +21,7 @@ PASS = G1, G2 and G3. Also reported: per-uploader dT, the components, the window
 
 --true-angles, for a model that also gets the gripper's path, which only follows from true joint angles (docs/STATUS.md 31):
 the offset set and the relative route take the zero points away, so both are generated and reported but not judged. G2 is
-instead holdout_v1_sub64_newdegrees, the 64 windows with their commands written the way newer LeRobot versions count, which
+instead holdout_v1_sub64_newer, the 64 windows with their commands written the way newer LeRobot versions count, which
 the pipeline has to recognize and rewrite: mean dT(idm_v2) <= G2_MAX_DT against the model's own videos of the same windows.
 PASS = G1 and this G2, with the two other sets complete.
 

@@ -33,14 +33,19 @@ def window(lift, elbow, flex, seed=0):
 
 class ConversionTest(unittest.TestCase):
     def test_formula_of_the_documentation(self):
-        x = window((120, 80), (100, 60), (60, 70))
+        x = window((120, 80), (100, 60), (60, 70)) + np.float32([0, 0, 0, 0, 40, 0])
         before = x.copy()
         y = to_newer(x)
         np.testing.assert_array_equal(x, before)
-        np.testing.assert_array_equal(y[:, [0, 3, 4, 5]], x[:, [0, 3, 4, 5]])
+        np.testing.assert_array_equal(y[:, [0, 3, 5]], x[:, [0, 3, 5]])
+        np.testing.assert_array_equal(y[:, 4], -x[:, 4])
         np.testing.assert_allclose(y[:, 1], -(x[:, 1] - 90), rtol=1e-6)
         np.testing.assert_allclose(y[:, 2], x[:, 2] - 90, rtol=1e-6)
         np.testing.assert_allclose(to_older(y), x, atol=1e-4)
+        no_wrist = y.copy()
+        no_wrist[:, 4] = x[:, 4]
+        np.testing.assert_array_equal(newer_gate.as_written(x), no_wrist)
+        self.assertEqual((looks_newer(y), looks_newer(x)), (looks_newer(no_wrist), False))  # the rule does not look at the wrist
 
     def test_batches_and_torch(self):
         x = np.stack([window((120, 80), (100, 60), (60, 70), s) for s in range(3)])
