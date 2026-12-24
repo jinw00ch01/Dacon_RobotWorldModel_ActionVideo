@@ -1,3 +1,6 @@
+import argparse
+import os
+import pathlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +33,36 @@ class LatentClipsTest(unittest.TestCase):
             np.testing.assert_allclose(data.p, np.array([2, 4 * 5 / 16, 4 * 11 / 16]) / 6)  # sqrt(4) : sqrt(16)
             self.assertEqual(tuple(act.shape), (16, 16, 6))
             self.assertTrue(set(lat.unique().tolist()) <= {1.0, 2.0, 3.0})
+
+
+FOREIGN = "WindowsPath" if os.name == "posix" else "PosixPath"
+
+
+class PathOfTheOtherSystem:
+    """Pickles as a Path that was saved on Windows (when this runs on Linux) or on Linux (when it runs on Windows)."""
+
+    def __reduce__(self):
+        return getattr(pathlib, FOREIGN), ("runs", "idm.pt")
+
+
+class CheckpointTest(unittest.TestCase):
+    def test_a_run_can_move_between_windows_and_linux(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            path = Path(tmp) / "adapter_last.pt"
+            torch.save({"step": 17000, "args": {"aux_idm": PathOfTheOtherSystem(), "rank": 32}}, path)
+            with self.assertRaises(NotImplementedError):
+                torch.load(path, weights_only=False)
+            before = getattr(pathlib, FOREIGN)
+            state = tr.load_checkpoint(path)
+            self.assertIs(getattr(pathlib, FOREIGN), before)
+        self.assertEqual((state["step"], state["args"]["rank"], state["args"]["aux_idm"].name), (17000, 32, "idm.pt"))
+
+    def test_new_checkpoints_hold_no_path_objects(self):
+        args = argparse.Namespace(latents=[Path("a"), Path("b")], out=Path("run"), aux_idm=Path("idm.pt"), init_adapter=None,
+                                  aux_sigma=(0.05, 0.45), rank=32)
+        stored = tr.settings(args)
+        self.assertEqual({k: type(v) for k, v in stored.items()},
+                         {"latents": str, "out": str, "aux_idm": str, "init_adapter": type(None), "aux_sigma": tuple, "rank": int})
 
 
 if __name__ == "__main__":
