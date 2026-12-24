@@ -1,11 +1,14 @@
 """Find training datasets whose camera moves with the arm (CPU, well under a minute, training videos only).
 
-The eval scenes have fixed cameras. A wrist camera changes nearly the whole image whenever the arm moves, which teaches
-the generator to move the background with the action. Per dataset we take a few episodes, compare frames 16 apart (one
-training window) and report the median share of pixels that change by more than THRESHOLD (0-255, blurred, 160x120), for
-the whole image and for a 12-pixel border, which a fixed camera leaves mostly alone. Datasets above --border are listed.
+A report only: the list is not used to choose training data. The idea came from seeing that the eval cameras are fixed,
+and eval data must not shape training in any form (rule 3, docs/STATUS.md 25).
 
-python tools/analysis/moving_camera.py --out configs/moving_camera_v1.json
+A wrist camera changes nearly the whole image whenever the arm moves, which teaches the generator to move the
+background with the action. Per dataset we take a few episodes, compare frames 16 apart (one training window) and
+report the median share of pixels that change by more than THRESHOLD (0-255, blurred, 160x120), for the whole image and
+for a 12-pixel border, which a fixed camera leaves mostly alone. Datasets above --border are listed.
+
+python tools/analysis/moving_camera.py --out work/moving_camera.json
 """
 from __future__ import annotations
 
