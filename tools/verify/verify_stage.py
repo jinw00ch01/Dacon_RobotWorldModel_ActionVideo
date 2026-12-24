@@ -31,6 +31,7 @@ IDMS = ("idm_v2", "idm_v1")
 D1 = os.path.join(SH, "holdout_v1_sub64_d1")  # SUB64 with shifted commands
 PARTS = {"full": (FULL, FULL, "auto"), "shift": (D1, SUB64, "keep"), "rel": (SUB64, SUB64, "rel")}  # gate folder: inputs, scoring targets, --abs-mode
 NEW64 = os.path.join(SH, "holdout_v1_sub64_newdegrees")  # SUB64 with commands as newer LeRobot software writes them
+POSE_PARTS = {**PARTS, "newer": (NEW64, SUB64, "auto")}  # one more set for a model that reads gripper poses (STATUS 31)
 MIRRORED_AT = 3.0  # STATUS 29: threshold for a robot that counts lift and elbow backwards
 RULE = {"ANCHOR_MARGIN": 0.003, "G1_MAX_DT": 0.005, "G1_MAX_VISUAL": 0.005, "G1_MAX_BLOWUPS": 4, "DINO_BLOWUP": 0.15,
         "G2_MAX_DT": 0.005, "G3_MAX_DT": 0.02}  # copied from the text, not from wmgen.v5_gate
@@ -82,12 +83,15 @@ def baselines():
     return out
 
 
-def judge(sets, bases, net_blowups=False):
-    """The registered rule. sets: {part: {("t20" | "raw", idm): table}}, bases: {part: {idm: table}}; a missing part fails."""
+def judge(sets, bases, net_blowups=False, pose=False):
+    """The registered rule. sets: {part: {("t20" | "raw", idm): table}}, bases: {part: {idm: table}}; a missing part fails.
+    pose: the model reads gripper poses (STATUS 31). Its G2 are the windows written the newer way, against its own videos of
+    the same windows as recorded. The shifted and the relative windows must be there, but how good they are does not count."""
     gain = {m: float(sets["full"]["raw", m]["T"].mean() - sets["full"]["t20", m]["T"].mean()) for m in IDMS}
     arm = "raw" if all(g < -RULE["ANCHOR_MARGIN"] for g in gain.values()) else "t20"
     out = {"anchor": "none" if arm == "raw" else "t20", "raw_minus_t20_T": gain}
-    d = {p: {m: s[arm, m] - bases[p][m] for m in IDMS} for p, s in sets.items()}
+    own = {m: sets["full"][arm, m] for m in IDMS}
+    d = {p: {m: s[arm, m] - (own[m].reindex(s[arm, m].index) if p == "newer" else bases[p][m]) for m in IDMS} for p, s in sets.items()}
     for p in d:
         out[p] = {m: {"n": int(x["T"].notna().sum()), **{c: float(x[c].mean(skipna=False)) for c in x}} for m, x in d[p].items()}
     dino, limit = d["full"]["idm_v2"]["dino"], RULE["DINO_BLOWUP"]
@@ -98,9 +102,11 @@ def judge(sets, bases, net_blowups=False):
     f = out["full"]
     out["G1"] = (f["idm_v2"]["n"] == 192 and all(f[m]["T"] <= RULE["G1_MAX_DT"] for m in IDMS)
                  and f["idm_v2"]["visual"] <= RULE["G1_MAX_VISUAL"] and out["ruined_windows"] <= RULE["G1_MAX_BLOWUPS"])
-    for g, p in (("G2", "shift"), ("G3", "rel")):
-        out[g] = p in d and out[p]["idm_v2"]["n"] == 64 and out[p]["idm_v2"]["T"] <= RULE[g + "_MAX_DT"]
-    out["PASS"] = out["G1"] and out["G2"] and out["G3"]
+    complete = lambda p: p in d and out[p]["idm_v2"]["n"] == 64
+    judged = {"G2": "newer"} if pose else {"G2": "shift", "G3": "rel"}
+    for g, p in judged.items():
+        out[g] = complete(p) and out[p]["idm_v2"]["T"] <= RULE[g + "_MAX_DT"]
+    out["PASS"] = all(out[g] for g in ("G1", *judged)) and complete("shift") and complete("rel")
     return out
 
 
@@ -281,9 +287,12 @@ def main():
     if sources:
         report["problems"] += check_soup(model, sources)
     trained = trained_with(model) if args.adapter else None
+    pose = trained is not None and trained.get("action_input", "joints") != "joints"
     rule = {**RULE, "net_blowups": args.net_blowups}
     report["problems"] += [f"the gate used {k} {lead['thresholds'].get(k)}, registered {v}" for k, v in rule.items()
                            if lead["thresholds"].get(k) != v]
+    if bool(lead["thresholds"].get("true_angles")) != pose:
+        report["problems"].append(f"the gate used the rule for {'joint' if pose else 'pose'} inputs")
     if args.sweep:
         folders = {g: os.path.join(args.sweep, f"g{g}") for g in range(4)}
         for g, folder in folders.items():
@@ -292,7 +301,7 @@ def main():
         report["T_by_guidance"] = {g: float(scores[f"g{g}", "idm_v2"]["T"].mean()) for g in folders}
         want["guidance"] = choose_guidance(report["T_by_guidance"])
     sets = {}
-    for part, (inputs, targets, abs_mode) in PARTS.items():
+    for part, (inputs, targets, abs_mode) in (POSE_PARTS if pose else PARTS).items():
         folder = os.path.join(args.gate, part)
         if not os.path.isdir(folder):  # a gate started from older code
             report["problems"].append(f"the gate has no {part} set")
@@ -300,8 +309,8 @@ def main():
         report["problems"] += check_settings(folder, model, {**want, "abs_mode": abs_mode}, inputs, trained)
         arms = {"t20": os.path.join(folder, "anchor_t20", "videos"), "raw": os.path.join(folder, "raw", "videos")}
         sets[part] = score(f"{tag}_{part}", targets, arms)
-    ours = report["ours"] = judge(sets, bases, args.net_blowups)
-    gates = ("G1", "G2", "G3")
+    ours = report["ours"] = judge(sets, bases, args.net_blowups, pose)
+    gates = [g for g in ("G1", "G2", "G3") if g in ours]
     report["lead"] = {"anchor": lead["anchor_choice"]["anchor"], **{g: lead.get(g, {}).get("pass") for g in gates}, "PASS": lead["PASS"],
                       **{f"{g}_dT": {m: lead[g][m]["dT"] for m in IDMS if m in lead[g]} for g in gates if g in lead}}
     for k in ("anchor", *gates, "PASS"):
