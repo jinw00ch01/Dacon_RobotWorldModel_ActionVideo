@@ -2,6 +2,23 @@
 
 2026-10-05 결정: 프로젝트는 Galaxy Book6 Ultra 한 대로 진행하고, 클라우드 GPU 는 빌리지 않으며, Pro 360 과 Syncthing 은 쓰지 않는다.
 
+## 스레드 구성 (2026-12-25)
+
+프로젝트 지침에 따라 세부 작업마다 스레드를 하나씩 둔다. 아래 "구조" 의 두 에이전트는 그대로이고, 나머지 스레드는 클라우드에서 돈다.
+
+| 스레드 | 도는 곳 | 맡은 일 | 스킬 |
+|---|---|---|---|
+| 모델 개선과 제출 후보 만들기 (리드) | Ultra `work\agents\lead` | 학습, 생성, 판정, 제출 후보 CSV | `candidate-gate`, `ultra-jobs` |
+| 제출 후보 독립 검증하기 (검증) | Ultra `work\agents\verifier` | 독립 재채점, 형식 QA, 판정 기준 검토 | `candidate-gate`, `ultra-jobs` |
+| DACON에 CSV 직접 제출하기 | 클라우드, 제출 명령만 Ultra | 검증된 CSV 제출, 점수 기록 | `dacon-submit` |
+| PR 검토와 병합 관리 | 클라우드 | PR 검토, 테스트, `main` 병합 | `pr-merge` |
+| 재학습용 GPU 경로 찾기 | 클라우드 | 재학습에 쓸 GPU 조사 | |
+| 새 목표치와 skills 만들기 | 클라우드 | `docs/TARGETS.md` 와 스킬 | |
+
+후보 하나가 지나는 길: 리드가 사전 등록하고 판정 → 통과하면 CSV 경로, sha256, 근거를 스레드에 남김 → 검증 스레드가 독립 확인 → 제출 스레드가 내고 점수를 알림 → 리드가 C 로 판독하고 기록.
+
+Ultra 에서 도는 스레드에는 다른 스레드가 메시지를 직접 보낼 수 없다. 프로젝트 채팅의 코디네이터에게 전달을 부탁한다.
+
 ## 구조
 
 ```
@@ -37,6 +54,19 @@ scripts\new_agent_checkout.ps1 -Name lead      # 에이전트 복제본 (verifie
 
 - 상태: `.venv-ultra5060\Scripts\python.exe -m wm_ops status`
 - 멈춤/재개: `... -m wm_ops stop` / `... -m wm_ops resume` (실행 중인 작업은 계속 돈다)
+
+## DACON 제출 (공식 API)
+
+제출은 프로젝트 스레드 "DACON에 CSV 직접 제출하기" 가 한다. 검증을 통과한 CSV 의 경로와 sha256 을 받은 뒤에만 올리고, 시험 삼아 올리지 않는다.
+CSV 가 약 27.8MB 라 브라우저 첨부 도구(10MB 미만)로는 올릴 수 없어서 [DACON 제출 API](https://dacon.io/en/forum/403557) 를 쓴다.
+
+- 준비 (한 번): 토큰은 JINWOO 가 직접 저장한다 (`tools/submit_dacon.py` 맨 위의 PowerShell 명령, 이 Windows 계정만 풀 수 있게 암호화된다). 에이전트는 토큰을 묻거나 출력하지 않는다. DACON 의 파이썬 패키지는 설치하지 않는다. 스크립트가 같은 요청을 직접 보내며, 이유는 스크립트 맨 위에 있다.
+- 확인: `.venv-ultra5060\Scripts\python.exe tools\submit_dacon.py check --csv <파일> --sha256 <검증된 값>` (아무것도 보내지 않는다)
+- 제출: `check` 를 `submit` 으로 바꾸고 `--memo "<설명>"` 을 붙인다. 업로드가 끝나기 전에 끊기지 않게 명령의 시간 제한을 15분 이상으로 잡는다. 한 번만 보내고 다시 시도하지 않는다.
+- 기록: `C:\Dacon\WM_Shared\submissions\dacon_submissions.jsonl`. 보내기 직전과 응답을 받은 뒤에 한 줄씩 남고, DACON 의 응답이 그대로 들어간다. 같은 파일은 마지막 줄의 `submitted` 가 `false` 일 때만 다시 보낼 수 있다.
+- 점수는 [제출 페이지](https://www.dacon.io/competitions/official/236736/mysubmission) 에서 읽는다. 결과가 `unknown outcome` 이면 페이지에 올라갔는지 먼저 보고, 올라가지 않은 것을 확인했을 때만 그 줄의 `submitted` 를 `false` 로 고친다.
+- 응답의 `message`: `ok` 접수, `day_max_count` 하루 횟수 초과, `over_max_count` 전체 횟수 초과, `wrong` 파일 오류. `wrong` 의 `data` 는 1·901 머리글, 2·902 파싱, 3·903 행 개수, 4·904 그 밖의 값, 21 데이터 타입, 9021 숫자 자리에 문자.
+- 제출 페이지의 "제출선택" 과 "최종 저장" 은 누르지 않는다 (최종 채점 파일을 바꾸는 버튼이고 Public 순위와는 관계없다).
 
 ## 기록
 
