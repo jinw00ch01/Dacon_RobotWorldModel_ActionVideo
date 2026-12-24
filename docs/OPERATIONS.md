@@ -55,6 +55,37 @@ scripts\new_agent_checkout.ps1 -Name lead      # 에이전트 복제본 (verifie
 - 상태: `.venv-ultra5060\Scripts\python.exe -m wm_ops status`
 - 멈춤/재개: `... -m wm_ops stop` / `... -m wm_ops resume` (실행 중인 작업은 계속 돈다)
 
+## Colab 을 Claude 가 직접 다루기 (colab-mcp)
+
+2026-12-25 에 JINWOO 요청으로 Ultra 에 등록했다. [colab-mcp](https://github.com/googlecolab/colab-mcp) 를 쓰면 Claude 가 Ultra 의 Chrome 에 열린 Colab 노트북에 셀을 넣고, 실행하고, 출력을 읽을 수 있다. GPU 종류 고르기, 실행 중인 셀 멈추기, 남은 단위 보기는 도구가 없어서 JINWOO 가 Colab 화면에서 한다.
+
+**순서**
+
+1. Ultra 에서 `C:\Dacon\RobotWorldModel_ActionVideo` 폴더로 새 세션을 연다. 등록하기 전(2026-12-25 01:43 KST)에 연 세션에는 colab-mcp 가 없다.
+2. JINWOO 가 Ultra 앞에 있고 Chrome 에서 Colab 에 로그인돼 있는지 먼저 묻는다. 그다음 `open_colab_browser_connection` 을 부르면 Chrome 에 scratchpad 노트북이 열리고, JINWOO 가 60초 안에 **Connect** 를 누른다 (로컬 네트워크 접근을 묻는 창이 뜨면 허용한다). 시간을 넘기거나 호출을 취소하면 그 세션에서는 다시 연결되지 않으므로 새 세션을 연다.
+3. JINWOO 가 그 노트북에서 런타임 > 런타임 유형 변경 > A100 GPU 를 고른다. 유형을 바꾸면 돌던 셀이 끊기므로 셀을 실행하기 전에 한다. GPU 에 연결된 동안에는 아무것도 돌리지 않아도 단위가 줄어든다.
+4. 학습 노트북의 셀을 `add_code_cell` 로 옮기고 `run_code_cell` 로 차례로 실행한다. Drive 접근 창은 JINWOO 가 허용한다.
+5. 학습 셀은 도구 호출이 끊겨도(한도 10분) Colab 에서 계속 돈다. 진행은 `get_cells` 에 `includeOutputs` 를 켜서 읽는다.
+6. 끝나면 JINWOO 가 런타임 > 런타임 연결 해제 및 삭제 를 누르고, 런타임 > 세션 관리 에 남은 세션이 없는지 본다.
+
+**주의**
+
+- Ultra 에서 연 Chrome 탭에만 붙는다. 다른 노트북에서 연 Colab 탭이나 Claude 앱의 내장 브라우저에는 붙지 않는다.
+- 셀을 실행하면 런타임이 저절로 연결된다. A100 을 골라 둔 노트북이면 그때부터 단위가 쓰이므로, 런타임을 삭제한 뒤에는 그 노트북에서 셀을 실행하지 않는다.
+- 학습하는 동안 Ultra 를 켜 두고 그 탭을 닫지 않는다. 체크포인트와 로그는 Drive 에 남긴다.
+- Claude 세션이 끝나면 연결도 끊긴다. 새 세션에서 돌고 있는 노트북에 다시 붙는 방법: 2번에서 열린 연결 창의 "별도의 탭 연결" 에서 토큰을 복사하고 Connect 를 누른다. 그 scratchpad 탭을 닫고, 돌고 있는 노트북에서 Ctrl+Shift+P > "로컬 Colab MCP 서버에 연결" 에 토큰을 붙여 넣는다.
+
+**확인한 범위** (2026-12-25, CPU 런타임, 등록한 설정을 그대로 읽는 시험용 클라이언트)
+
+- 확인함: 연결, 셀 실행, 도는 중 출력 읽기, 호출을 취소해도 셀이 끝까지 도는 것, 런타임 유형을 바꿔도 연결이 유지되는 것. Ultra 에서 새로 연 프로젝트 스레드가 서버를 띄우고 도구 목록을 읽는 것.
+- 확인하지 않음: 실제 Claude 세션에서 노트북에 연결하기, GPU 학습, Drive 연결, 돌고 있는 노트북에 다시 붙기(모의 연결로만 확인), 셀에서 `runtime.unassign()` 으로 런타임 반납하기.
+
+**등록 내용**: Ultra 의 `~/.claude.json` 에 이 폴더 전용으로 들어 있고 git 에는 없다. README 의 설정과 두 값이 다르다. `UV_PYTHON_INSTALL_DIR` 은 Claude 앱 안에서 uv 가 AppData 에 Python 을 설치하지 못해 서버가 뜨지 않기 때문에 넣었고, `timeout` 은 30초면 Connect 를 기다리는 호출이 끊겨서 10분으로 늘렸다. `C:\Dacon\WM_Runtime\uv\python` 은 서버가 쓰는 Python 이므로 지우지 않는다. 다시 등록할 때는 Git Bash 에서 아래를 실행하고, 뺄 때는 `claude mcp remove colab-mcp -s local` 을 쓴다.
+
+```
+claude mcp add-json colab-mcp '{"type":"stdio","command":"uvx","args":["git+https://github.com/googlecolab/colab-mcp"],"env":{"UV_PYTHON_INSTALL_DIR":"C:\\Dacon\\WM_Runtime\\uv\\python"},"timeout":600000}' --scope local
+```
+
 ## DACON 제출 (공식 API)
 
 제출은 프로젝트 스레드 "DACON에 CSV 직접 제출하기" 가 한다. 검증을 통과한 CSV 의 경로와 sha256 을 받은 뒤에만 올리고, 시험 삼아 올리지 않는다.
