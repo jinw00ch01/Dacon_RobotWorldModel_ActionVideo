@@ -4,6 +4,8 @@ Ultra(이 PC)는 켜 두고 AC 전원에 연결해 둔다. Claude 는 Ultra 에�
 
 ## 1. Colab 으로 Cosmos3-Nano 학습 (2026-12-25)
 
+**02:00 KST 현재 보류:** A100 이 켜지지 않아 Nano 의 첫 학습은 Ultra 에서 한다. 진우님이 지금 할 일은 없다. Colab 에서 쓸 GPU 가 나오면 아래 순서를 그 GPU 와 맡길 일에 맞춰 고친다 (`docs/GPU_RENTAL.md` 3절).
+
 v5 는 Ultra 에서 학습 중이라 Colab 에서 돌리지 않는다. Colab 단위는 더 큰 모델인 Cosmos3-Nano 에 쓴다. 비용과 주의할 점은 `docs/GPU_RENTAL.md` 에 있다.
 
 **준비 (무료)**
