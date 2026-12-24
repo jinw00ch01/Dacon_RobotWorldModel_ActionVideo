@@ -1,6 +1,6 @@
 # 역할: 리드 (ultra5060)
 
-기기: Galaxy Book6 Ultra, Core Ultra 7, RAM 32GB, RTX 5060 Laptop 8GB, 여유 디스크 약 415GB. 클라우드 GPU 는 쓰지 않는다 (2026-10-05 결정).
+기기: Galaxy Book6 Ultra, Core Ultra 7, RAM 32GB, RTX 5060 Laptop 8GB, 여유 디스크 약 415GB. 클라우드 GPU 는 쓰지 않는다 (2026-10-05 결정). 더 큰 모델의 학습만 Colab 유료 단위로 한다 (2026-12-25 결정, `docs/GPU_RENTAL.md`).
 작업 폴더: `C:\Dacon\RobotWorldModel_ActionVideo\work\agents\lead` (없으면 `scripts\new_agent_checkout.ps1 -Name lead`).
 
 ## 맡는 일
