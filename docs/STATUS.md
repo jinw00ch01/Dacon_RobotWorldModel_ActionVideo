@@ -11,11 +11,13 @@
 
 - 2026-10-06 (JINWOO): 이 PC 의 다른 프로젝트(microstructure-hardness-prediction)와 GPU 를 번갈아 쓴다. 그쪽은 GPU 명령을 `wm_ops/gpu_turn.py` 로 감싸 실행하고, 작업 실행기는 그동안 우리 GPU 작업을 일시정지했다가 끝나면 재개한다 (`docs/OPERATIONS.md`). 우리 작업에는 바꿀 것이 없다.
 - 2026-12-25 (JINWOO): 작업 재개. 목표를 Public 0.15 이하에서 **리더보드 Public 1위** (지금 0.08919) 로 바꿨다. 단계별 목표와 근거는 `docs/TARGETS.md`. 세부 작업마다 스레드를 하나씩 두고(`docs/OPERATIONS.md`), CSV 는 제출 스레드가 DACON 공식 API 로 직접 내며, 되풀이되는 절차는 `.claude/skills/` 의 스킬을 따른다.
+- 2026-12-25 (JINWOO): 더 큰 모델은 Colab 유료 단위로 학습한다. HF Jobs, Modal, Ultra 만 쓰기와 비교해 골랐다. 모델 스레드의 권고로 단위는 v5 가 아니라 Cosmos3-Nano 에 먼저 쓰고, v5 는 Ultra 에서 계속 돈다. 계산값으로 Nano 256x320 1회에 A100 11~16시간, 60~210단위(약 1만~3만 원)다. 12월에는 단위가 있어도 A100 을 못 받는다는 신고가 많아, 처음에는 남은 단위를 확인하고 100단위까지만 산다. 비교와 비용은 `docs/GPU_RENTAL.md`, 할 일의 순서는 `docs/REMOTE.md` 1절.
 
 ## Now
 
 - 운영: 리드는 `work\agents\lead`, 검증·데이터는 `work\agents\verifier` 복제본에서 일한다 (`docs/OPERATIONS.md`).
 - 설치: Ultra 에 `.venv-ultra5060`, `.venv-kit`, 창 없는 작업 실행기(`WM-Jobs-ultra5060`) 설치 완료. Syncthing 과 Pro 360 구성은 삭제.
+- Colab 연결 (2026-12-25): colab-mcp 를 Ultra 에 등록했다. Claude 가 Ultra 의 Chrome 에 열린 Colab 노트북에서 셀을 실행하고 출력을 읽을 수 있다. CPU 런타임으로만 확인했고 GPU 학습에는 아직 쓰지 않았다. 순서와 주의점은 `docs/OPERATIONS.md`.
 
 ## Next
 
