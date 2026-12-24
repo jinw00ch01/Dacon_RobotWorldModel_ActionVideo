@@ -100,21 +100,36 @@ class ReadingTest(unittest.TestCase):
 
     def test_notes(self):
         with mock.patch("wmgen.mirrored.looks_mirrored", lambda a, t: bool(a[0, 1] == -10 and t == 3)):
-            get = lambda mode, trained, last=None: vs.expected_notes(self.root, mode, trained, last)
+            get = lambda mode, trained, last=None, converts=True: vs.expected_notes(self.root, mode, trained, converts, last)
             routed = {"b_pan": [0], "c_elbow": [2]}
-            self.assertEqual(get("auto", self.POSE), {"routed": routed, "turned": ["e_backwards"], "pose_hidden": ["c_elbow"], "mirrored_at": 3.0})
+            self.assertEqual(get("auto", self.POSE), {"newer": [], "routed": routed, "turned": ["e_backwards"], "pose_hidden": ["c_elbow"], "mirrored_at": 3.0})
             for mode, turned in (("keep", []), ("rel", ["e_backwards"])):
                 got = get(mode, self.POSE)
                 self.assertEqual((got["routed"], got["turned"], len(got["pose_hidden"])), ({}, turned, 5))
-            self.assertEqual(get("auto", self.POSE, last=2), {"routed": {}, "turned": ["e_backwards"], "pose_hidden": [], "mirrored_at": 3.0})
+            self.assertEqual(get("auto", self.POSE, last=2), {"newer": [], "routed": {}, "turned": ["e_backwards"], "pose_hidden": [], "mirrored_at": 3.0})
             joints = get("auto", {"action_input": "joints"})  # submission 5's rule: such a robot is outside the range of the old envelope
-            self.assertEqual((set(joints), joints["routed"]["c_elbow"]), ({"routed"}, [2]))
+            self.assertEqual((set(joints), joints["routed"]["c_elbow"]), ({"newer", "routed"}, [2]))
+            folded = np.array([0.0, 190, 166, 60, 0, 5]) * [1, -1, 1, 1, 1, 1] + [0, 90, -90, 0, 0, 0]  # as newer software writes it
+            np.save(self.root / "actions" / "f_newer.npy", np.tile(folded, (16, 1)).astype(np.float32))
+            with mock.patch.object(vs, "written_newer", lambda root, clip: clip == "f_newer"):
+                for trained in (self.POSE, {"action_input": "joints"}):  # rewritten before anything else, for every kind of model
+                    got = get("auto", trained)
+                    self.assertEqual((got["newer"], "f_newer" in got["routed"]), (["f_newer"], False))
+                self.assertNotIn("f_newer", get("auto", self.POSE)["turned"])
+                self.assertEqual((get("keep", self.POSE)["newer"], get("rel", self.POSE)["newer"]), ([], ["f_newer"]))
+                left = get("auto", {}, converts=False)
+                self.assertEqual((left["newer"], left["routed"]["f_newer"]), ([], [1]))
+
+    def test_which_clips_are_written_the_newer_way(self):
+        self.assertEqual([vs.written_newer(vs.EVAL, f"sample_{i:06d}") for i in (0, 153, 154, 215)], [False, False, True, True])
+        self.assertEqual([vs.written_newer(r, "hold_000189") for r in (vs.FULL, vs.SUB64, vs.D1, vs.NEW64)], [False, False, False, True])
 
     def test_a_clip_read_another_way_is_found(self):
         (self.root / "raw").mkdir()
         want = {**vs.SETTINGS, "abs_mode": "auto"}
-        notes = {**want, "n": 5, "adapter": "x/a.pt", **vs.expected_notes(self.root, "auto", self.POSE)}
-        for change, problems in (({}, 0), ({"pose_hidden": []}, 1), ({"turned": []}, 1), ({"routed": {}}, 1), ({"mirrored_at": 6.0}, 1)):
+        notes = {**want, "n": 5, "adapter": "x/a.pt", **vs.expected_notes(self.root, "auto", self.POSE, True)}
+        for change, problems in (({}, 0), ({"pose_hidden": []}, 1), ({"turned": []}, 1), ({"routed": {}}, 1), ({"mirrored_at": 6.0}, 1),
+                                 ({"newer": ["a_mean"]}, 1)):
             (self.root / "raw" / "gen_stats.json").write_text(json.dumps({**notes, **change}))
             self.assertEqual(len(vs.check_settings(self.root, "x/a.pt", want, self.root, self.POSE)), problems, change)
 

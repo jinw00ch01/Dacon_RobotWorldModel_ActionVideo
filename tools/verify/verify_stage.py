@@ -1,4 +1,4 @@
-"""Independent check of a weight candidate before anyone uploads it (rule: docs/STATUS.md 23, 25 and 26). Meant as a runner
+"""Independent check of a weight candidate before anyone uploads it (rule: docs/STATUS.md 23, 25, 26 and 31). Meant as a runner
 CPU job, since the gates end at night.
 
 1. Waits for the gate's verdict.json, then scores the same holdout videos on the CPU with our own code path
@@ -30,6 +30,7 @@ BASE = os.path.join(SH, "submissions", "sub5")  # what the candidate has to beat
 IDMS = ("idm_v2", "idm_v1")
 D1 = os.path.join(SH, "holdout_v1_sub64_d1")  # SUB64 with shifted commands
 PARTS = {"full": (FULL, FULL, "auto"), "shift": (D1, SUB64, "keep"), "rel": (SUB64, SUB64, "rel")}  # gate folder: inputs, scoring targets, --abs-mode
+NEW64 = os.path.join(SH, "holdout_v1_sub64_newdegrees")  # SUB64 with commands as newer LeRobot software writes them
 MIRRORED_AT = 3.0  # STATUS 29: threshold for a robot that counts lift and elbow backwards
 RULE = {"ANCHOR_MARGIN": 0.003, "G1_MAX_DT": 0.005, "G1_MAX_VISUAL": 0.005, "G1_MAX_BLOWUPS": 4, "DINO_BLOWUP": 0.15,
         "G2_MAX_DT": 0.005, "G3_MAX_DT": 0.02}  # copied from the text, not from wmgen.v5_gate
@@ -142,19 +143,29 @@ def same_file(a, b):
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
-def expected_notes(root, mode, trained, last=None):
-    """How the commands of every clip have to be read (docs/STATUS.md 6 and 29, written here from the text), in the words of
-    gen_stats.json. trained: the settings of the model's training. last: only the last clips, all that a resumed run records."""
+def written_newer(root, clip):
+    """STATUS 31: which clips come from a robot that counts lift and elbow as newer LeRobot software does. The list is written
+    down here, so a generator whose rule judges otherwise is found."""
+    return same_file(root, NEW64) or (same_file(root, EVAL) and int(clip[-6:]) >= 154)
+
+
+def expected_notes(root, mode, trained, converts, last=None):
+    """How the commands of every clip have to be read (docs/STATUS.md 6, 29 and 31, written here from the text), in the words
+    of gen_stats.json. trained: the settings of the model's training. converts: does the pipeline rewrite commands that are
+    written the newer way? last: only the last clips, all that a resumed run records."""
     from wmgen.mirrored import looks_mirrored, turn_round
 
     stats = read_json(REPO, "open", "data", "train", "so100_action_statistics.json")
     fixed, can_hide = trained.get("fix_mirrored"), trained.get("pose_dropout", 0) > 0
     env = read_json(REPO, "configs", "offset_envelope_turned.json" if fixed else "offset_envelope.json")
     low, high = np.array(env["lo"]) - env["delta"], np.array(env["hi"]) + env["delta"]
-    routed, turned, hidden = {}, [], []
+    routed, newer, turned, hidden = {}, [], [], []
     for f in sorted(os.listdir(os.path.join(root, "actions")))[-last if last else None:]:
         clip, a = os.path.splitext(f)[0], np.load(os.path.join(root, "actions", f)).astype(float)
-        if mode != "keep" and fixed and looks_mirrored(a, MIRRORED_AT):
+        if mode != "keep" and converts and written_newer(root, clip):
+            a[:, 1], a[:, 2] = 90 - a[:, 1], a[:, 2] + 90
+            newer.append(clip)
+        elif mode != "keep" and fixed and looks_mirrored(a, MIRRORED_AT):
             a = turn_round(a)
             turned.append(clip)
         z = ((a - stats["mean"]) / stats["std"]).mean(0)
@@ -164,15 +175,17 @@ def expected_notes(root, mode, trained, last=None):
         if can_hide and (mode == "keep" or relative[1:5].any()):  # lift, elbow, wrist flex, wrist roll
             hidden.append(clip)
     pose = trained.get("action_input", "joints") != "joints"
-    return {"routed": routed, **({"turned": turned, "pose_hidden": hidden, "mirrored_at": MIRRORED_AT} if pose else {})}
+    return {"newer": newer, "routed": routed,
+            **({"turned": turned, "pose_hidden": hidden, "mirrored_at": MIRRORED_AT} if pose else {})}
 
 
 def check_settings(folder, model, want, root=None, trained=None):
     """-> problems: what gen_stats.json says about the videos in folder against the registered settings, and against the
-    reading of the commands in root."""
-    g = read_json(folder, "raw", "gen_stats.json")
+    reading of the commands in root. trained: see expected_notes; None for v5, whose generator converts only when told to."""
+    g = {"newer": [], **read_json(folder, "raw", "gen_stats.json")}
     if root:
-        want = {**want, **expected_notes(root, want["abs_mode"], trained or {}, g["n"])}
+        converts = trained is not None or bool(want.get("convert_newer"))
+        want = {**want, **expected_notes(root, want["abs_mode"], trained or {}, converts, g["n"])}
     bad = [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
         bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
@@ -267,7 +280,7 @@ def main():
         report["problems"].append(f"the gate judged {judged}, expected {model}")
     if sources:
         report["problems"] += check_soup(model, sources)
-    trained = trained_with(model) if args.adapter else {}
+    trained = trained_with(model) if args.adapter else None
     rule = {**RULE, "net_blowups": args.net_blowups}
     report["problems"] += [f"the gate used {k} {lead['thresholds'].get(k)}, registered {v}" for k, v in rule.items()
                            if lead["thresholds"].get(k) != v]
