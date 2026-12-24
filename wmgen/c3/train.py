@@ -97,6 +97,12 @@ def load_trainable(model: tw.GenModel, state: dict[str, torch.Tensor]) -> None:
 def write(path: Path, state: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save(state, tmp)
+    for _ in range(120):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:  # Windows: something still reads the old file (wmgen.c3.carry_on, a virus scanner)
+            time.sleep(1)
     tmp.replace(path)
 
 
@@ -157,8 +163,8 @@ class MotionJudge:
     motion and not at fine detail, and a blurred estimate looks to it like the clips it was trained on.
     """
 
-    def __init__(self, path: Path, device, low: float, high: float):
-        self.reader, self.low, self.high = rd.load(path, device), low, high
+    def __init__(self, path: Path, device, low: float, high: float, fix_mirrored: bool = False):
+        self.reader, self.low, self.high = rd.load(path, device, fix_mirrored), low, high
 
     def draw(self, shape: torch.Size, rng: torch.Generator, device) -> tuple[torch.Tensor, torch.Tensor]:
         level = self.low + (self.high - self.low) * torch.rand(shape[0], device=device, generator=rng)
@@ -468,14 +474,14 @@ def main() -> None:
     vae = wt.Vae(args.snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32, parts="encode")
     val = None
     if args.val_every:
-        val_judge = MotionJudge(args.val_reader, device, 0.3, 0.3) if args.val_reader is not None else None
+        val_judge = MotionJudge(args.val_reader, device, 0.3, 0.3, args.fix_mirrored) if args.val_reader is not None else None
         val = Validation(vae, pd.read_csv(VAL_WINDOWS), args.train_root, height, width, args.val_clips, args.batch, action_input,
                          val_judge)
     if args.motion_loss and args.motion_reader is None:
         raise SystemExit("--motion-loss needs --motion-reader")
     if args.joint_prob and action_input.robot:
         raise SystemExit("--joint-prob only knows the noise scale of the joint features")
-    judge = MotionJudge(args.motion_reader, device, *args.motion_noise) if args.motion_loss else None
+    judge = MotionJudge(args.motion_reader, device, *args.motion_noise, args.fix_mirrored) if args.motion_loss else None
     action_std = torch.from_numpy(wdata.load_action_stats()[1]).float()
     store = wt.pick_store(device) if args.store == "auto" else args.store
     lora = tw.LoraSet(tw.C3Config.from_json(args.snapshot / "transformer" / "config.json"), args.rank)
