@@ -119,7 +119,27 @@ class TrainAndGenerateTest(unittest.TestCase):
 
         self.generate(moved / "adapter_0000020.pt")
 
-    def generate(self, adapter: Path):
+    def test_latent_log_and_joint_actions(self):
+        """The latents kept on the side do not change the training; joint training continues a plain adapter."""
+        plain, kept, folder = self.root / "plain", self.root / "kept", self.root / "latents"
+        self.train(plain, 8)
+        with mock.patch.object(train.LatentLog.__init__, "__defaults__", (4,)):
+            self.train(kept, 8, "--save-latents", str(folder))
+        a, b = (torch.load(d / "adapter_0000008.pt", weights_only=False)["ema"] for d in (plain, kept))
+        self.assertTrue(all(torch.equal(a[n], b[n]) for n in a))
+        files = sorted(folder.glob("*.pt"))
+        self.assertEqual([f.name for f in files], ["clips_0000000_0000003.pt", "clips_0000004_0000007.pt"])
+        saved = torch.load(files[1], weights_only=True)
+        self.assertEqual((saved["clip"].tolist(), tuple(saved["latents"].shape), tuple(saved["actions"].shape)),
+                         ([4, 5, 6, 7], (4, 48, 5, H // 16, W // 16), (4, 16, 6)))
+
+        log = self.train(self.root / "joint", 8, "--joint-prob", "0.5", "--init-adapter", str(plain / "adapter_0000008.pt"))
+        self.assertTrue(any(r.get("action", 0) > 0 for r in log))
+        state = torch.load(self.root / "joint" / "adapter_0000008.pt", weights_only=False)["ema"]
+        self.assertGreater(float(state["act_out.weight"].abs().max()), 0)
+        self.generate(self.root / "joint" / "adapter_0000008.pt", clips=8)
+
+    def generate(self, adapter: Path, clips: int = 20):
         root = self.root / "holdout"
         for d in ("images", "actions"):
             (root / d).mkdir(parents=True)
@@ -142,7 +162,7 @@ class TrainAndGenerateTest(unittest.TestCase):
             self.assertLessEqual(int(np.abs(videos["a"][k][0].astype(int) - image).max()), 3)  # RGB to YUV and back
             self.assertLess(float(np.abs(videos["a"][k].astype(int) - videos["b"][k]).mean()), 1.0)  # batching changes nothing
         stats = json.loads((self.root / "a" / "gen_stats.json").read_text())
-        self.assertEqual((stats["n"], stats["size"], stats["adapter_clips"]), (3, [H, W], 20))
+        self.assertEqual((stats["n"], stats["size"], stats["adapter_clips"]), (3, [H, W], clips))
 
 
 if __name__ == "__main__":

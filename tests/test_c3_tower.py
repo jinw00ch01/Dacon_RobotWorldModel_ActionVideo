@@ -16,7 +16,7 @@ TINY = {
 }
 
 
-def build(kind: str, rank: int = 0, train_small: bool = False):
+def build(kind: str, rank: int = 0, train_small: bool = False, joint: bool = False):
     torch.manual_seed(0)
     kw = TINY[kind] | dict(vocab_size=50, action_gen=True, action_dim=8, num_embodiment_domains=4, sound_gen=False,
                            rope_axes_dim=(4, 2, 2))
@@ -37,12 +37,17 @@ def build(kind: str, rank: int = 0, train_small: bool = False):
     act_w = state["action_proj_in.fc.weight"][domain].view(8, 64).T
     model = tw.GenModel(cfg, store, {n: state[n] for n in tw.small_names(cfg)}, text, len(ids), 8,
                         tw.LoraSet(cfg, rank) if rank else None, dtype=torch.float32, train_small=train_small,
-                        action_init={"weight": act_w, "bias": state["action_proj_in.bias.weight"][domain]})
+                        action_init={"weight": act_w, "bias": state["action_proj_in.bias.weight"][domain]}, joint=joint)
+    if joint:
+        with torch.no_grad():
+            model.act_out.weight.copy_(state["action_proj_out.fc.weight"][domain].view(64, 8).T)
+            model.act_out.bias.copy_(state["action_proj_out.bias.weight"][domain])
     return ref, cfg, model, ids, domain
 
 
-def reference_velocity(ref, cfg, ids, domain, xt, sigma, feats, fps):
-    """The call Cosmos3OmniPipeline makes in forward-dynamics mode, for one clip."""
+def reference_velocity(ref, cfg, ids, domain, xt, sigma, feats, fps, noisy_actions=False):
+    """The call Cosmos3OmniPipeline makes for one clip in forward-dynamics mode, or in policy mode (noisy actions).
+    -> velocity of the video, velocity of the actions (None if they are given)."""
     t, h, w = xt.shape[2], xt.shape[3] // 2, xt.shape[4] // 2
     n_text, n_vid, n_act = len(ids), t * h * w, feats.shape[1]
     text_ids, nxt = get_3d_mrope_ids_text_tokens(n_text, 0, use_float_positions=True)
@@ -50,6 +55,7 @@ def reference_velocity(ref, cfg, ids, domain, xt, sigma, feats, fps):
     act, _ = get_3d_mrope_ids_vae_tokens(n_act, 1, 1, nxt + 15000, True, fps=fps, base_fps=24.0, temporal_compression_factor=1,
                                          base_temporal_compression_factor=4, start_frame_offset=1)
     noisy = torch.arange(1, t)
+    act_noisy = torch.arange(n_act if noisy_actions else 0)
     out = ref(input_ids=torch.tensor(ids), text_indexes=torch.arange(n_text), position_ids=torch.cat([text_ids, vid, act], 1),
               und_len=n_text, sequence_length=n_text + n_vid + n_act, vision_tokens=[xt], vision_token_shapes=[(t, h, w)],
               vision_sequence_indexes=torch.arange(n_text, n_text + n_vid),
@@ -57,10 +63,9 @@ def reference_velocity(ref, cfg, ids, domain, xt, sigma, feats, fps):
               vision_timesteps=torch.full(((t - 1) * h * w,), float(sigma) * 1000), vision_noisy_frame_indexes=[noisy],
               action_tokens=[feats[0]], action_token_shapes=[(n_act, 1, 1)],
               action_sequence_indexes=torch.arange(n_text + n_vid, n_text + n_vid + n_act),
-              action_mse_loss_indexes=torch.empty(0, dtype=torch.long), action_timesteps=torch.empty(0),
-              action_noisy_frame_indexes=[torch.empty(0, dtype=torch.long)], action_domain_ids=[torch.tensor([domain])],
-              return_dict=False)
-    return out[0][0][:, :, 1:]
+              action_mse_loss_indexes=n_text + n_vid + act_noisy, action_timesteps=torch.full((len(act_noisy),), float(sigma) * 1000),
+              action_noisy_frame_indexes=[act_noisy], action_domain_ids=[torch.tensor([domain])], return_dict=False)
+    return out[0][0][:, :, 1:], out[2][0] if noisy_actions else None
 
 
 class TowerTest(unittest.TestCase):
@@ -74,10 +79,30 @@ class TowerTest(unittest.TestCase):
             xt, sigma, feats = self.inputs()
             got = model.velocity(xt, sigma, feats, fps=30.0)
             with torch.no_grad():
-                want = torch.cat([reference_velocity(ref, cfg, ids, domain, xt[i : i + 1], sigma[i], feats[i : i + 1], 30.0)
+                want = torch.cat([reference_velocity(ref, cfg, ids, domain, xt[i : i + 1], sigma[i], feats[i : i + 1], 30.0)[0]
                                   for i in range(2)])
             self.assertGreater(float(want.abs().mean()), 1e-3)
             self.assertLess(float((got - want).abs().max() / want.abs().max()), 1e-4, kind)
+
+    def test_noisy_actions_match_diffusers(self):
+        """One clip with given actions and one whose actions are noisy, in the same batch."""
+        ref, cfg, model, ids, domain = build("nano", rank=2, joint=True)
+        xt, sigma, feats = self.inputs()
+        noisy, got = torch.tensor([False, True]), {}
+
+        def loss_fn(v, v_act):
+            got.update(video=v.detach(), action=v_act.detach())
+            return v.pow(2).mean() + v_act[1].pow(2).mean()
+
+        model.loss_backward(xt, sigma, feats, loss_fn, fps=30.0, noisy=noisy)
+        self.assertGreater(float(model.act_out.weight.grad.abs().max()), 0)
+        for i in range(2):
+            with torch.no_grad():
+                video, action = reference_velocity(ref, cfg, ids, domain, xt[i : i + 1], sigma[i], feats[i : i + 1], 30.0, bool(noisy[i]))
+            self.assertLess(float((got["video"][i] - video[0]).abs().max() / video.abs().max()), 1e-4)
+            if action is not None:
+                self.assertEqual(action.reshape(16, 8).shape, got["action"][i].shape)
+                self.assertLess(float((got["action"][i] - action.reshape(16, 8)).abs().max() / action.abs().max()), 1e-4)
 
     def test_layerwise_backward_equals_autograd(self):
         for keep in (0, 2):

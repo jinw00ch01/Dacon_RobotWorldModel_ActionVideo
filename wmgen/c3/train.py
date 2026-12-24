@@ -36,6 +36,9 @@ from wmscore import data as wdata
 VAL_WINDOWS = wdata.REPO / "configs" / "splits" / "holdout_v1_val_windows.csv"
 VAL_SIGMAS = (0.3, 0.6, 0.85, 1.0)
 PLAN_LENGTH = 400_000
+# RMS of the action features (6 relative, 6 step, 6 absolute) over the first 64,000 training windows of the plan: noise on
+# the actions is given in these units, so that a noise level means the same for actions and video
+FEATURE_RMS = (0.87, 0.86, 0.84, 0.87, 0.40, 1.23, 0.59, 0.53, 0.57, 0.69, 0.28, 1.40, 0.28, 0.22, 0.24, 0.28, 0.25, 0.28)
 
 
 def git_commit() -> str:
@@ -51,7 +54,7 @@ def groups(model: tw.GenModel) -> dict[str, list[tuple[str, torch.nn.Parameter]]
     out = {"lora": [], "small": [], "action": []}
     for n, p in model.named_parameters():
         if p.requires_grad:
-            out["lora" if n.startswith("lora.") else "action" if n.startswith("act_in.") else "small"].append((n, p))
+            out["lora" if n.startswith("lora.") else "action" if n.startswith("act_") else "small"].append((n, p))
     return out
 
 
@@ -78,7 +81,9 @@ def pack(named) -> dict[str, torch.Tensor]:
 
 
 def load_trainable(model: tw.GenModel, state: dict[str, torch.Tensor]) -> None:
-    own = {n: p for n, p in model.named_parameters() if n in state or p.requires_grad}
+    """The output projection of the actions exists only in joint training: sampling leaves it out, a new one starts at zero."""
+    own = {n: p for n, p in model.named_parameters() if n in state or p.requires_grad and not n.startswith("act_out.")}
+    state = {n: t for n, t in state.items() if n in own or not n.startswith("act_out.")}
     if set(own) != set(state):
         raise ValueError(f"adapter does not fit this model: {sorted(set(own) ^ set(state))[:6]}")
     with torch.no_grad():
@@ -90,6 +95,30 @@ def write(path: Path, state: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     torch.save(state, tmp)
     tmp.replace(path)
+
+
+class LatentLog:
+    """The encoded clips of a run, kept for later experiments that need latents: files of `size` clips named after the first
+    and last position in the clip order. A run that was stopped and resumed may have written some clips twice."""
+
+    def __init__(self, folder: Path | None, size: int = 512):
+        self.folder, self.size, self.rows = folder, size, []
+        if folder is not None:
+            folder.mkdir(parents=True, exist_ok=True)
+
+    def add(self, clips: torch.Tensor, x0: torch.Tensor, actions: torch.Tensor) -> None:
+        if self.folder is None:
+            return
+        self.rows.append((clips, x0.to("cpu", torch.float16), actions))
+        if sum(len(r[0]) for r in self.rows) >= self.size:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self.rows:
+            return
+        clips, latents, actions = (torch.cat(c) for c in zip(*self.rows))
+        write(self.folder / f"clips_{int(clips[0]):07d}_{int(clips[-1]):07d}.pt", {"clip": clips, "latents": latents, "actions": actions})
+        self.rows = []
 
 
 class Mirror:
@@ -289,6 +318,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--shift", type=float, default=5.0, help="flow shift of the noise levels, also used for sampling")
     ap.add_argument("--grid-prob", type=float, default=0.5, help="share of noise levels taken from the 30-step sampler")
     ap.add_argument("--action-dropout", type=float, default=0.1)
+    ap.add_argument("--joint-prob", type=float, default=0.0,
+                    help="share of clips whose actions are noised like the video and have to be predicted too")
+    ap.add_argument("--joint-weight", type=float, default=0.1, help="weight of the action error of those clips")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--store", choices=["auto", "resident", "stream"], default="auto")
     ap.add_argument("--slots", type=int, default=3, help="layers on the GPU at a time when streaming")
@@ -299,6 +331,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--milestone", type=int, default=16_000, help="keep an adapter every this many clips")
     ap.add_argument("--val-every", type=int, default=4_000, help="clips between validation passes (0: never)")
     ap.add_argument("--val-clips", type=int, default=24)
+    ap.add_argument("--save-latents", type=Path, default=None, help="also write every encoded clip to this folder")
     ap.add_argument("--init-adapter", type=Path, default=None, help="start from this adapter's average")
     ap.add_argument("--first-sample", type=int, default=0, help="where a new run starts in the clip order")
     ap.add_argument("--seed", type=int, default=0)
@@ -339,7 +372,7 @@ def main() -> None:
     store = wt.pick_store(device) if args.store == "auto" else args.store
     lora = tw.LoraSet(tw.C3Config.from_json(args.snapshot / "transformer" / "config.json"), args.rank)
     model = wt.load_model(args.snapshot, height, width, device, store, lora, FEATURES_PER_STEP, train_small=True,
-                          slots=args.slots, cache_dir=args.out)
+                          slots=args.slots, cache_dir=args.out, joint=args.joint_prob > 0)
     if args.init_adapter is not None:
         load_trainable(model, torch.load(args.init_adapter, map_location="cpu", weights_only=False)["ema"])
     g = groups(model)
@@ -366,11 +399,13 @@ def main() -> None:
                         num_workers=args.workers, pin_memory=device.type == "cuda", drop_last=True,
                         prefetch_factor=4 if args.workers else None)
     grid = wt.make_scheduler(30, args.shift).sigmas[:-1].float()
+    latents = LatentLog(args.save_latents)
+    rms = torch.tensor(FEATURE_RMS, device=device)
     start = saved = mark = time.time()
-    mark_seen, waited, losses, bins = seen, 0.0, [], {}
+    mark_seen, waited, losses, bins, joint_losses = seen, 0.0, [], {}, []
     before = seen  # clips seen at the last optimizer step
     fetch = time.time()
-    for micro, (frames, actions, _) in enumerate(loader, 1):
+    for micro, (frames, actions, clips) in enumerate(loader, 1):
         waited += time.time() - fetch
         rng = torch.Generator(device).manual_seed(args.seed * 1_000_003 + seen)  # the noise depends only on the position
         x0 = vae.encode(frames)
@@ -383,15 +418,28 @@ def main() -> None:
         xt = (1 - s) * x0 + s * noise
         xt[:, :, 0] = x0[:, :, 0]  # the first latent frame is the given image
         target = (noise - x0)[:, :, 1:]
+        noisy = act_target = None
+        if args.joint_prob > 0:
+            noisy = torch.rand(b, device=device, generator=rng) < args.joint_prob
+            clean = action_features(actions).to(device)
+            act_noise = torch.randn(clean.shape, device=device, generator=rng)
+            act_target = act_noise - clean / rms
+            level = sigma.view(b, 1, 1)
+            feats = torch.where(noisy[:, None, None], (1 - level) * clean + level * act_noise * rms, feats)
         errors = []
 
-        def loss_fn(v: torch.Tensor) -> torch.Tensor:
+        def loss_fn(v: torch.Tensor, v_act: torch.Tensor | None = None) -> torch.Tensor:
             e = (v.float() - target).pow(2).mean(dim=(1, 2, 3, 4))
             errors.append(e.detach())
+            if v_act is not None:
+                e_act = (v_act.float() - act_target).pow(2).mean(dim=(1, 2)) * noisy
+                joint_losses.append((e_act.sum().detach(), noisy.sum()))
+                e = e + args.joint_weight * e_act
             return e.mean() / args.accum
 
-        model.loss_backward(xt, sigma, feats, loss_fn, keep=keep)
+        model.loss_backward(xt, sigma, feats, loss_fn, keep=keep, noisy=noisy)
         seen += b
+        latents.add(clips, x0, actions)
         for lvl, e in zip(sigma.tolist(), errors[0].tolist()):
             bins.setdefault(min(int(lvl * 4), 3), []).append(e)
             losses.append(e)
@@ -412,11 +460,13 @@ def main() -> None:
             left = args.max_hours * 3600 - (time.time() - start) if args.max_hours else math.inf  # seconds of this session
             log({"step": step, "clip": seen, "loss": round(float(np.mean(losses)), 4), "grad": round(norm, 3),
                  "by_sigma": [round(float(np.mean(bins[k])), 3) if k in bins else None for k in range(4)],
+                 **({"action": round(float(sum(e for e, _ in joint_losses) / max(sum(int(n) for _, n in joint_losses), 1)), 4)}
+                    if joint_losses else {}),
                  "s_per_clip": round(pace, 3), "hours_to_go": round((args.samples - seen) * pace / 3600, 1),
                  "session_reaches": int(min(args.samples, seen + max(left, 0) / pace)),
                  "wait_share": round(waited / (time.time() - mark), 2),
                  "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device.type == "cuda" else 0})
-            losses, bins, waited, mark, mark_seen = [], {}, 0.0, time.time(), seen
+            losses, bins, waited, mark, mark_seen, joint_losses = [], {}, 0.0, time.time(), seen, []
         crossed = lambda every, was=before: bool(every) and seen // every > was // every
         before = seen
         if val is not None and (crossed(args.val_every) or step == 1):
@@ -433,6 +483,7 @@ def main() -> None:
             mark += saved - t
         fetch = time.time()
     run.save(step, before, milestone=True)
+    latents.flush()
     mirror.wait()
     log({"done": before >= min(args.samples, len(data)) - args.batch * args.accum, "step": step, "clip": before,
          "hours": round((time.time() - start) / 3600, 2)})

@@ -318,7 +318,7 @@ class GenModel(nn.Module):
 
     def __init__(self, cfg: C3Config, store, small: dict[str, torch.Tensor], text: dict[str, torch.Tensor], text_len: int,
                  action_features: int, lora: LoraSet | None, dtype=torch.bfloat16, train_small: bool = False,
-                 action_init: dict[str, torch.Tensor] | None = None):
+                 action_init: dict[str, torch.Tensor] | None = None, joint: bool = False):
         super().__init__()
         self.cfg, self.store, self.lora, self.dtype = cfg, store, lora, dtype
         self.text_len = text_len
@@ -332,6 +332,11 @@ class GenModel(nn.Module):
         if action_init is not None:
             self.act_in.weight.data.copy_(action_init["weight"])
             self.act_in.bias.data.copy_(action_init["bias"])
+        self.act_out = None  # joint: the actions can also be noisy, and are then predicted together with the video
+        if joint:
+            self.act_out = nn.Linear(cfg.hidden, action_features)
+            nn.init.zeros_(self.act_out.weight)
+            nn.init.zeros_(self.act_out.bias)
         self._rope_key, self._rope = None, None
 
     def s(self, name: str) -> torch.Tensor:
@@ -368,8 +373,9 @@ class GenModel(nn.Module):
         x = x.view(-1, t, h, w, p, p, c)
         return torch.einsum("bthwpqc->bcthpwq", x).reshape(-1, c, t, h * p, w * p)
 
-    def embed(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor) -> torch.Tensor:
-        """Input tokens (B, N, D). xt: latents whose frame 0 is clean; sigma (B,) in 0..1; feats (B, 16, F)."""
+    def embed(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, noisy: torch.Tensor | None = None) -> torch.Tensor:
+        """Input tokens (B, N, D). xt: latents whose frame 0 is clean; sigma (B,) in 0..1; feats (B, 16, F); noisy (B,)
+        bool: clips whose feats carry noise at the same level as the video, which the timestep embedding tells the model."""
         c, d = self.cfg, self.dtype
         t, h, w = xt.shape[2], xt.shape[3] // c.patch, xt.shape[4] // c.patch
         tok = F.linear(self.patchify(xt).to(d), self.s("proj_in.weight").to(d), self.s("proj_in.bias").to(d))
@@ -378,6 +384,8 @@ class GenModel(nn.Module):
         emb = F.linear(emb, self.s("time_embedder.linear_2.weight").to(d), self.s("time_embedder.linear_2.bias").to(d))
         tok = torch.cat([tok[:, : h * w], tok[:, h * w :] + emb[:, None]], dim=1)
         act = F.linear(feats.to(d), self.act_in.weight.to(d), self.act_in.bias.to(d)) + self.s("action_modality_embed").to(d)
+        if noisy is not None:
+            act = act + emb[:, None] * noisy[:, None, None].to(d)
         return torch.cat([tok, act], dim=1)
 
     def head(self, x: torch.Tensor, t: int, h: int, w: int) -> torch.Tensor:
@@ -386,6 +394,12 @@ class GenModel(nn.Module):
         x = rms_norm(x[:, h * w : t * h * w], self.s("norm_moe_gen.weight"), self.cfg.eps)
         x = F.linear(x, self.s("proj_out.weight").to(d), self.s("proj_out.bias").to(d))
         return self.unpatchify(x, t - 1, h, w)
+
+    def action_head(self, x: torch.Tensor) -> torch.Tensor:
+        """Velocity of the 16 action steps (B, 16, F) from the last hidden states."""
+        d = self.dtype
+        x = rms_norm(x[:, -ACTION_STEPS:], self.s("norm_moe_gen.weight"), self.cfg.eps)
+        return F.linear(x, self.act_out.weight.to(d), self.act_out.bias.to(d))
 
     def layer(self, i: int, x: torch.Tensor, mats, cos, sin) -> torch.Tensor:
         return layer_forward(self.cfg, x, mats, self.norms(i), self.lora, i, self.text_k[i][None], self.text_v[i][None], cos, sin)
@@ -404,15 +418,16 @@ class GenModel(nn.Module):
         return self.head(x, t, h, w)
 
     def loss_backward(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, loss_fn, fps: float = FPS,
-                      keep: int = 0) -> torch.Tensor:
+                      keep: int = 0, noisy: torch.Tensor | None = None) -> torch.Tensor:
         """Forward, loss_fn(velocity) -> scalar, and backward into every trainable parameter; returns the loss.
 
-        The first `keep` layers hold their graph from the forward pass (more memory, no recomputation).
+        The first `keep` layers hold their graph from the forward pass (more memory, no recomputation). With `noisy`
+        (see embed) loss_fn gets the velocity of the actions as its second argument.
         """
         c = self.cfg
         t, h, w = xt.shape[2], xt.shape[3] // c.patch, xt.shape[4] // c.patch
         cos, sin = self.rope(t, h, w, fps, xt.device)
-        tokens = self.embed(xt, sigma, feats)
+        tokens = self.embed(xt, sigma, feats, noisy)
         order = list(range(c.layers))
         self.store.plan(order + order[::-1])
         inputs, graphs = [], []
@@ -426,7 +441,7 @@ class GenModel(nn.Module):
             graphs.append(y if i < keep else None)
             x = y.detach()
         last = x.requires_grad_(True)
-        loss = loss_fn(self.head(last, t, h, w))
+        loss = loss_fn(self.head(last, t, h, w), *([] if noisy is None else [self.action_head(last)]))
         loss.backward()
         grad = last.grad
         for i in order[::-1]:
