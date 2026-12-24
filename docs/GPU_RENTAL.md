@@ -43,8 +43,17 @@
 | **Colab 단위** | 100단위 $9.99 (약 ₩13,000), 90일 유효 | GPU 가 나온다는 보장이 없다 (4절) |
 | [HF Jobs](https://huggingface.co/docs/hub/jobs-pricing) | RTX PRO 6000 $2.75, A100 80GB $2.50, H200 $5.00 / 시간, 분 단위 과금 | Nano 480x640 6.4만 클립에 약 ₩3만~4.7만. 먼저 충전해야 한다 |
 | [Modal](https://modal.com/pricing) | RTX PRO 6000 $3.39/시간 (CPU·메모리 별도), 매달 $30 무료 | 무료분은 약 8시간이다. Nano 256x320 은 넉넉하고, 480x640 6.4만 클립(8~13시간)에는 모자랄 수 있다. 카드 등록 필요 |
-| RunPod, Vast.ai | RTX PRO 6000 $2.69, 약 $0.98부터 / 시간 | 가입과 선불 충전이 필요하다 |
+| RunPod, Vast.ai | RTX PRO 6000 $2.69, 약 $0.98부터 / 시간 ([48곳의 중앙값](https://getdeploying.com/gpus/nvidia-rtx-pro-6000) $2.49) | 가입과 선불 충전이 필요하다 |
+| Google Cloud | 처음 가입하면 [$300 크레딧, 90일](https://docs.cloud.google.com/free) | 체험 계정은 GPU 를 쓸 수 없다. 유료로 바꿔도 사용 이력이 없는 계정은 GPU 할당량이 0 으로 남는다는 [신고](https://discuss.google.dev/t/cloud-run-l4-gpu-quota-stays-0-on-a-paid-account-auto-grant-never-fires-even-in-a-brand-new-project/393926)가 있다 |
 | Ultra | 0원 | 한 번에 하나만 돈다. Nano 를 학습하는 동안 v5 가 멈춘다 |
+
+**Nano 의 다음 학습을 맡긴다면.** 첫 학습 N1 의 점수를 본 뒤 정한다 (STATUS 26). 27만 클립은 같은 모델을 쓴 공개 팀의 학습량이다. 달러는 HF Jobs 가격이다.
+
+| 다음 학습 | Ultra | RTX PRO 6000 1장 |
+|---|---|---|
+| 480x640, 6.4만 클립 | 83시간 | 8~13시간, $22~35 |
+| 256x320, 27만 클립 | 87시간 | 9~13시간, $23~36 |
+| 480x640, 27만 클립 | 349시간 (약 15일) | 34~53시간, $93~146 |
 
 ## 3. Colab 에서 L4 가 나오면
 
