@@ -13,6 +13,7 @@ import torch
 from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
 from PIL import Image
 
+from tools.analysis import compare_runs
 from wmgen.c3 import gen, train, weights
 from wmgen.video_io import read_mp4
 
@@ -133,11 +134,20 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual((saved["clip"].tolist(), tuple(saved["latents"].shape), tuple(saved["actions"].shape)),
                          ([4, 5, 6, 7], (4, 48, 5, H // 16, W // 16), (4, 16, 6)))
 
-        log = self.train(self.root / "joint", 8, "--joint-prob", "0.5", "--init-adapter", str(plain / "adapter_0000008.pt"))
+        log = self.train(self.root / "joint", 8, "--joint-prob", "0.5", "--init-adapter", str(plain / "adapter_0000008.pt"),
+                         "--final-clips", "8")
+        self.assertEqual([r["lr_scale"] for r in log if "lr_scale" in r], [0.55, 0.1])
         self.assertTrue(any(r.get("action", 0) > 0 for r in log))
         state = torch.load(self.root / "joint" / "adapter_0000008.pt", weights_only=False)["ema"]
         self.assertGreater(float(state["act_out.weight"].abs().max()), 0)
         self.generate(self.root / "joint" / "adapter_0000008.pt", clips=8)
+
+        higher = self.root / "higher"
+        self.train(higher, 8, "--lr", "1e-1")
+        same, other = (compare_runs.compare([plain, run], 0, 8)[1] for run in (kept, higher))
+        self.assertEqual((same["clips"], same["minus_first"], same["se"]), (8, 0.0, 0.0))
+        self.assertNotEqual(other["minus_first"], 0.0)
+        self.assertEqual(compare_runs.last_validation(plain)["clip"], 8)
 
     def generate(self, adapter: Path, clips: int = 20):
         root = self.root / "holdout"

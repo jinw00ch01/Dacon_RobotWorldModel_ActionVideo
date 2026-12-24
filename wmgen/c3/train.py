@@ -315,6 +315,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--small-lr", type=float, default=5e-5, help="norms, input and output projections, time embedder")
     ap.add_argument("--action-lr", type=float, default=3e-4)
     ap.add_argument("--warmup", type=int, default=200)
+    ap.add_argument("--final-clips", type=int, default=0,
+                    help="over the last this many clips before --samples the learning rates fall linearly to a tenth")
     ap.add_argument("--shift", type=float, default=5.0, help="flow shift of the noise levels, also used for sampling")
     ap.add_argument("--grid-prob", type=float, default=0.5, help="share of noise levels taken from the 30-step sampler")
     ap.add_argument("--action-dropout", type=float, default=0.1)
@@ -360,6 +362,12 @@ def main() -> None:
         with (args.out / "log.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
 
+    def log_clips(rows: list[tuple]) -> None:
+        """clip, sigma, error of every training clip: runs over the same clips can be compared pairwise
+        (tools/analysis/compare_runs.py). A resumed run repeats some clips; the last line counts."""
+        with (args.out / "clip_errors.csv").open("a", encoding="utf-8") as f:
+            f.writelines(f"{c},{s:.4f},{e:.5f}\n" for c, s, e in rows)
+
     plan_path = args.out / "plan.npz"
     if not plan_path.exists():
         np.savez_compressed(plan_path, **cl.build_plan(args.train_root, PLAN_LENGTH, seed=args.seed))
@@ -402,7 +410,7 @@ def main() -> None:
     latents = LatentLog(args.save_latents)
     rms = torch.tensor(FEATURE_RMS, device=device)
     start = saved = mark = time.time()
-    mark_seen, waited, losses, bins, joint_losses = seen, 0.0, [], {}, []
+    mark_seen, waited, losses, bins, joint_losses, rows = seen, 0.0, [], {}, [], []
     before = seen  # clips seen at the last optimizer step
     fetch = time.time()
     for micro, (frames, actions, clips) in enumerate(loader, 1):
@@ -440,15 +448,19 @@ def main() -> None:
         model.loss_backward(xt, sigma, feats, loss_fn, keep=keep, noisy=noisy)
         seen += b
         latents.add(clips, x0, actions)
-        for lvl, e in zip(sigma.tolist(), errors[0].tolist()):
+        for c, lvl, e in zip(clips.tolist(), sigma.tolist(), errors[0].tolist()):
             bins.setdefault(min(int(lvl * 4), 3), []).append(e)
             losses.append(e)
+            rows.append((c, lvl, e))
         if micro % args.accum:
             fetch = time.time()
             continue
         step += 1
+        scale = min(1.0, (step - run.fresh_at) / args.warmup)
+        if args.final_clips:
+            scale *= 0.1 + 0.9 * min(1.0, max(args.samples - seen, 0) / args.final_clips)
         for group in opt.param_groups:
-            group["lr"] = group["peak"] * min(1.0, (step - run.fresh_at) / args.warmup)
+            group["lr"] = group["peak"] * scale
         norm = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
         if not math.isfinite(norm):
             raise SystemExit(f"gradient is not finite at step {step}")
@@ -458,7 +470,7 @@ def main() -> None:
         if step % 50 == 0 or step <= 2:
             pace = (time.time() - mark) / (seen - mark_seen)
             left = args.max_hours * 3600 - (time.time() - start) if args.max_hours else math.inf  # seconds of this session
-            log({"step": step, "clip": seen, "loss": round(float(np.mean(losses)), 4), "grad": round(norm, 3),
+            log({"step": step, "clip": seen, "loss": round(float(np.mean(losses)), 4), "grad": round(norm, 3), "lr_scale": round(scale, 3),
                  "by_sigma": [round(float(np.mean(bins[k])), 3) if k in bins else None for k in range(4)],
                  **({"action": round(float(sum(e for e, _ in joint_losses) / max(sum(int(n) for _, n in joint_losses), 1)), 4)}
                     if joint_losses else {}),
@@ -466,7 +478,8 @@ def main() -> None:
                  "session_reaches": int(min(args.samples, seen + max(left, 0) / pace)),
                  "wait_share": round(waited / (time.time() - mark), 2),
                  "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device.type == "cuda" else 0})
-            losses, bins, waited, mark, mark_seen, joint_losses = [], {}, 0.0, time.time(), seen, []
+            log_clips(rows)
+            losses, bins, waited, mark, mark_seen, joint_losses, rows = [], {}, 0.0, time.time(), seen, [], []
         crossed = lambda every, was=before: bool(every) and seen // every > was // every
         before = seen
         if val is not None and (crossed(args.val_every) or step == 1):
@@ -483,6 +496,7 @@ def main() -> None:
             mark += saved - t
         fetch = time.time()
     run.save(step, before, milestone=True)
+    log_clips(rows)
     latents.flush()
     mirror.wait()
     log({"done": before >= min(args.samples, len(data)) - args.batch * args.accum, "step": step, "clip": before,
