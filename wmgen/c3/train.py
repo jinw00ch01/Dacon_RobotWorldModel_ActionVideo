@@ -463,6 +463,7 @@ def main() -> None:
             group["lr"] = group["peak"] * scale
         norm = float(torch.nn.utils.clip_grad_norm_(params, 1.0))
         if not math.isfinite(norm):
+            log({"failed": "gradient is not finite", "step": step, "clip": seen})
             raise SystemExit(f"gradient is not finite at step {step}")
         opt.step()
         opt.zero_grad(set_to_none=True)

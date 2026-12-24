@@ -14,7 +14,7 @@ from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
 from PIL import Image
 
 from tools.analysis import compare_runs
-from wmgen.c3 import gen, train, weights
+from wmgen.c3 import gen, n1, train, weights
 from wmgen.video_io import read_mp4
 
 H, W, FRAMES = 64, 96, 30
@@ -148,6 +148,64 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual((same["clips"], same["minus_first"], same["se"]), (8, 0.0, 0.0))
         self.assertNotEqual(other["minus_first"], 0.0)
         self.assertEqual(compare_runs.last_validation(plain)["clip"], 8)
+
+    def test_n1_plan(self):
+        """Three short runs, the registered choice, and the chosen one continued; a second start only finishes what is left."""
+        calls = []
+
+        def call(args: list[str]) -> int:
+            calls.append(args)
+            tiny = ["--snapshot", str(self.root / "snap"), "--train-root", str(self.root / "data"), "--rank", "4", "--workers", "0",
+                    "--val-clips", "2", "--device", "cpu"]
+            with mock.patch.object(sys, "argv", ["train", *args, *tiny]):
+                try:
+                    train.main()
+                except SystemExit:
+                    return 1
+            return 0
+
+        out = self.root / "runs" / "n1"
+        argv = ["n1", "--out", str(out), "--size", str(H), str(W), "--save-latents", str(self.root / "latents")]
+        with mock.patch.multiple(n1, call=call, COMPARED=(8, 16), TOTAL=24, FINAL=8), mock.patch.object(sys, "argv", argv):
+            n1.main()
+            self.assertEqual([Path(a[1]).name for a in calls], ["n1_a", "n1_b", "n1_c", "n1"])
+            choice = json.loads((out.parent / "n1_choice.json").read_text(encoding="utf-8"))
+            self.assertEqual([s["against"] for s in choice["steps"]][0], "n1_a")
+            self.assertEqual(train.torch.load(out / "adapter_0000024.pt", weights_only=False)["seen"], 24)
+            log = [json.loads(line) for line in (out / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [0, 16])
+            self.assertEqual(sorted(int(f.name[6:13]) for f in (self.root / "latents").glob("*.pt")), [0, 16])
+            n1.main()
+            self.assertEqual(len(calls), 4)
+
+            # a setting whose gradients are not finite is left out, any other failure stops the job
+            row = {"failed": "gradient is not finite"}
+            broken = out.parent / "n2_b"
+            broken.mkdir()
+            (broken / "log.jsonl").write_text(json.dumps(row), encoding="utf-8")
+            self.assertFalse(n1.train(broken, 16, []))
+            with mock.patch.object(n1, "call", lambda args: 1), self.assertRaises(SystemExit):
+                n1.train(out.parent / "n3_a", 16, [])
+
+    def test_n1_rule(self):
+        """b replaces a only if both the paired training error and the validation error are clearly lower."""
+        rng = np.random.default_rng(0)
+        base, sigma = rng.uniform(0.05, 0.5, 40), rng.uniform(0.1, 1, 40)
+
+        def save(name: str, shift: float, val: float) -> Path:
+            folder = self.root / name
+            folder.mkdir()
+            noise = rng.normal(0, 0.002, 40)
+            (folder / "clip_errors.csv").write_text("".join(f"{i},{s:.4f},{e + shift + z:.5f}\n" for i, (s, e, z) in
+                                                            enumerate(zip(sigma, base, noise))), encoding="utf-8")
+            (folder / "log.jsonl").write_text(json.dumps({"clip": 40, "val": {"act_0.3": val, "act_1.0": val, "act_skill": 9}}),
+                                              encoding="utf-8")
+            return folder
+
+        with mock.patch.object(n1, "COMPARED", (20, 40)):
+            a = save("a", 0, 0.3)
+            for name, shift, val, want in (("lower", -0.01, 0.29, True), ("worse_val", -0.01, 0.31, False), ("same", 0, 0.29, False)):
+                self.assertEqual(n1.replaces(a, save(name, shift, val))[0], want, name)
 
     def generate(self, adapter: Path, clips: int = 20):
         root = self.root / "holdout"
