@@ -1,5 +1,6 @@
 """The Cosmos3 trainer and generator end to end on a tiny random model and two synthetic episodes (CPU)."""
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -210,6 +211,12 @@ class TrainAndGenerateTest(unittest.TestCase):
             self.train(out, 12, "--action-input", "joints", "--lr", "0", "--small-lr", "0", "--action-lr", "0")
         self.generate(out / "adapter_0000008.pt", 8, "--abs-mode", "rel")
         self.assertEqual(json.loads((self.root / "a" / "gen_stats.json").read_text())["action_input"], name)
+        trained = {p.stem: read_mp4(p) for p in sorted((self.root / "a" / "videos").glob("*.mp4"))}
+        for d in ("holdout", "a", "b"):
+            shutil.rmtree(self.root / d)
+        self.generate(None, 0, "--action-input", name, "--abs-mode", "rel", "--size", str(H), str(W))  # nothing was learned at rate 0
+        for k, video in trained.items():
+            self.assertLess(float(np.abs(video.astype(int) - read_mp4(self.root / "a" / "videos" / f"{k}.mp4")).mean()), 1.0)
 
         argv = ["zeroshot", "--snapshot", str(self.root / "snap"), "--latents", str(folder), "--plan", str(out / "plan.npz"),
                 "--out", str(self.root / "zero"), "--clips", "4", "--batch", "3", "--sigmas", "1.0", "0.5", "--device", "cpu"]
@@ -325,7 +332,7 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.train(out, 12, "--batch", "4", "--accum", "1")  # another GPU: the same clips per optimizer step
         self.assertEqual(self.train(out, 16, "--ema", "0.9", "--change-settings")[-1]["clip"], 16)
 
-    def generate(self, adapter: Path, clips: int = 20, *extra: str):
+    def generate(self, adapter: Path | None, clips: int = 20, *extra: str):
         root = self.root / "holdout"
         for d in ("images", "actions"):
             (root / d).mkdir(parents=True)
@@ -337,7 +344,7 @@ class TrainAndGenerateTest(unittest.TestCase):
             np.save(root / "actions" / f"sample_{i}.npy", np.cumsum(rng.normal(size=(16, 6)), axis=0))
         videos = {}
         for name, batch in (("a", "2"), ("b", "3")):
-            argv = ["gen", "--snapshot", str(self.root / "snap"), "--adapter", str(adapter), "--eval-root", str(root),
+            argv = ["gen", "--snapshot", str(self.root / "snap"), *(["--adapter", str(adapter)] if adapter else []), "--eval-root", str(root),
                     "--out", str(self.root / name / "videos"), "--guidance", "3", "--steps", "4", "--batch", batch, "--device", "cpu", *extra]
             with mock.patch.object(sys, "argv", argv):
                 gen.main()

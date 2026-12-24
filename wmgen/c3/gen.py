@@ -6,6 +6,7 @@ python -m wmgen.c3.gen --adapter C:/Dacon/WM_Shared/c3/runs/n1/adapter_0064000.p
 --guidance g samples with v + g (v - v_null), where v_null sees zero action features (0: off), as in wmgen.gen_cosmos_ac.
 --reader names a motion reader (wmgen.c3.reader). --reader-weight w steers the sampler with the gradient of its log
 likelihood of the commanded motion, and --samples n makes n videos per image and keeps the one it reads best.
+Without --adapter the untouched release makes the videos, with the actions as --action-input says (wmgen.c3.pose).
 """
 from __future__ import annotations
 
@@ -103,22 +104,30 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
     return videos
 
 
-def load_adapted(snapshot: Path, adapter: Path, device, store: str, size: tuple[int, int] | None, cache_dir: Path):
-    """-> model, saved state, (height, width), how it takes the actions."""
-    state = torch.load(adapter, map_location="cpu", weights_only=False)
+def load_adapted(snapshot: Path, adapter: Path | None, device, store: str, size: tuple[int, int] | None, cache_dir: Path,
+                 untouched: dict | None = None):
+    """-> model, saved state, (height, width), how it takes the actions. No adapter: the release, set up as `untouched` says."""
+    state = {"step": 0, "seen": 0, "args": untouched}
+    if adapter is not None:
+        state = torch.load(adapter, map_location="cpu", weights_only=False)
     height, width = size or state["args"]["size"]
     cfg = tw.C3Config.from_json(snapshot / "transformer" / "config.json")
     action_input = ActionInput.parse(state["args"].get("action_input", "joints"))
-    model = wt.load_model(snapshot, height, width, device, store, tw.LoraSet(cfg, int(state["args"]["rank"])), action_input,
-                          cache_dir=cache_dir, view=state["args"].get("view", wt.VIEW))
-    load_trainable(model, state["ema"])
+    loras = None if adapter is None else tw.LoraSet(cfg, int(state["args"]["rank"]))
+    model = wt.load_model(snapshot, height, width, device, store, loras, action_input, cache_dir=cache_dir,
+                          view=state["args"].get("view", wt.VIEW))
+    if adapter is not None:
+        load_trainable(model, state["ema"])
     return model.eval(), state, (height, width), action_input
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--snapshot", type=Path, default=None, help="default: the pinned weights in the Hugging Face cache")
-    ap.add_argument("--adapter", type=Path, required=True, help="adapter_<clips>.pt or resume.pt of wmgen.c3.train")
+    ap.add_argument("--adapter", type=Path, default=None,
+                    help="adapter_<clips>.pt or resume.pt of wmgen.c3.train (default: none, the untouched release)")
+    ap.add_argument("--action-input", default="joints", help="without --adapter: how the commands enter, see wmgen.c3.pose")
+    ap.add_argument("--view", choices=["third_person_view", "ego_view"], default=wt.VIEW, help="without --adapter: camera sentence")
     ap.add_argument("--eval-root", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--size", type=int, nargs=2, default=None, metavar=("H", "W"), help="default: as trained")
@@ -145,7 +154,9 @@ def main() -> None:
     device = torch.device(args.device)
     snapshot = wt.find_snapshot(args.snapshot)
     args.out.mkdir(parents=True, exist_ok=True)
-    model, state, (height, width), action_input = load_adapted(snapshot, args.adapter, device, args.store, args.size, args.adapter.parent)
+    untouched = {"size": (256, 320), "shift": 5.0, "action_input": args.action_input, "view": args.view}
+    model, state, (height, width), action_input = load_adapted(snapshot, args.adapter, device, args.store, args.size,
+                                                               (args.adapter or args.out).parent, untouched)
     shift = args.shift if args.shift is not None else float(state["args"]["shift"])
     vae = wt.Vae(snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32)
     env = load_envelope(ENVELOPES["sub5"]) if args.abs_mode == "auto" else None
