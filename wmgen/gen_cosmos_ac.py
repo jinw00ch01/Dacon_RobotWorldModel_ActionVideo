@@ -77,6 +77,17 @@ def generate(transformer, embedder, vae, mean, inv_std, text, scheduler, image: 
     return frames
 
 
+def read_commands(actions: np.ndarray, mode: str, convert_newer: bool, env: dict | None = None) -> tuple[np.ndarray, np.ndarray | None, bool]:
+    """(16, 6) commands of a clip -> commands, joints to read relative to their start, rewritten from the newer way of
+    counting? keep judges nothing, as in wmgen.c3.gen."""
+    newer = convert_newer and mode != "keep" and looks_newer(actions)
+    if newer:
+        actions = to_older(actions)
+    if mode == "rel":
+        return actions, np.ones(actions.shape[-1], bool), newer
+    return actions, None if env is None else routed_joints(actions, env), newer
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--adapter", type=Path, required=True)
@@ -94,7 +105,7 @@ def main() -> None:
                          "the envelope (submission 6 rule); rel: relative for every joint")
     ap.add_argument("--convert-newer", action="store_true",
                     help="first rewrite the commands of robots that count lift and elbow as LeRobot does since its hardware "
-                         "redesign (wmgen.conventions); submissions up to 7 did not")
+                         "redesign (wmgen.conventions), except with keep; submissions up to 7 did not")
     ap.add_argument("--null", choices=["zero", "hold"], default="zero",
                     help="action-guidance null: zero features (as trained with action dropout) or the first pose held")
     ap.add_argument("--auto-guidance", type=float, default=0.0,
@@ -135,17 +146,11 @@ def main() -> None:
         if out.exists():
             continue
         image = np.asarray(Image.open(img_path).convert("RGB"))
-        actions = np.load(args.eval_root / "actions" / f"{img_path.stem}.npy")
-        if args.convert_newer and looks_newer(actions):
-            actions = to_older(actions)
-            newer.append(img_path.stem)
-        rel_joints = None
-        if args.abs_mode == "rel":
-            rel_joints = np.ones(actions.shape[-1], bool)
-        elif env is not None:
-            rel_joints = routed_joints(actions, env)
-            if rel_joints.any():
-                routed[img_path.stem] = [int(j) for j in np.flatnonzero(rel_joints)]
+        actions, rel_joints, rewritten = read_commands(np.load(args.eval_root / "actions" / f"{img_path.stem}.npy"), args.abs_mode,
+                                                       args.convert_newer, env)
+        newer += [img_path.stem] * rewritten
+        if env is not None and rel_joints.any():
+            routed[img_path.stem] = [int(j) for j in np.flatnonzero(rel_joints)]
         t0 = time.time()
         cands = [generate(transformer, embedder, vae, mean, inv_std, text, scheduler, image, actions,
                           args.height, args.width, args.steps, args.guidance, args.seed + 997 * j, device, rel_joints,

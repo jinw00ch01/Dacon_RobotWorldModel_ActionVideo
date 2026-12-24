@@ -8,6 +8,9 @@ than two. The clips come from a part of the plan that is trained later: moving o
 One model per process:
 python -m wmgen.c3.follow --adapter <run a>/adapter_0001600.pt --plan <run a>/plan.npz --out <folder>
 python -m wmgen.c3.follow --adapter <run b>/adapter_0001600.pt --plan <run a>/plan.npz --out <folder> --against <name of run a>
+
+Models that have not seen the same clips are compared on a fixed list of holdout windows instead (docs/STATUS.md 33):
+--windows configs/splits/holdout_v1_choice_windows.csv in place of --plan.
 """
 from __future__ import annotations
 
@@ -46,6 +49,14 @@ def fresh_clips(data: cl.PlannedClips, trained: int, first: int, pool: int, coun
     return table.sort_values("turn", kind="stable")["i"].tolist()[:count]
 
 
+def windows_plan(path: Path) -> dict:
+    """A list of windows (configs/splits) in the form of a training plan: clip i is row i."""
+    rows = pd.read_csv(path)
+    names, dataset = np.unique((rows["user"] + "/" + rows["dataset"]).to_numpy(str), return_inverse=True)
+    return {"start": rows["start_frame"].to_numpy(), "episode": np.arange(len(rows)), "dataset": dataset, "names": names,
+            "parquet": rows["parquet"].to_numpy(str), "video": rows["video"].to_numpy(str)}
+
+
 def commands_for(motion: str, commands: torch.Tensor) -> torch.Tensor:
     if motion != "reversed":
         return commands
@@ -82,7 +93,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--adapter", type=Path, required=True)
     ap.add_argument("--against", default=None, help="name of the run measured before into the same folder: then the choice is made")
-    ap.add_argument("--plan", type=Path, required=True)
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--plan", type=Path)
+    source.add_argument("--windows", type=Path, help="all clips of this list, whatever the runs were trained on")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--snapshot", type=Path, default=None)
     ap.add_argument("--train-root", type=Path, default=wdata.TRAIN_ROOT)
@@ -99,20 +112,21 @@ def main() -> None:
     device, start = torch.device(args.device), time.time()
     snapshot, name = wt.find_snapshot(args.snapshot), args.adapter.parent.name
     model, state, size, action_input = load_adapted(snapshot, args.adapter, device, args.store, None, args.adapter.parent)
-    plan = dict(np.load(args.plan))
+    plan = dict(np.load(args.plan)) if args.windows is None else windows_plan(args.windows)
+    trained = int(state["seen"]) if args.windows is None else str(args.windows.name)
     kept = args.out / "clips.pt"  # the second run gets the very same clips
     if not kept.exists():
         data = cl.PlannedClips(plan, args.train_root, *size)
-        ids = fresh_clips(data, int(state["seen"]), args.first, args.pool, args.clips)
+        ids = fresh_clips(data, trained, args.first, args.pool, args.clips) if args.windows is None else list(range(len(data)))
         vae = wt.Vae(snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32, parts="encode")
         items = [data[i] for i in ids]
         x0 = torch.cat([vae.encode(frames[None]).cpu() for frames, _, _ in items])
         torch.save({"clip": ids, "x0": x0, "commands": torch.stack([a for _, a, _ in items]), "size": list(size),
-                    "trained": int(state["seen"])}, kept)
+                    "trained": trained}, kept)
         del vae, items
     data = torch.load(kept, map_location="cpu", weights_only=True)
-    if data["size"] != list(size) or data["trained"] != int(state["seen"]):
-        raise SystemExit(f"{kept} was made for another picture size or number of trained clips")
+    if data["size"] != list(size) or data["trained"] != trained:
+        raise SystemExit(f"{kept} was made for another picture size, number of trained clips or list of windows")
     ids, x0, commands = data["clip"], data["x0"], data["commands"]
     backwards = turned_robots(plan)[torch.tensor(ids)]
     if state["args"].get("fix_mirrored"):  # every run reads the commands as it was trained

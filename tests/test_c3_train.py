@@ -16,7 +16,7 @@ from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
 from PIL import Image
 
 from tools.analysis import compare_runs
-from wmgen.c3 import carry_on, encode, follow, gen, n1, pose, reader, train, weights, zeroshot
+from wmgen.c3 import average, carry_on, encode, follow, gen, n1, pose, reader, train, weights, zeroshot
 from wmgen import mirrored
 from wmgen.video_io import read_mp4
 
@@ -345,6 +345,38 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertLess(float((wide["own"] - wide["none"]).abs().max()), 1e-6)  # its projection is still zero
         wide = pd.read_csv(check / "errors_turned.csv").pivot_table(index="clip", columns="motion", values="moving")
         self.assertGreater(float((wide["own"] - wide["reversed"]).abs().max()), 1e-5)
+
+    def test_average_of_two_trainings(self):
+        """Side by side the LoRA pairs give exactly the mean of what both runs add; the comparison takes any list of windows."""
+        runs = {k: self.root / k for k in ("n1", "n2", "other")}
+        self.train(runs["n1"], 8)
+        self.train(runs["n2"], 16, "--first-sample", "8", "--seed", "1")
+        self.train(runs["other"], 8, "--shift", "3")
+        files = [runs["n1"] / "adapter_0000008.pt", runs["n2"] / "adapter_0000016.pt"]
+        out = self.root / "n12" / "adapter_0000008.pt"
+        with mock.patch.object(sys, "argv", ["average", "--adapters", *map(str, files), "--out", str(out)]):
+            average.main()
+        one, two, mean = (torch.load(f, weights_only=False) for f in (*files, out))
+        self.assertEqual((mean["args"]["rank"], mean["args"]["average_of_clips"], mean["seen"]), (8, [8, 16], 16))
+        for name in (n for n in one["ema"] if n.startswith("lora.a.")):
+            other = name.replace("lora.a.", "lora.b.")
+            a, b, c = ((s["ema"][other].float() @ s["ema"][name].float()) for s in (one, two, mean))
+            self.assertGreater(float((a - b).abs().max()), 1e-4)
+            torch.testing.assert_close(c, (a + b) / 2, atol=1e-6, rtol=1e-3)
+        torch.testing.assert_close(mean["ema"]["act_in.weight"], (one["ema"]["act_in.weight"] + two["ema"]["act_in.weight"]) / 2)
+        with self.assertRaisesRegex(ValueError, "different models: {'shift'"):
+            average.average([one, torch.load(runs["other"] / "adapter_0000008.pt", weights_only=False)])
+
+        check = self.root / "check"
+        for adapter, more in ((out, ()), (files[1], ("--against", "n12"))):
+            argv = ["follow", "--adapter", str(adapter), "--windows", str(self.root / "windows.csv"), "--out", str(check), "--batch", "2",
+                    "--snapshot", str(self.root / "snap"), "--train-root", str(self.root / "data"), "--device", "cpu", *more]
+            with mock.patch.object(sys, "argv", argv):
+                follow.main()
+        got = json.loads((check / "verdict.json").read_text(encoding="utf-8"))
+        self.assertEqual((got["runs"], got["clips"], got["moving"]["backwards"]), (["n12", "n2"], 2, 0))
+        self.assertNotEqual(got["all"]["difference"][0], 0)
+        self.generate(out, clips=16)
 
     def test_fresh_clips_come_from_unseen_episodes(self):
         """Moving clips only, none from an episode of the trained part, and every dataset once before any comes twice."""

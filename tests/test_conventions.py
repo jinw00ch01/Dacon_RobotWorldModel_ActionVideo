@@ -11,9 +11,12 @@ import numpy as np
 import pandas as pd
 import torch
 
-from wmgen import conventions, newer_gate
+from wmgen import conventions, gen_cosmos_ac, newer_gate
+from wmgen.c3 import gen as c3_gen
+from wmgen.c3.pose import ActionInput
 from wmgen.conventions import looks_newer, score, to_newer, to_older
 from wmgen.mirrored import turn_round
+from wmgen.offset_route import ENVELOPES, load_envelope
 from wmscore import data as wdata
 
 REPO = Path(__file__).resolve().parents[1]
@@ -60,6 +63,21 @@ class RuleTest(unittest.TestCase):
         self.assertFalse(looks_newer(turn_round(lift)))
         self.assertTrue(looks_newer(turn_round(rest)))
 
+    def test_both_generators_read_a_clip_the_same_way(self):
+        """keep leaves the commands alone, auto and rel rewrite a newer robot's first; then joints out of range are relative."""
+        env, reach = load_envelope(ENVELOPES["sub5"]), window((190, 100), (166, 40), (60, 80), 0)
+        far = (reach + np.array([200, 0, 0, 0, 0, 0])).astype(np.float32)
+        for commands, newer in ((reach, False), (to_newer(reach), True), (far, False)):
+            for mode in ("keep", "auto", "rel"):
+                given = env if mode == "auto" else None
+                a, rel, rewritten = gen_cosmos_ac.read_commands(commands, mode, True, given)
+                b, other, _, counts = c3_gen.read_commands(commands, mode, ActionInput.parse("joints"), {}, given)
+                np.testing.assert_array_equal(a, b)
+                self.assertEqual((None if rel is None else rel.tolist(), rewritten), (None if other is None else other.tolist(), counts == "newer"))
+                self.assertEqual(rewritten, newer and mode != "keep")
+            self.assertFalse(gen_cosmos_ac.read_commands(commands, "auto", False, env)[2])
+        self.assertEqual(gen_cosmos_ac.read_commands(far, "auto", True, env)[1].tolist(), [True] + [False] * 5)
+
     def test_wrong_shape(self):
         for shape in ((6,), (15, 6), (2, 16, 6), (16, 18)):
             with self.assertRaises(ValueError):
@@ -75,9 +93,10 @@ class RuleTest(unittest.TestCase):
 
     @unittest.skipUnless((wdata.TRAIN_ROOT / "frk2").is_dir(), "needs open/data/train")
     def test_real_windows(self):
+        """All episodes of three robots: in the first six of frk2/so100large the rule misses 2 of 36 windows, in all 50 it misses 2 of 300."""
         for key in ("00ri/so100_battery", "lirislab/put_banana_bowl", "frk2/so100large"):
             hits = []
-            for f in sorted((wdata.TRAIN_ROOT / key).glob("data/chunk-000/*.parquet"))[:6]:
+            for f in sorted((wdata.TRAIN_ROOT / key).glob("data/chunk-000/*.parquet")):
                 a = wdata.read_actions(f)
                 hits += [(looks_newer(a[s:s + 16]), looks_newer(to_newer(a[s:s + 16]))) for s in range(0, len(a) - 15, 8)]
             as_is, rewritten = np.mean(hits, axis=0)

@@ -32,7 +32,7 @@ def main() -> None:
     ap.add_argument("--step", type=int, required=True)
     ap.add_argument("--every", type=int, default=500)
     ap.add_argument("--n", type=int, default=4)
-    ap.add_argument("--gen-flags", default="--guidance 3 --abs-mode auto")
+    ap.add_argument("--gen-flags", default="--guidance 3 --abs-mode auto --convert-newer")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--submission", type=Path, required=True)
     args = ap.parse_args()
