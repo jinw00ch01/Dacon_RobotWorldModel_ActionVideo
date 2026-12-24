@@ -1,9 +1,12 @@
-"""Robots that count shoulder lift and elbow as LeRobot does since its hardware redesign, and a rule that spots one from 16
-commands. Used only when videos are made: the training robots all count the older way (nine of them backwards, wmgen.mirrored).
+"""Robots that count shoulder lift, elbow and wrist roll as LeRobot does since its hardware redesign, and a rule that spots one
+from 16 commands. Used only when videos are made: the training robots all count the older way (nine of them backwards,
+wmgen.mirrored).
 
 The older software reads lift 0 with a level upper arm and 90 upright; the newer one has its zeros in the middle of the range,
 with lift running the other way (https://huggingface.co/docs/lerobot/en/backwardcomp):
-    newer lift = 90 - lift,   newer elbow = elbow - 90,   the other joints unchanged.
+    newer lift = 90 - lift,   newer elbow = elbow - 90,   newer wrist roll = -wrist roll,   the other joints unchanged.
+That page leaves the wrist out. The older calibration turned the wrist motor round as it did the shoulder's, the newer one turns
+none (docs/STATUS.md 40; submissions/sub5_newer was made before the wrist was added here, at commit 6eefd6b).
 A model trained on the older way moves the shoulder of such a robot in the wrong direction.
 
 looks_newer is a logistic regression on numbers of one window: how far the three angles that place the hand are beyond a few
@@ -41,6 +44,7 @@ def _convert(commands, elbow: float):
     out = commands.clone() if hasattr(commands, "clone") else np.array(commands)
     out[..., 1] = 90 - out[..., 1]
     out[..., 2] = out[..., 2] + elbow
+    out[..., 4] = -out[..., 4]
     return out
 
 

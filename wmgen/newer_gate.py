@@ -12,6 +12,8 @@ T = 0.3 DINO + 0.3 R3D + 0.4 Action per window; every number is r - w, paired by
 T_written scores the motion against the commands as this robot writes them. That is what the leaderboard compares with; if its
 extractor reads joints the older way, only the picture part can improve there. So T_written must not get worse.
 
+Finished on 2026-12-25 (docs/STATUS.md 37) at commit 6eefd6b, before wmgen.conventions turned the wrist too: run it there.
+
 python -m wmgen.newer_gate
 """
 from __future__ import annotations
@@ -51,6 +53,13 @@ LIMITS = {
 }
 
 
+def as_written(commands: np.ndarray) -> np.ndarray:
+    """What this gate took for the newer way: the wrist roll was still left as it is."""
+    out = to_newer(commands)
+    out[..., 4] = commands[..., 4]
+    return out
+
+
 def commands(root: Path) -> dict[str, np.ndarray]:
     return {p.stem: np.load(p) for p in sorted((root / "actions").glob("*.npy"))}
 
@@ -61,7 +70,7 @@ def scores(folder: Path, name: str, idm: str) -> pd.DataFrame:
     read, true, (mean, std) = np.load(folder / f"{name}_{idm}.idm_pred.npz"), commands(SUB64), load_action_stats()
     d["picture"] = 0.3 * d.dino + 0.3 * d.r3d
     d["T"] = d.picture + 0.4 * d.action
-    d["action_written"] = [float(np.abs(read[i] - (to_newer(true[i]) - mean) / std).mean()) for i in d.index]
+    d["action_written"] = [float(np.abs(read[i] - (as_written(true[i]) - mean) / std).mean()) for i in d.index]
     d["T_written"] = d.picture + 0.4 * d.action_written
     return d
 
@@ -102,7 +111,7 @@ def anchor(root: Path, raw: Path, out: Path) -> None:
 def test() -> bool:
     """Generate and score w, collect and score r, judge."""
     true, written = commands(SUB64), commands(NEW64)
-    assert all(np.array_equal(written[i], to_newer(true[i])) for i in true) and len(written) == len(true)
+    assert all(np.array_equal(written[i], as_written(true[i])) for i in true) and len(written) == len(true)
     found = [i for i in written if looks_newer(written[i])]
     wrong = sum(looks_newer(a) for a in commands(FULL).values())
 
