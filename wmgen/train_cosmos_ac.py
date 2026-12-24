@@ -41,11 +41,19 @@ class LatentClips:
     With motion_weight > 0, clips inside a dataset are drawn with weight (floor + motion) ** motion_weight,
     where motion is the mean over joints of max_t |a_t - a_0| in z units, so nearly still clips (common in
     the data) are seen less often and the model has to learn to move the arm.
+
+    exclude: datasets ("owner/name") left out of training, e.g. the wrist-camera ones in configs/moving_camera_v1.json.
     """
 
-    def __init__(self, root: Path | list[Path], seed: int, motion_weight: float = 0.0, floor: float = 0.1):
+    def __init__(self, root: Path | list[Path], seed: int, motion_weight: float = 0.0, floor: float = 0.1,
+                 exclude: list[str] | tuple[str, ...] = ()):
         roots = [root] if isinstance(root, Path) else list(root)
         paths = [p for r in roots for p in sorted(Path(r).glob("*.pt"))]
+        drop = {name.replace("/", "__") for name in exclude}
+        unknown = drop - {p.stem for p in paths}
+        if unknown:
+            raise ValueError(f"excluded datasets not in the latent cache: {sorted(unknown)}")
+        paths = [p for p in paths if p.stem not in drop]
         self.shards = [torch.load(p, mmap=True, weights_only=True) for p in paths]
         sizes = np.array([len(s["start"]) for s in self.shards], dtype=np.float64)
         # a dataset split over several cache dirs is weighted as one dataset (sqrt of its total size),
@@ -167,6 +175,8 @@ def main() -> None:
     ap.add_argument("--init-adapter", type=Path, default=None,
                     help="start a new run from this adapter's LoRA and embedder (and its step count) with a fresh "
                          "optimizer and a 200-step warmup; ignored once the run has its own adapter_last.pt")
+    ap.add_argument("--exclude-list", type=Path, default=None,
+                    help='JSON file whose "datasets" (owner/name) are left out of training, e.g. configs/moving_camera_v1.json')
     ap.add_argument("--rel-only", action="store_true",
                     help="no absolute joint reading: the absolute slot carries the relative motion (as --abs-mode rel at "
                          "inference, which wmgen.gen_cosmos_ac then applies by itself)")
@@ -217,7 +227,8 @@ def main() -> None:
         print(f"initialised from {args.init_adapter} (step {start}), fresh optimizer", flush=True)
     args.warm_from = warm_from
 
-    data = LatentClips(args.latents, args.seed + start, motion_weight=args.motion_weight)
+    exclude = json.loads(args.exclude_list.read_text(encoding="utf-8"))["datasets"] if args.exclude_list else []
+    data = LatentClips(args.latents, args.seed + start, motion_weight=args.motion_weight, exclude=exclude)
     print(f"{data.total} clips in {len(data.shards)} shards ({data.n_datasets} datasets); trainable LoRA "
           f"{sum(p.numel() for p in lora_params) / 1e6:.1f}M, embedder {sum(p.numel() for p in embedder.parameters()) / 1e6:.1f}M",
           flush=True)
