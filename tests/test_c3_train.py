@@ -166,17 +166,24 @@ class TrainAndGenerateTest(unittest.TestCase):
 
         out = self.root / "runs" / "n1"
         argv = ["n1", "--out", str(out), "--size", str(H), str(W), "--save-latents", str(self.root / "latents")]
-        with mock.patch.multiple(n1, call=call, COMPARED=(8, 16), TOTAL=24, FINAL=8), mock.patch.object(sys, "argv", argv):
+        vals = {"n1_a": 0.5, "n1_b": 0.4, "n1_c": 0.3}
+        with (mock.patch.multiple(n1, call=call, COMPARED=(8, 16), CHECK=24, TOTAL=32, FINAL=8), mock.patch.object(sys, "argv", argv),
+              mock.patch.object(n1, "compare", lambda runs, *_: [{}, {"minus_first": -1.0, "se": 0.1}]),
+              mock.patch.object(n1, "last_validation", lambda run: {"act_mean": vals.get(run.name) or next(val)})):
+            val = iter([0.35, 0.2])  # c is no better at the check than in its short run, b is
             n1.main()
-            self.assertEqual([Path(a[1]).name for a in calls], ["n1_a", "n1_b", "n1_c", "n1"])
+            self.assertEqual([Path(a[1]).name for a in calls], ["n1_a", "n1_b", "n1_c", "n1", "n1", "n1"])
             choice = json.loads((out.parent / "n1_choice.json").read_text(encoding="utf-8"))
-            self.assertEqual([s["against"] for s in choice["steps"]][0], "n1_a")
-            self.assertEqual(train.torch.load(out / "adapter_0000024.pt", weights_only=False)["seen"], 24)
+            self.assertEqual([s.get("against") for s in choice["steps"]], ["n1_a", "n1_b", None, None])
+            self.assertEqual((choice["chosen"], choice["checked"]), ("b", "b"))
+            self.assertTrue((out.parent / "n1_dropped_c").exists())
+            state = train.torch.load(out / "adapter_0000032.pt", weights_only=False)
+            self.assertEqual((state["seen"], state["args"]["lr"], state["args"]["final_clips"]), (32, 2e-4, 8))
             log = [json.loads(line) for line in (out / "log.jsonl").read_text(encoding="utf-8").splitlines()]
-            self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [0, 16])
-            self.assertEqual(sorted(int(f.name[6:13]) for f in (self.root / "latents").glob("*.pt")), [0, 16])
+            self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [0, 16, 24])
+            self.assertEqual(sorted(int(f.name[6:13]) for f in (self.root / "latents").glob("*.pt")), [0, 16, 24])
             n1.main()
-            self.assertEqual(len(calls), 4)
+            self.assertEqual(len(calls), 6)
 
             # a setting whose gradients are not finite is left out, any other failure stops the job
             row = {"failed": "gradient is not finite"}
@@ -206,6 +213,16 @@ class TrainAndGenerateTest(unittest.TestCase):
             a = save("a", 0, 0.3)
             for name, shift, val, want in (("lower", -0.01, 0.29, True), ("worse_val", -0.01, 0.31, False), ("same", 0, 0.29, False)):
                 self.assertEqual(n1.replaces(a, save(name, shift, val))[0], want, name)
+
+    def test_a_resumed_run_keeps_its_settings(self):
+        out = self.root / "run"
+        self.train(out, 8)
+        with self.assertRaisesRegex(SystemExit, "other settings.*'ema': .0.999, 0.9.*"):
+            self.train(out, 16, "--ema", "0.9")
+        with self.assertRaisesRegex(SystemExit, "batch x accum"):
+            self.train(out, 16, "--accum", "1")
+        self.train(out, 12, "--batch", "4", "--accum", "1")  # another GPU: the same clips per optimizer step
+        self.assertEqual(self.train(out, 16, "--ema", "0.9", "--change-settings")[-1]["clip"], 16)
 
     def generate(self, adapter: Path, clips: int = 20):
         root = self.root / "holdout"

@@ -1,6 +1,7 @@
 """The registered N1 training as one GPU job (docs/STATUS.md 26): three short runs over the same first clips with different
-learning rates, the registered choice between them, and the chosen run continued to 64,000 clips. Resumable: finished
-steps are skipped and a stopped training continues where it was.
+learning rates, the registered choice between them, and the chosen run continued to 64,000 clips. A learning rate that is
+only good at the start is caught at 16,000 clips: if the validation error is not lower than at 1,600, the run goes back to
+the next lower setting. Resumable: finished steps are skipped and a stopped training continues where it was.
 
 python -m wmgen.c3.n1 --out C:/Dacon/WM_Shared/c3/runs/n1 --save-latents C:/Dacon/WM_Shared/c3/latents_256x320
 """
@@ -23,7 +24,7 @@ ARMS = {  # in the order of their learning rates; the warmup is 400 clips in eac
     "c": ["--accum", "1", "--lr", "4e-4", "--small-lr", "5e-5", "--action-lr", "1.2e-3", "--ema", "0.9995", "--warmup", "100"],
 }
 COMPARED = (800, 1_600)  # the arms stop at the second number and are compared on the clips in between
-TOTAL, FINAL = 64_000, 16_000
+CHECK, TOTAL, FINAL = 16_000, 64_000, 16_000
 
 
 def call(args: list[str]) -> int:
@@ -79,12 +80,29 @@ def main() -> None:
             print(json.dumps(row), flush=True)
             chosen = arm if better else chosen
         note.write_text(json.dumps({"chosen": chosen, "flags": ARMS[chosen], "steps": steps}, indent=1), encoding="utf-8")
-    chosen = json.loads(note.read_text(encoding="utf-8"))["chosen"]
-    if not args.out.exists():  # the short run is the beginning of the long one
-        tmp = args.out.with_name(args.out.name + "_tmp")
-        shutil.rmtree(tmp, ignore_errors=True)
-        shutil.copytree(args.out.with_name(f"{args.out.name}_{chosen}"), tmp)
-        tmp.rename(args.out)
+    choice = json.loads(note.read_text(encoding="utf-8"))
+    while True:
+        chosen, short = choice["chosen"], args.out.with_name(f"{args.out.name}_{choice['chosen']}")
+        if not args.out.exists():  # the short run is the beginning of the long one
+            tmp = args.out.with_name(args.out.name + "_tmp")
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(short, tmp)
+            tmp.rename(args.out)
+        if choice.get("checked") == chosen:
+            break
+        print(f"continuing {chosen} to {CHECK} clips", flush=True)
+        ok = train(args.out, CHECK, [*size, *ARMS[chosen], *keep])
+        val = [last_validation(r)["act_mean"] for r in (short, args.out)]
+        choice["steps"].append({"run": chosen, "clips": [COMPARED[1], CHECK], "val": val, "finite": ok})
+        if ok and val[1] < val[0]:
+            choice["checked"] = chosen
+        elif chosen == "a":
+            raise SystemExit("the lowest learning rate does not improve either, look at the runs")
+        else:
+            args.out.rename(args.out.with_name(f"{args.out.name}_dropped_{chosen}"))
+            choice["chosen"] = list(ARMS)[list(ARMS).index(chosen) - 1]
+        note.write_text(json.dumps(choice, indent=1), encoding="utf-8")
+        print(json.dumps(choice["steps"][-1]), flush=True)
     print(f"continuing {chosen} to {TOTAL} clips", flush=True)
     if not train(args.out, TOTAL, [*size, *ARMS[chosen], "--final-clips", str(FINAL), *keep]):
         raise SystemExit("the long run diverged")

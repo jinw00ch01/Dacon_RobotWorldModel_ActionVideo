@@ -200,6 +200,18 @@ class Mirror:
                 old.unlink()
 
 
+RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
+          "joint_weight", "ema", "seed")
+
+
+def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
+    """Settings that shape the training and differ from the saved run. Batch and accumulation may trade places when a run
+    moves to another GPU, only their product counts."""
+    pairs = {k: (saved[k], now[k]) for k in RECIPE if k in saved}
+    pairs["batch x accum"] = tuple(a["batch"] * a["accum"] for a in (saved, now))
+    return {k: (a, b) for k, (a, b) in pairs.items() if a != b}
+
+
 class Run:
     """Checkpoints of one run folder: resume.pt (parameters, optimizer moments, average) and adapter_<clips>.pt."""
 
@@ -227,6 +239,9 @@ class Run:
         state = torch.load(self.out / "resume.pt", map_location="cpu", weights_only=False)
         if set(state["params"]) != {n for n, _ in self.ema.named}:
             raise SystemExit(f"{self.out / 'resume.pt'} belongs to a different model or rank")
+        changed = changed_settings(state["args"], self.meta)
+        if changed and not self.meta["change_settings"]:
+            raise SystemExit(f"{self.out / 'resume.pt'} was trained with other settings (saved, now): {changed}")
         with torch.no_grad():
             for n, p in self.ema.named:
                 p.copy_(state["params"][n].to(p.device, p.dtype))
@@ -336,6 +351,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--save-latents", type=Path, default=None, help="also write every encoded clip to this folder")
     ap.add_argument("--init-adapter", type=Path, default=None, help="start from this adapter's average")
     ap.add_argument("--first-sample", type=int, default=0, help="where a new run starts in the clip order")
+    ap.add_argument("--change-settings", action="store_true", help="let a resumed run go on with other learning settings")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
     return ap
