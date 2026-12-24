@@ -88,7 +88,8 @@ class RuleTest(unittest.TestCase):
         """The robots that this is for were found among the inference inputs, so nothing that trains may use it (rule 3)."""
         code = ("import sys, wmgen.c3.train, wmgen.c3.n1, wmgen.c3.encode, wmgen.c3.reader, wmgen.train_cosmos_ac, wmgen.latent_idm, "
                 "wmgen.latent_cache, wmscore.idm; print('wmgen.conventions' in sys.modules)")
-        out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True, creationflags=0x08000000)
+        out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # the flag exists on Windows only
         self.assertEqual(out.stdout.strip(), "False", out.stderr[-500:])
         for name in ("follow", "zeroshot"):  # they choose between trainings; from the generator they take only the loading
             self.assertNotIn("read_commands", (REPO / "wmgen" / "c3" / f"{name}.py").read_text(encoding="utf-8"))

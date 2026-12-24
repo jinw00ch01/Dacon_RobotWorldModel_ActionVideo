@@ -62,7 +62,7 @@ def _beyond_marks(x: np.ndarray, flex: np.ndarray) -> list[np.ndarray]:
 
 
 def features(commands) -> np.ndarray:
-    """(..., steps, 6) readings -> (..., 79)."""
+    """(..., steps, 6) readings -> (..., 75)."""
     x = np.asarray(commands, np.float64)
     lift, elbow, flex = (x[..., 1] - 60) / 60, (x[..., 2] - 60) / 60, (x[..., 3] - 60) / 40
     one = np.ones_like(lift)
