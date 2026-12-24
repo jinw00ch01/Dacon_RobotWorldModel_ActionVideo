@@ -14,7 +14,7 @@ from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
 from PIL import Image
 
 from tools.analysis import compare_runs
-from wmgen.c3 import gen, n1, train, weights
+from wmgen.c3 import encode, gen, n1, pose, reader, train, weights, zeroshot
 from wmgen.video_io import read_mp4
 
 H, W, FRAMES = 64, 96, 30
@@ -24,7 +24,7 @@ def save_snapshot(folder: Path) -> None:
     torch.manual_seed(0)
     Cosmos3OmniTransformer(hidden_size=64, intermediate_size=96, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
                            num_hidden_layers=2, hidden_act="silu", qk_norm_for_text=True, rms_norm_eps=1e-6, rope_theta=5e6,
-                           vocab_size=50, action_gen=True, action_dim=8, num_embodiment_domains=32, sound_gen=False,
+                           vocab_size=50, action_gen=True, action_dim=12, num_embodiment_domains=32, sound_gen=False,
                            rope_axes_dim=(4, 2, 2)).to(torch.bfloat16).save_pretrained(folder / "transformer")
     AutoencoderKLWan(base_dim=8, decoder_base_dim=8, z_dim=48, dim_mult=[1, 2, 4, 4], num_res_blocks=1, attn_scales=[],
                      temperal_downsample=[False, True, True], is_residual=True, in_channels=12, out_channels=12, patch_size=2,
@@ -65,12 +65,13 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         save_snapshot(self.root / "snap")
         plan = save_episodes(self.root / "data")
-        windows = pd.DataFrame({"parquet": plan["parquet"], "video": plan["video"], "start_frame": [3, 9]})
+        windows = pd.DataFrame({"user": "u", "dataset": ["d0", "d1"], "parquet": plan["parquet"], "video": plan["video"], "start_frame": [3, 9]})
         windows.to_csv(self.root / "windows.csv", index=False)
         for m in (mock.patch.object(weights, "prompt_ids", lambda *a, **k: [3, 7, 11, 2, 40]),
                   mock.patch.object(train, "VAL_WINDOWS", self.root / "windows.csv"),
                   mock.patch.object(train.cl, "build_plan", lambda *a, **k: plan),
-                  mock.patch("wmgen.actions.load_action_stats", lambda: (np.zeros(6, np.float32), np.ones(6, np.float32)))):
+                  *(mock.patch(f"{m}.load_action_stats", lambda: (np.zeros(6, np.float32), np.ones(6, np.float32)))
+                    for m in ("wmgen.actions", "wmscore.data", "wmgen.c3.pose", "wmgen.c3.zeroshot"))):
             m.start()
             self.addCleanup(m.stop)
         self.addCleanup(self.tmp.cleanup)
@@ -149,6 +150,91 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertNotEqual(other["minus_first"], 0.0)
         self.assertEqual(compare_runs.last_validation(plain)["clip"], 8)
 
+    def test_encoding_ahead_and_a_reader_from_it(self):
+        """The latents written ahead are the ones a training would write; a reader learns from them, also from a pool."""
+        out, folder, ahead = self.root / "run", self.root / "latents", self.root / "ahead"
+        self.train(out, 8, "--save-latents", str(folder), "--val-every", "0")
+
+        def call(module, *args):
+            with mock.patch.object(sys, "argv", [module.__name__, *map(str, args), "--device", "cpu"]):
+                module.main()
+
+        common = ["--snapshot", self.root / "snap", "--train-root", self.root / "data", "--size", H, W, "--workers", 0]
+        call(encode, *common, "--plan", out / "plan.npz", "--clips", 2, 8, "--out", ahead)
+        call(encode, *common, "--plan", out / "plan.npz", "--clips", 0, 12, "--out", ahead)  # only what is missing
+        self.assertEqual(sorted(p.name for p in ahead.glob("*.pt")), ["clips_0000000_0000011.pt", "clips_0000002_0000007.pt"])
+        a, b = (train.SavedLatents(d).get(torch.arange(8)) for d in (folder, ahead))
+        self.assertLess(float((a - b).abs().max()), 1e-2)
+        call(encode, *common, "--windows", self.root / "windows.csv", "--out", self.root / "holdout.pt")
+        with mock.patch.object(reader, "load_action_stats", lambda: (np.zeros(6, np.float32), np.ones(6, np.float32))):
+            for pool in (0, 4):
+                call(reader, "--latents", ahead, "--plan", out / "plan.npz", "--clips", 0, 10, "--val-latents", self.root / "holdout.pt",
+                     "--steps", 3, "--batch", 4, "--width", 16, "--dim", 64, "--log-every", 2, "--pool", pool, "--out", self.root / "r.pt")
+        net = reader.load(self.root / "r.pt", "cpu")
+        self.assertEqual(net(b[:3].float(), torch.zeros(3))[0].shape, (3, 16, 6))
+
+    def test_motion_loss_and_saved_latents(self):
+        """A motion reader adds to the loss, judges the validation and steers the sampler; saved clips are read back."""
+        torch.manual_seed(5)
+        net = reader.Reader(48, width=16, dim=64, blocks=1, layers=1, grid=(1, 2))
+        with torch.no_grad():
+            net.head[1].weight.normal_(0, 0.1)
+        torch.save({"ema": net.state_dict(), "config": net.config}, self.root / "reader.pt")
+        plain, again, moved, folder = (self.root / d for d in ("plain", "again", "moved", "latents"))
+        self.train(plain, 8, "--save-latents", str(folder))
+        with mock.patch.object(train.cl.wdata, "decode_frames", side_effect=AssertionError("no video needed")):
+            self.train(again, 8, "--read-latents", str(folder), "--save-latents", str(folder), "--val-every", "0")
+        self.assertEqual(len(list(folder.glob("*.pt"))), 1)  # nothing is written twice
+        self.assertLess(abs(compare_runs.compare([plain, again], 0, 8)[1]["minus_first"]), 1e-3)  # saved in half precision
+
+        log = self.train(moved, 8, "--motion-reader", str(self.root / "reader.pt"), "--motion-loss", "0.5", "--val-reader",
+                         str(self.root / "reader.pt"))
+        self.assertTrue(all(r["motion"] > 0 for r in log if "loss" in r))
+        self.assertGreater(next(r["val"] for r in log if "val" in r)["act_motion_1.0"], 0)
+        self.assertGreater(abs(compare_runs.compare([plain, moved], 0, 8)[1]["minus_first"]), 0)
+        with self.assertRaisesRegex(SystemExit, "motion_loss"):
+            self.train(plain, 12, "--motion-reader", str(self.root / "reader.pt"), "--motion-loss", "0.5")
+        self.generate(moved / "adapter_0000008.pt", 8, "--reader", str(self.root / "reader.pt"), "--reader-weight", "0.1", "--samples", "2")
+        rows = [json.loads(line) for line in (self.root / "a" / "reader_errors.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([len(r["errors"]) for r in rows], [2, 2, 2])
+
+    def test_released_action_input(self):
+        """Training and sampling from the release's own projection of the gripper motion, and the test without training."""
+        out, folder, name = self.root / "run", self.root / "latents", "pose:bridge_orig_lerobot:scaled:-90"
+        self.train(out, 8, "--action-input", name, "--save-latents", str(folder), "--lr", "0", "--small-lr", "0", "--action-lr", "0")
+        ema = torch.load(out / "adapter_0000008.pt", weights_only=False)["ema"]
+        weight, bias = pose.released_projection(weights.Reader(self.root / "snap" / "transformer"), "bridge_orig_lerobot")
+        torch.testing.assert_close(ema["act_in.weight"].float(), torch.cat([weight, torch.zeros(64, 18)], dim=1), atol=1e-3, rtol=0)
+        torch.testing.assert_close(ema["act_in.bias"].float(), bias, atol=1e-3, rtol=0)
+        with self.assertRaisesRegex(SystemExit, "action_input"):
+            self.train(out, 12, "--action-input", "joints", "--lr", "0", "--small-lr", "0", "--action-lr", "0")
+        self.generate(out / "adapter_0000008.pt", 8, "--abs-mode", "rel")
+        self.assertEqual(json.loads((self.root / "a" / "gen_stats.json").read_text())["action_input"], name)
+
+        argv = ["zeroshot", "--snapshot", str(self.root / "snap"), "--latents", str(folder), "--plan", str(out / "plan.npz"),
+                "--out", str(self.root / "zero"), "--clips", "4", "--batch", "3", "--sigmas", "1.0", "0.5", "--device", "cpu"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(zeroshot, "SIZE", (H, W)):
+            zeroshot.main()
+        table = pd.read_csv(self.root / "zero" / "summary.csv").set_index(["part", "way"])
+        self.assertEqual(len(table), 2 * len(zeroshot.WAYS))
+        self.assertEqual(table.loc[("all", "none"), "minus_none_%"], 0)
+        self.assertNotEqual(table.loc[("all", "bridge"), "minus_none_%"], 0)
+        choice = json.loads((self.root / "zero" / "choice.json").read_text(encoding="utf-8"))
+        self.assertEqual(bool(choice["flags"]), choice["understood"])
+
+    def test_choice_of_the_action_format(self):
+        """The way with the lowest error wins, but only if it is clearly better than no, no real, and a wrong motion."""
+        rng = np.random.default_rng(0)
+        base = rng.uniform(0.2, 0.6, 30)
+
+        def rows(**shift: float) -> pd.DataFrame:
+            return pd.DataFrame([{"way": w.replace("_", " "), "sigma": s, "clip": c, "all": 0.0, "moving": base[c] + d + rng.normal(0, 0.004)}
+                                 for w, d in shift.items() for c in range(30) for s in (1.0, 0.7)])
+
+        got = zeroshot.choose(rows(none=0, still=0, reversed=0.01, bridge=-0.02, droid_raw=-0.01, bridge_ego=-0.03))
+        self.assertEqual((got["way"], got["flags"]), ("bridge ego", ["--action-input", "pose:bridge_orig_lerobot:scaled:-90", "--view", "ego_view"]))
+        self.assertEqual(zeroshot.choose(rows(none=0, still=-0.02, reversed=0.01, bridge=-0.02))["flags"], [])
+
     def test_n1_plan(self):
         """Three short runs, the registered choice, and the chosen one continued; a second start only finishes what is left."""
         calls = []
@@ -184,6 +270,20 @@ class TrainAndGenerateTest(unittest.TestCase):
             self.assertEqual(sorted(int(f.name[6:13]) for f in (self.root / "latents").glob("*.pt")), [0, 16, 24])
             n1.main()
             self.assertEqual(len(calls), 6)
+
+            # the release's own action format gets one more short run and is continued if it wins (n3) or not (n4)
+            flags = ["--action-input", "pose:bridge_orig_lerobot:scaled:-90", "--view", "ego_view"]
+            (self.root / "choice.json").write_text(json.dumps({"flags": flags}), encoding="utf-8")
+            for name, p_val, want in (("n3", 0.2, flags), ("n4", 0.45, [])):
+                out, start = self.root / name / "n1", len(calls)
+                vals.update({"n1_c": 0.45, "n1_pb": p_val})
+                val = iter([0.1])
+                with mock.patch.object(sys, "argv", ["n1", "--out", str(out), *argv[3:6], "--input", str(self.root / "choice.json")]):
+                    n1.main()
+                self.assertEqual([Path(a[1]).name for a in calls[start:]], ["n1_a", "n1_b", "n1_c", "n1_pb", "n1", "n1"])
+                self.assertEqual(json.loads((out.parent / "n1_choice.json").read_text(encoding="utf-8"))["input"], want)
+                state = train.torch.load(out / "adapter_0000032.pt", weights_only=False)["args"]
+                self.assertEqual((state["action_input"], state["view"]), (flags[1], flags[3]) if want else ("joints", "third_person_view"))
 
             # a setting whose gradients are not finite is left out, any other failure stops the job
             row = {"failed": "gradient is not finite"}
@@ -225,7 +325,7 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.train(out, 12, "--batch", "4", "--accum", "1")  # another GPU: the same clips per optimizer step
         self.assertEqual(self.train(out, 16, "--ema", "0.9", "--change-settings")[-1]["clip"], 16)
 
-    def generate(self, adapter: Path, clips: int = 20):
+    def generate(self, adapter: Path, clips: int = 20, *extra: str):
         root = self.root / "holdout"
         for d in ("images", "actions"):
             (root / d).mkdir(parents=True)
@@ -238,7 +338,7 @@ class TrainAndGenerateTest(unittest.TestCase):
         videos = {}
         for name, batch in (("a", "2"), ("b", "3")):
             argv = ["gen", "--snapshot", str(self.root / "snap"), "--adapter", str(adapter), "--eval-root", str(root),
-                    "--out", str(self.root / name / "videos"), "--guidance", "3", "--steps", "4", "--batch", batch, "--device", "cpu"]
+                    "--out", str(self.root / name / "videos"), "--guidance", "3", "--steps", "4", "--batch", batch, "--device", "cpu", *extra]
             with mock.patch.object(sys, "argv", argv):
                 gen.main()
             videos[name] = {p.stem: read_mp4(p) for p in sorted((self.root / name / "videos").glob("*.mp4"))}

@@ -4,12 +4,15 @@ python -m wmgen.c3.gen --adapter C:/Dacon/WM_Shared/c3/runs/n1/adapter_0064000.p
     --out C:/Dacon/WM_Shared/c3/holdout/n1_g3/videos --guidance 3 --abs-mode auto
 
 --guidance g samples with v + g (v - v_null), where v_null sees zero action features (0: off), as in wmgen.gen_cosmos_ac.
+--reader names a motion reader (wmgen.c3.reader). --reader-weight w steers the sampler with the gradient of its log
+likelihood of the commanded motion, and --samples n makes n videos per image and keeps the one it reads best.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -17,21 +20,46 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from wmgen.actions import FEATURES_PER_STEP, action_features
+from wmgen.c3 import reader as rd
 from wmgen.c3 import clips as cl
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
+from wmgen.c3.pose import ActionInput
 from wmgen.c3.train import load_trainable
 from wmgen.offset_route import ENVELOPES, load_envelope, routed_joints
 from wmgen.video_io import NUM_FRAMES, write_mp4
+from wmscore import data as wdata
 
 LATENT_FRAMES = 1 + (cl.CLIP - 1) // tw.TEMPORAL
 
 
+@dataclass
+class Steer:
+    """Classifier guidance: the score of the video plus `weight` times the gradient of the reader's log likelihood of the
+    commanded motion. In terms of the velocity of a straight path x_t = (1 - s) x_0 + s e that is v - weight s / (1 - s) grad.
+    The push is at most `limit` times the size of the velocity and is given for noise levels between `low` and `high`."""
+
+    reader: rd.Reader
+    weight: float
+    limit: float = 0.5
+    low: float = 0.2
+    high: float = 0.99
+
+    def push(self, lat: torch.Tensor, sigma: torch.Tensor, want: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        s = float(sigma[0])
+        if not self.weight or not self.low <= s <= self.high:
+            return torch.zeros_like(v)
+        grad, _ = rd.log_likelihood_grad(self.reader, lat, sigma, want)
+        push = -self.weight * s / (1 - s) * grad[:, :, 1:]
+        size = push.flatten(1).norm(dim=1) / v.flatten(1).norm(dim=1)
+        return push * (self.limit / size.clamp(min=self.limit)).view(-1, 1, 1, 1, 1)
+
+
 @torch.no_grad()
 def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: int, shift: float, guidance: float,
-           seed: int) -> torch.Tensor:
-    """first (B, C, 1, h, w) clean latents of the given images -> (B, C, T, h, w). Every clip starts from the same noise."""
+           seed: int, steer: Steer | None = None, want: torch.Tensor | None = None) -> torch.Tensor:
+    """first (B, C, 1, h, w) clean latents of the given images -> (B, C, T, h, w). Every clip starts from the same noise.
+    want (B, 16, 6): the commanded relative actions in z units, for `steer`."""
     b, c, _, h, w = first.shape
     noise = torch.randn(c, LATENT_FRAMES - 1, h, w, generator=torch.Generator().manual_seed(seed)).to(first)
     x = noise.expand(b, -1, -1, -1, -1)
@@ -44,16 +72,28 @@ def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: 
             v = v + guidance * (v - null)
         else:
             v = model.velocity(lat, sigma, feats).float()
+        if steer is not None:
+            v = v + steer.push(lat, sigma, want, v)
         x = scheduler.step(v, t, x, return_dict=False)[0]
     return torch.cat([first, x], dim=2)
 
 
 @torch.no_grad()
 def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: torch.Tensor, height: int, width: int,
-             steps: int, shift: float, guidance: float, seed: int) -> list[np.ndarray]:
-    """One 16-frame uint8 video per image; frame 0 is the image itself."""
+             steps: int, shift: float, guidance: float, seed: int, steer: Steer | None = None, want: torch.Tensor | None = None,
+             samples: int = 1, notes: list | None = None) -> list[np.ndarray]:
+    """One 16-frame uint8 video per image; frame 0 is the image itself. Of several samples the one stays whose motion the
+    reader finds closest to the commanded one. notes: receives the reader's error of every sample, one row per image."""
     small = torch.from_numpy(np.stack([cl.resize_clip(im[None], height, width) for im in images]))
-    lat = sample(model, vae.encode(small), feats.to(vae.device), steps, shift, guidance, seed)
+    first = vae.encode(small)
+    want = None if want is None else want.to(vae.device)
+    lats = [sample(model, first, feats.to(vae.device), steps, shift, guidance, seed + k, steer, want) for k in range(samples)]
+    lat = lats[0]
+    if steer is not None:
+        errors = torch.stack([rd.error(steer.reader, x, want) for x in lats])  # samples, images
+        lat = torch.stack(lats)[errors.argmin(dim=0), torch.arange(len(images), device=lat.device)]
+        if notes is not None:
+            notes.extend(errors.T.tolist())
     videos = []
     for image, video in zip(images, vae.decode(lat)):
         frames = F.interpolate(video[:, :NUM_FRAMES].transpose(0, 1), size=image.shape[:2], mode="bicubic", align_corners=False)
@@ -64,14 +104,15 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
 
 
 def load_adapted(snapshot: Path, adapter: Path, device, store: str, size: tuple[int, int] | None, cache_dir: Path):
-    """-> model, saved state, (height, width)."""
+    """-> model, saved state, (height, width), how it takes the actions."""
     state = torch.load(adapter, map_location="cpu", weights_only=False)
     height, width = size or state["args"]["size"]
     cfg = tw.C3Config.from_json(snapshot / "transformer" / "config.json")
-    model = wt.load_model(snapshot, height, width, device, store, tw.LoraSet(cfg, int(state["args"]["rank"])), FEATURES_PER_STEP,
-                          cache_dir=cache_dir)
+    action_input = ActionInput.parse(state["args"].get("action_input", "joints"))
+    model = wt.load_model(snapshot, height, width, device, store, tw.LoraSet(cfg, int(state["args"]["rank"])), action_input,
+                          cache_dir=cache_dir, view=state["args"].get("view", wt.VIEW))
     load_trainable(model, state["ema"])
-    return model.eval(), state, (height, width)
+    return model.eval(), state, (height, width), action_input
 
 
 def main() -> None:
@@ -87,6 +128,11 @@ def main() -> None:
     ap.add_argument("--abs-mode", choices=["keep", "auto", "rel"], default="keep",
                     help="keep: absolute reading as trained; auto: relative for joints outside the training envelope "
                          "(wmgen.offset_route, sub5 rule); rel: relative for every joint")
+    ap.add_argument("--reader", type=Path, default=None, help="motion reader of wmgen.c3.reader")
+    ap.add_argument("--reader-weight", type=float, default=0.0, help="strength of its gradient (0: it only chooses)")
+    ap.add_argument("--reader-limit", type=float, default=0.5, help="largest push relative to the velocity")
+    ap.add_argument("--reader-range", type=float, nargs=2, default=[0.2, 0.99], metavar=("LOW", "HIGH"), help="noise levels it acts on")
+    ap.add_argument("--samples", type=int, default=1, help="videos per image, of which the reader keeps one")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -94,20 +140,24 @@ def main() -> None:
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
 
+    if args.reader is None and (args.reader_weight or args.samples > 1):
+        raise SystemExit("--reader-weight and --samples need --reader")
     device = torch.device(args.device)
     snapshot = wt.find_snapshot(args.snapshot)
     args.out.mkdir(parents=True, exist_ok=True)
-    model, state, (height, width) = load_adapted(snapshot, args.adapter, device, args.store, args.size, args.adapter.parent)
+    model, state, (height, width), action_input = load_adapted(snapshot, args.adapter, device, args.store, args.size, args.adapter.parent)
     shift = args.shift if args.shift is not None else float(state["args"]["shift"])
     vae = wt.Vae(snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32)
     env = load_envelope(ENVELOPES["sub5"]) if args.abs_mode == "auto" else None
+    steer = Steer(rd.load(args.reader, device), args.reader_weight, args.reader_limit, *args.reader_range) if args.reader else None
+    std = torch.from_numpy(wdata.load_action_stats()[1]).float()
     paths = sorted((args.eval_root / "images").glob("*.png"))[: args.limit or None]
     todo = [p for p in paths if not (args.out / f"{p.stem}.mp4").exists()]
     routed, t0 = {}, time.time()
     for i in range(0, len(todo), args.batch):
         chunk = todo[i : i + args.batch]
         images = [np.asarray(Image.open(p).convert("RGB")) for p in chunk]
-        feats = []
+        feats, want, notes = [], [], []
         for p in chunk:
             actions = np.load(args.eval_root / "actions" / f"{p.stem}.npy")
             rel = None
@@ -117,13 +167,20 @@ def main() -> None:
                 rel = routed_joints(actions, env)
                 if rel.any():
                     routed[p.stem] = [int(j) for j in np.flatnonzero(rel)]
-            feats.append(action_features(actions, rel))
-        videos = generate(model, vae, images, torch.stack(feats), height, width, args.steps, shift, args.guidance, args.seed)
+            feats.append(action_input.features(actions, rel))
+            want.append(rd.relative_z(torch.from_numpy(actions)[None].float(), std)[0])
+        videos = generate(model, vae, images, torch.stack(feats), height, width, args.steps, shift, args.guidance, args.seed,
+                          steer, torch.stack(want), args.samples, notes)
         for p, frames in zip(chunk, videos):
             write_mp4(frames, args.out / f"{p.stem}.mp4")
+        if notes:
+            with (args.out.parent / "reader_errors.jsonl").open("a", encoding="utf-8") as f:
+                f.writelines(json.dumps({"id": p.stem, "errors": [round(e, 4) for e in row]}) + "\n" for p, row in zip(chunk, notes))
     stats = {"adapter": str(args.adapter), "adapter_step": state["step"], "adapter_clips": state["seen"], "steps": args.steps,
              "shift": shift, "guidance": args.guidance, "seed": args.seed, "abs_mode": args.abs_mode, "routed": routed,
-             "size": [height, width], "n": len(todo), "batch": args.batch,
+             "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,
+             **({"reader": str(args.reader), "reader_weight": args.reader_weight, "reader_limit": args.reader_limit,
+                 "reader_range": args.reader_range, "samples": args.samples} if args.reader else {}),
              "sec_per_sample": round((time.time() - t0) / len(todo), 2) if todo else None,
              "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device.type == "cuda" else 0}
     if todo:  # a resume that generated nothing keeps the earlier stats
