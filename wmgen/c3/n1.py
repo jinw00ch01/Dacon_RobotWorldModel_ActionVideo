@@ -1,7 +1,8 @@
 """The registered N1 training as one GPU job (docs/STATUS.md 26): three short runs over the same first clips with different
 learning rates, the registered choice between them, and the chosen run continued to 64,000 clips. A learning rate that is
-only good at the start is caught at 16,000 clips: if the validation error is not lower than at 1,600, the run goes back to
-the next lower setting (or drops the action format of --released first). Resumable: finished steps are skipped and a stopped training continues where it was.
+only good at the start is caught at 16,000 clips: if the validation error is not lower than at 1,600, and 96 other holdout
+windows do not say otherwise (STATUS 35), the run goes back to the next lower setting (or drops the action format of
+--released first). Resumable: finished steps are skipped and a stopped training continues where it was.
 
 With --released (STATUS 28) the chosen learning rates get one more short run, whose actions enter in the format that the
 release knows from its own robots. Both runs then predict clips from episodes that neither has seen (wmgen.c3.follow), and
@@ -21,6 +22,7 @@ import sys
 from pathlib import Path
 
 from tools.analysis.compare_runs import compare, last_validation
+from wmscore.data import REPO
 
 CREATE_NO_WINDOW = 0x08000000
 COMMON = ["--batch", "4", "--workers", "1", "--seed", "0"]
@@ -32,6 +34,7 @@ ARMS = {  # in the order of their learning rates; the warmup is 400 clips in eac
 RELEASED = ["--action-input", "pose:bridge_orig_lerobot:scaled:-90", "--view", "ego_view", "--fix-mirrored"]
 COMPARED = (800, 1_600)  # the arms stop at the second number and are compared on the clips in between
 CHECK, TOTAL, FINAL = 16_000, 64_000, 16_000
+WINDOWS = REPO / "configs" / "splits" / "holdout_v1_choice_windows.csv"  # no episode of the gate's windows
 
 
 def call(args: list[str], module: str = "wmgen.c3.train") -> int:
@@ -65,16 +68,21 @@ def replaces(chosen: Path, other: Path) -> tuple[bool, dict]:
     return better, {"against": chosen.name, **pair, "val": val, "replaces": better}
 
 
+def predict(first: Path, second: Path, clips: list[str], out: Path) -> dict:
+    """The comparison of wmgen.c3.follow between two adapters: does the second predict the clips clearly better?"""
+    name = first.parent.name
+    for adapter, against, result in ((first, [], f"errors_{name}.csv"), (second, ["--against", name], "verdict.json")):
+        if not (out / result).exists():  # a process for each, so that only one model is in memory
+            code = call(["--adapter", str(adapter), *clips, "--out", str(out), *against], "wmgen.c3.follow")
+            if code or not (out / result).exists():
+                raise SystemExit(f"the comparison in {out.name} failed at {adapter} (code {code})")
+    return json.loads((out / "verdict.json").read_text(encoding="utf-8"))
+
+
 def follows_better(chosen: Path, other: Path) -> tuple[bool, dict]:
     """The registered choice between two action inputs, on clips from episodes that neither run has seen."""
-    out = other.with_name(f"{other.name}_check")
-    for run, against, result in ((chosen, [], f"errors_{chosen.name}.csv"), (other, ["--against", chosen.name], "verdict.json")):
-        if not (out / result).exists():  # a process for each, so that only one model is in memory
-            code = call(["--adapter", str(run / f"adapter_{COMPARED[1]:07d}.pt"), "--plan", str(chosen / "plan.npz"),
-                         "--out", str(out), *against], "wmgen.c3.follow")
-            if code or not (out / result).exists():
-                raise SystemExit(f"the comparison of {chosen.name} and {other.name} failed at {run.name} (code {code})")
-    row = json.loads((out / "verdict.json").read_text(encoding="utf-8"))
+    adapters = [run / f"adapter_{COMPARED[1]:07d}.pt" for run in (chosen, other)]
+    row = predict(*adapters, ["--plan", str(chosen / "plan.npz")], other.with_name(f"{other.name}_check"))
     return row["replaces"], {"run": other.name, "against": chosen.name, **row}
 
 
@@ -129,8 +137,13 @@ def main() -> None:
         print(f"continuing {chosen} to {CHECK} clips", flush=True)
         ok = train(args.out, CHECK, [*size, *ARMS[chosen], *given, *keep])
         val = [last_validation(r)["act_mean"] for r in (short, args.out)]
-        choice["steps"].append({"run": chosen, "clips": [COMPARED[1], CHECK], "val": val, "finite": ok})
-        if ok and val[1] < val[0]:
+        step, passed = {"run": chosen, "clips": [COMPARED[1], CHECK], "val": val, "finite": ok}, ok and val[1] < val[0]
+        if ok and not passed:  # 24 windows, read once with the weights of that step: ask the running averages on 96 others
+            step["again"] = predict(short / f"adapter_{COMPARED[1]:07d}.pt", args.out / f"adapter_{CHECK:07d}.pt",
+                                    ["--windows", str(WINDOWS)], short.with_name(f"{short.name}_again"))
+            passed = step["again"]["replaces"]
+        choice["steps"].append(step)
+        if passed:
             choice["checked"] = chosen
         elif given:  # back to the run that the new input had replaced
             args.out.rename(args.out.with_name(f"{args.out.name}_dropped_p{chosen}"))

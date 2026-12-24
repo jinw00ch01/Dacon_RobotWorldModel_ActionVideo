@@ -441,7 +441,8 @@ class TrainAndGenerateTest(unittest.TestCase):
                 check.mkdir(exist_ok=True)
                 (check / f"errors_{name}.csv").write_text("", encoding="utf-8")
                 if "--against" in args:
-                    (check / "verdict.json").write_text(json.dumps({"replaces": check.parent.name != "n4"}), encoding="utf-8")
+                    wins = second_look if check.name.endswith("_again") else check.parent.name != "n4"
+                    (check / "verdict.json").write_text(json.dumps({"replaces": wins}), encoding="utf-8")
                 return 0
             tiny = ["--snapshot", str(self.root / "snap"), "--train-root", str(self.root / "data"), "--rank", "4", "--workers", "0",
                     "--val-clips", "2", "--device", "cpu"]
@@ -452,7 +453,8 @@ class TrainAndGenerateTest(unittest.TestCase):
                     return 1
             return 0
 
-        out = self.root / "runs" / "n1"
+        out, second_look = self.root / "runs" / "n1", False
+        folders = lambda some: [Path(a[a.index("--out") + 1]).name for a in some]
         argv = ["n1", "--out", str(out), "--size", str(H), str(W), "--save-latents", str(self.root / "latents")]
         vals = {"n1_a": 0.5, "n1_b": 0.4, "n1_c": 0.3}
         with (mock.patch.multiple(n1, call=call, COMPARED=(8, 16), CHECK=24, TOTAL=32, FINAL=8), mock.patch.object(sys, "argv", argv),
@@ -460,7 +462,10 @@ class TrainAndGenerateTest(unittest.TestCase):
               mock.patch.object(n1, "last_validation", lambda run: {"act_mean": vals.get(run.name) or next(val)})):
             val = iter([0.35, 0.2])  # c is no better at the check than in its short run, b is
             n1.main()
-            self.assertEqual([Path(a[1]).name for a in calls], ["n1_a", "n1_b", "n1_c", "n1", "n1", "n1"])
+            self.assertEqual(folders(calls), ["n1_a", "n1_b", "n1_c", "n1", "n1_c_again", "n1_c_again", "n1", "n1"])
+            self.assertEqual([Path(a[1]).parent.name for a in calls[4:6]], ["n1_c", "n1"])
+            self.assertEqual(calls[5][2:4], ["--windows", str(n1.WINDOWS)])
+            self.assertTrue(n1.WINDOWS.exists())
             choice = json.loads((out.parent / "n1_choice.json").read_text(encoding="utf-8"))
             self.assertEqual([s.get("against") for s in choice["steps"]], ["n1_a", "n1_b", None, None])
             self.assertEqual((choice["chosen"], choice["checked"]), ("b", "b"))
@@ -471,7 +476,7 @@ class TrainAndGenerateTest(unittest.TestCase):
             self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [0, 16, 24])
             self.assertEqual(sorted(int(f.name[6:13]) for f in (self.root / "latents").glob("*.pt")), [0, 16, 24])
             n1.main()
-            self.assertEqual(len(calls), 6)
+            self.assertEqual(len(calls), 8)
 
             # the release's own action format gets one more short run and is continued if it wins (n3) or not (n4)
             for name in ("n3", "n4"):
@@ -483,7 +488,7 @@ class TrainAndGenerateTest(unittest.TestCase):
                     n1.main()
                     if not look:
                         n1.main()
-                self.assertEqual([Path(a[a.index("--out") + 1]).name for a in calls[start:]],
+                self.assertEqual(folders(calls[start:]),
                                  ["n1_a", "n1_b", "n1_c", "n1_pb", "n1_pb_check", "n1_pb_check", "n1", *(["look"] if look else []), "n1"])
                 if look:
                     self.assertEqual(calls[start + 7][:2], ["--adapter", str(out / "adapter_0000024.pt")])
@@ -501,12 +506,21 @@ class TrainAndGenerateTest(unittest.TestCase):
             val = iter([0.35, 0.1])
             with mock.patch.object(sys, "argv", ["n1", "--out", str(out), *argv[3:6], "--released"]):
                 n1.main()
-            self.assertEqual([Path(a[a.index("--out") + 1]).name for a in calls[start:]],
-                             ["n1_a", "n1_b", "n1_c", "n1_pb", "n1_pb_check", "n1_pb_check", "n1", "n1", "n1"])
+            self.assertEqual(folders(calls[start:]), ["n1_a", "n1_b", "n1_c", "n1_pb", "n1_pb_check", "n1_pb_check", "n1",
+                                                      "n1_pb_again", "n1_pb_again", "n1", "n1"])
             note = json.loads((out.parent / "n1_choice.json").read_text(encoding="utf-8"))
             self.assertEqual((note["chosen"], note["checked"], note["input"]), ("b", "b", []))
             self.assertTrue((out.parent / "n1_dropped_pb").is_dir())
             self.assertEqual(train.torch.load(out / "adapter_0000032.pt", weights_only=False)["args"]["action_input"], "joints")
+
+            # the validation says no but the 96 other windows say yes: it goes on (n6)
+            out, start, second_look = self.root / "n6" / "n1", len(calls), True
+            val = iter([0.35])
+            with mock.patch.object(sys, "argv", ["n1", "--out", str(out), *argv[3:6], "--released"]):
+                n1.main()
+            self.assertEqual(folders(calls[start + 6 :]), ["n1", "n1_pb_again", "n1_pb_again", "n1"])
+            note = json.loads((out.parent / "n1_choice.json").read_text(encoding="utf-8"))
+            self.assertEqual((note["checked"], note["input"], note["steps"][-1]["again"]), ("b", n1.RELEASED, {"replaces": True}))
 
             # a setting whose gradients are not finite is left out, any other failure stops the job
             row = {"failed": "gradient is not finite"}
