@@ -57,16 +57,22 @@ scripts\new_agent_checkout.ps1 -Name lead      # 에이전트 복제본 (verifie
 
 ## Colab 을 Claude 가 직접 다루기 (colab-mcp)
 
-2026-12-25 에 JINWOO 요청으로 Ultra 에 등록했다. [colab-mcp](https://github.com/googlecolab/colab-mcp) 를 쓰면 Claude 가 Ultra 의 Chrome 에 열린 Colab 노트북에 셀을 넣고, 실행하고, 출력을 읽을 수 있다. GPU 종류 고르기, 실행 중인 셀 멈추기, 남은 단위 보기는 도구가 없어서 JINWOO 가 Colab 화면에서 한다.
+2026-12-25 에 JINWOO 요청으로 Ultra 에 등록했다. [colab-mcp](https://github.com/googlecolab/colab-mcp) 를 쓰면 Claude 가 Ultra 의 Chrome 에 열린 Colab 노트북에 셀을 넣고, 실행하고, 출력을 읽을 수 있다. GPU 종류 고르기, 실행 중인 셀 멈추기, 남은 단위 보기, 런타임 지우기는 colab-mcp 에 도구가 없다. JINWOO 가 Colab 화면에서 하거나, Claude 가 Chrome 도구로 한다 (아래 "Chrome 도구로 화면 누르기").
 
 **순서**
 
 1. Ultra 에서 `C:\Dacon\RobotWorldModel_ActionVideo` 폴더로 새 세션을 연다. 등록하기 전(2026-12-25 01:43 KST)에 연 세션에는 colab-mcp 가 없다.
 2. JINWOO 가 Ultra 앞에 있고 Chrome 에서 Colab 에 로그인돼 있는지 먼저 묻는다. 그다음 `open_colab_browser_connection` 을 부르면 Chrome 에 scratchpad 노트북이 열리고, JINWOO 가 60초 안에 **Connect** 를 누른다 (로컬 네트워크 접근을 묻는 창이 뜨면 허용한다). 시간을 넘기거나 호출을 취소하면 그 세션에서는 다시 연결되지 않으므로 새 세션을 연다.
-3. JINWOO 가 그 노트북에서 런타임 > 런타임 유형 변경 > A100 GPU 를 고른다. 유형을 바꾸면 돌던 셀이 끊기므로 셀을 실행하기 전에 한다. GPU 에 연결된 동안에는 아무것도 돌리지 않아도 단위가 줄어든다.
+3. JINWOO 가 그 노트북에서 런타임 > 런타임 유형 변경 으로 GPU 를 고른다. 연결되면 오른쪽 아래의 GPU 이름부터 본다. 고른 GPU 가 없으면 Colab 은 묻지 않고 T4 로 연결하고 단위를 쓴다 (`docs/GPU_RENTAL.md` 4절). 유형을 바꾸면 돌던 셀이 끊기므로 셀을 실행하기 전에 한다. GPU 에 연결된 동안에는 아무것도 돌리지 않아도 단위가 줄어든다.
 4. 학습 노트북의 셀을 `add_code_cell` 로 옮기고 `run_code_cell` 로 차례로 실행한다. Drive 접근 창은 JINWOO 가 허용한다.
 5. 학습 셀은 도구 호출이 끊겨도(한도 10분) Colab 에서 계속 돈다. 진행은 `get_cells` 에 `includeOutputs` 를 켜서 읽는다.
 6. 끝나면 JINWOO 가 런타임 > 런타임 연결 해제 및 삭제 를 누르고, 런타임 > 세션 관리 에 남은 세션이 없는지 본다.
+
+**Chrome 도구로 화면 누르기** (Claude in Chrome, `mcp__claude-in-chrome__*`)
+
+- Claude 가 자기가 연 탭에서 Colab 메뉴를 누를 수 있다. 2026-12-25 에 런타임 유형 변경, 연결, 리소스 보기, 세션 관리, 런타임 삭제를 해 봤고 권한 창은 뜨지 않았다. 셀 실행, 셀 멈추기, colab-mcp 가 연 탭에서의 조작은 해 보지 않았다. computer-use 는 브라우저를 볼 수만 있고 누르지 못한다.
+- 남은 세션과 단위는 [Colab 시작 페이지](https://colab.research.google.com/notebooks/intro.ipynb)에서 본다. scratchpad(`empty.ipynb`)는 열자마자 CPU 런타임에 연결되고 시간당 약 0.08단위를 쓴다.
+- 오른쪽 위가 "연결 중" 인 동안 탭은 GPU 를 계속 다시 요청한다. 그만두려면 탭을 닫거나 다른 주소로 옮긴 뒤 세션 관리에 남은 세션이 없는지 본다.
 
 **주의**
 
