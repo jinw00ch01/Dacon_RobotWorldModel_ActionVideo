@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import warnings
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from wmgen.c3 import tower as tw
@@ -31,22 +33,35 @@ def find_snapshot(path: Path | None = None) -> Path:
                          f"--include {' '.join(NEEDED)}") from None
 
 
+DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64}
+
+
 class Reader:
-    """read(name) -> memory-mapped tensor of the transformer checkpoint."""
+    """read(name) -> tensor of the transformer checkpoint in read-only mapped memory; clone it before changing it.
+
+    The safetensors library maps files copy-on-write, and Windows then counts all 30GB as memory in use ("commit"), which
+    leaves nothing for other programs. A read-only map counts nothing.
+    """
 
     def __init__(self, folder: Path):
         self.folder = Path(folder)
         index = self.folder / "diffusion_pytorch_model.safetensors.index.json"
         self.files = json.loads(index.read_text(encoding="utf-8"))["weight_map"] if index.exists() else None
-        self.handles: dict[str, object] = {}
+        self.maps: dict[str, tuple[np.memmap, dict, int]] = {}
 
     def __call__(self, name: str) -> torch.Tensor:
-        from safetensors import safe_open
-
         file = self.files[name] if self.files else "diffusion_pytorch_model.safetensors"
-        if file not in self.handles:
-            self.handles[file] = safe_open(str(self.folder / file), framework="pt")
-        return self.handles[file].get_tensor(name)
+        if file not in self.maps:
+            with (self.folder / file).open("rb") as f:  # header length, JSON header, data
+                n = int.from_bytes(f.read(8), "little")
+                header = json.loads(f.read(n))
+            self.maps[file] = np.memmap(self.folder / file, np.uint8, mode="r"), header, 8 + n
+        data, header, start = self.maps[file]
+        entry = header[name]
+        dtype, shape = DTYPES[entry["dtype"]], entry["shape"]
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="The given buffer is not writable")
+            return torch.frombuffer(data, dtype=dtype, count=int(np.prod(shape)), offset=start + entry["data_offsets"][0]).view(shape)
 
 
 def prompt_ids(snapshot: Path, height: int, width: int, caption: str = CAPTION, fps: float = tw.FPS) -> list[int]:
@@ -115,7 +130,7 @@ def load_model(snapshot: Path, height: int, width: int, device, store: str = "re
     else:
         flats = [[read(f"layers.{i}.{suffix}") for suffix, _ in cfg.matrices().values()] for i in range(cfg.layers)]
         weights = tw.StreamStore(cfg, flats, device, slots=slots)
-    small = {n: read(n) for n in tw.small_names(cfg)}
+    small = {n: read(n).clone() for n in tw.small_names(cfg)}  # these are trained, the mapped file is read-only
     init = {"weight": torch.zeros(cfg.hidden, features), "bias": action_bias(read)}
     return tw.GenModel(cfg, weights, small, text, n_text, features, lora, train_small=train_small, action_init=init,
                        joint=joint).to(device)
