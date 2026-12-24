@@ -78,6 +78,9 @@ def choose(rows: pd.DataFrame) -> dict:
         against[control] = {"difference": float(d.mean()), "se": float(d.std(ddof=1) / len(d) ** 0.5)}
     understood = all(a["difference"] < -2 * a["se"] for a in against.values())
     w = WAYS[way]
+    if w.view != wt.VIEW and "none ego" in wide:  # not part of the rule: how much of it is the camera sentence alone
+        d = wide[way] - wide["none ego"]
+        against["none ego"] = {"difference": float(d.mean()), "se": float(d.std(ddof=1) / len(d) ** 0.5)}
     flags = ["--action-input", str(ps.ActionInput(w.robot, w.scale, w.roll)), "--view", w.view] if understood else []
     return {"way": way, "against": against, "understood": understood, "flags": flags}
 
@@ -159,12 +162,15 @@ def main() -> None:
     x0, commands, ids = pick_clips(args.latents, args.plan, args.clips)
     noise = torch.randn(x0.shape, generator=torch.Generator().manual_seed(77))
     snapshot = wt.find_snapshot(args.snapshot)
+    # The prompts come first and through files. Their pass maps the other 15GB of the weights, and Windows counts mapped
+    # pages as memory of the process until the map is closed, so it must be closed before the video half is loaded.
+    read = wt.Reader(snapshot / "transformer")
+    cfg = tw.C3Config.from_json(snapshot / "transformer" / "config.json")
+    texts = {view: wt.text_cache(snapshot, cfg, read, *SIZE, device, args.out, view)
+             for view in dict.fromkeys([wt.VIEW, *(WAYS[w].view for w in args.ways)])}
+    del read
     model = wt.load_model(snapshot, *SIZE, device, args.store, cache_dir=args.out).eval()
     read = wt.Reader(snapshot / "transformer")
-    texts = {}
-    for view in dict.fromkeys(WAYS[w].view for w in args.ways):
-        ids_text = wt.prompt_ids(snapshot, *SIZE, view=view)
-        texts[view] = tw.build_text_cache(model.cfg, read, ids_text, device, model.dtype), len(ids_text)
     print(json.dumps({"clips": len(x0), "loaded_sec": round(time.time() - start, 1)}), flush=True)
     rows = []
     for name in args.ways:

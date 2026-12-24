@@ -191,7 +191,10 @@ class TrainAndGenerateTest(unittest.TestCase):
         log = self.train(moved, 8, "--motion-reader", str(self.root / "reader.pt"), "--motion-loss", "0.5", "--val-reader",
                          str(self.root / "reader.pt"))
         self.assertTrue(all(r["motion"] > 0 for r in log if "loss" in r))
-        self.assertGreater(next(r["val"] for r in log if "val" in r)["act_motion_1.0"], 0)
+        val = [r["val"] for r in log if "val" in r][-1]
+        self.assertGreater(val["act_motion_1.0"], 0)
+        plain_errors = [val[f"act_{s}"] for s in (0.3, 0.6, 0.85, 1.0)]
+        self.assertAlmostEqual(compare_runs.last_validation(moved)["act_mean"], float(np.mean(plain_errors)), 3)
         self.assertGreater(abs(compare_runs.compare([plain, moved], 0, 8)[1]["minus_first"]), 0)
         with self.assertRaisesRegex(SystemExit, "motion_loss"):
             self.train(plain, 12, "--motion-reader", str(self.root / "reader.pt"), "--motion-loss", "0.5")
@@ -239,6 +242,7 @@ class TrainAndGenerateTest(unittest.TestCase):
                                  for w, d in shift.items() for c in range(30) for s in (1.0, 0.7)])
 
         got = zeroshot.choose(rows(none=0, still=0, reversed=0.01, bridge=-0.02, droid_raw=-0.01, bridge_ego=-0.03))
+        self.assertIn("none ego", zeroshot.choose(rows(none=0, still=0, reversed=0.01, bridge_ego=-0.03, none_ego=-0.02))["against"])
         self.assertEqual((got["way"], got["flags"]), ("bridge ego", ["--action-input", "pose:bridge_orig_lerobot:scaled:-90", "--view", "ego_view"]))
         self.assertEqual(zeroshot.choose(rows(none=0, still=-0.02, reversed=0.01, bridge=-0.02))["flags"], [])
 
