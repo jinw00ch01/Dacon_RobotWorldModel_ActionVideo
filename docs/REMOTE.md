@@ -8,6 +8,8 @@ A100 이 켜지지 않아서, 더 큰 모델(Cosmos3-Nano)은 Ultra 에서 먼�
 
 **L4 가 켜지는지 보기 (2~3분)**
 
+2026-12-25 02:30~02:50 KST 에 Claude 가 Ultra 의 Chrome 에서 대신 해 봤다. L4, G4, A100 모두 배정되지 않았다 (`docs/GPU_RENTAL.md` 4절). 다시 볼 때도 Claude 에게 맡길 수 있다.
+
 1. [Colab](https://colab.research.google.com/) 에서 아무 노트북이나 열고 런타임 > 런타임 유형 변경 > L4 GPU > 저장. 오른쪽 위 연결을 누른다.
 2. 연결되면 런타임 > 리소스 보기에 나오는 GPU 이름과 "사용률: 약 N/시간" 을 스레드에 적는다. 안 되면 나온 문구를 적는다.
 3. 런타임 > 런타임 연결 해제 및 삭제. 연결만 해 둬도 단위가 줄어든다.
@@ -22,7 +24,7 @@ L4 가 켜지지 않으면 더 할 일은 없다. v5 는 Nano 의 첫 학습이 
 **학습**
 
 6. 노트북 열기: https://colab.research.google.com/github/jinw00ch01/Dacon_RobotWorldModel_ActionVideo/blob/main/colab/train_cosmos_ac_v5.ipynb
-   (모델 스레드가 L4 에 맞게 고치고 있다. 고친 노트북이 `main` 에 병합됐다고 스레드에서 말한 뒤에 연다.)
+   (L4 에 맞게 고친 노트북이 `main` 에 있다. 4번의 파일이 Drive 에 없으면 어느 파일인지 알리고 멈춘다.)
 7. 런타임 > 런타임 유형 변경 > L4 GPU > 저장, 이어서 런타임 > 모두 실행. Google Drive 접근 허용 창이 뜨면 허용한다.
 8. 마지막 셀에 `resumed at step ...` 이 나오는지 본다. `initialised from ...` 이 나오면 처음부터 다시 학습하는 것이므로 런타임을 멈추고 스레드에 알린다.
 9. 세션은 12시간쯤에 끊긴다. 다시 모두 실행하면 Drive 에 저장된 마지막 체크포인트부터 이어진다.

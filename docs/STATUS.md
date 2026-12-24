@@ -17,7 +17,7 @@
 
 - 운영: 리드는 `work\agents\lead`, 검증·데이터는 `work\agents\verifier` 복제본에서 일한다 (`docs/OPERATIONS.md`).
 - 설치: Ultra 에 `.venv-ultra5060`, `.venv-kit`, 창 없는 작업 실행기(`WM-Jobs-ultra5060`) 설치 완료. Syncthing 과 Pro 360 구성은 삭제.
-- Colab 연결 (2026-12-25): colab-mcp 를 Ultra 에 등록했다. Claude 가 Ultra 의 Chrome 에 열린 Colab 노트북에서 셀을 실행하고 출력을 읽을 수 있다. CPU 런타임으로만 확인했고 GPU 학습에는 아직 쓰지 않았다. 순서와 주의점은 `docs/OPERATIONS.md`.
+- Colab 연결 (2026-12-25): colab-mcp 를 Ultra 에 등록했다. Claude 가 Ultra 의 Chrome 에 열린 Colab 노트북에서 셀을 실행하고 출력을 읽을 수 있다. CPU 런타임으로만 확인했고 GPU 학습에는 아직 쓰지 않았다. 02:30~02:50 KST 에 L4, G4, A100 을 연결해 봤지만 모두 배정되지 않았다 (`docs/GPU_RENTAL.md` 4절). 순서와 주의점은 `docs/OPERATIONS.md`.
 
 ## Next
 
