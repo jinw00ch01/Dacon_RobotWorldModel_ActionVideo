@@ -22,6 +22,15 @@ class HoldoutV1Test(unittest.TestCase):
             self.assertIn(f"{r['user']}/{r['dataset']}", val)
             self.assertEqual(int(r["num_frames"]), 16)
 
+    def test_choice_windows_are_not_the_gate(self):
+        """The list for choosing between trainings: eight from every holdout dataset, no episode that the gate looks at."""
+        gate, choice = (list(csv.DictReader(open(os.path.join(SPLITS, f"holdout_v1_{n}_windows.csv"), encoding="utf-8"))) for n in ("val", "choice"))
+        episode = lambda r: (r["user"], r["dataset"], r["episode_index"])
+        self.assertFalse({episode(r) for r in gate} & {episode(r) for r in choice})
+        self.assertEqual(len({episode(r) for r in choice}), 96)
+        datasets = [f"{r['user']}/{r['dataset']}" for r in choice]
+        self.assertEqual({d: datasets.count(d) for d in datasets}, {d: 8 for d in self.m["val_datasets"]})
+
 
 if __name__ == "__main__":
     unittest.main()
