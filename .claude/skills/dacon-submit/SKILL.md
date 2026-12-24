@@ -39,7 +39,7 @@ $py = "C:\Dacon\RobotWorldModel_ActionVideo\.venv-ultra5060\Scripts\python.exe"
 
 토큰은 JINWOO 가 직접 암호화해 저장한다. 달라고 하거나, 출력하거나, 채팅, 기록, 커밋에 적지 않는다. 만료됐으면 `tools/submit_dacon.py` 맨 위의 저장 명령을 알려 드린다.
 
-미확인: 마감된 대회도 API 가 받는지, 점수가 나오기까지 걸리는 시간. 첫 제출에서 확인하면 이 줄을 고친다.
+첫 제출(2026-12-25)에서 확인한 것: 마감된 대회의 제출도 받는다. 업로드와 채점은 약 11초 걸렸고, 접수되면 (`"message": "ok"`) 응답의 `data` 가 Public 점수다. Private 은 제출 페이지에만 나온다.
 
 ## 3. 점수와 순위 읽기
 
