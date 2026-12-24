@@ -21,7 +21,7 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual((converted["win_at"], converted["loss_at"], converted["verdict"]), (0.2083, 0.2272, "win"))
 
     def test_candidates_registered_against_submission_5_keep_their_limits(self):
-        """STATUS 25 (v5), 26 (n1) and 38 (n12): seeing the score of another candidate does not move them."""
+        """STATUS 25 (v5), 26 (n1) and 39 (n12): seeing the score of another candidate does not move them."""
         limits = {"v5_24k": (0.1976, 0.2355), "v5_32k": (0.2001, 0.2355), "n1": (0.1947, 0.2409), "n12": (0.1947, 0.2409)}
         self.assertEqual(set(limits), set(REGISTERED))
         for name, (win, loss) in limits.items():

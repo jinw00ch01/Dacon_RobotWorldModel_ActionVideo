@@ -7,7 +7,7 @@ python tools/targets.py budget
 read    C = both scores weighed by clip count, compared with the baseline submission. A move inside the tie band is board
         noise. The rule and SIGMA were fixed in docs/STATUS.md 9 before submission 6; do not tune them after seeing a
         score. If the candidate pre-registered another band, pass it with --band. Candidates that were registered against
-        submission 5 keep their limits: name them with --candidate (docs/STATUS.md 38).
+        submission 5 keep their limits: name them with --candidate (docs/STATUS.md 39).
 budget  Reference DINO / R3D / action values on our own holdout for each Public target: the same share of the error above
         each term's floor is removed. After a new best model, pass its numbers with --holdout and --public.
 """
