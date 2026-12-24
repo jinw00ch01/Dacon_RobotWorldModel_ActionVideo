@@ -10,13 +10,14 @@ import numpy as np
 import torch
 
 from wmgen.c3 import tower as tw
+from wmgen.c3.pose import ActionInput
 
 REPO = "nvidia/Cosmos3-Nano"  # licence OpenMDW 1.1
 REVISION = "2cb71cf6eccc2a8146b1fe1de958835cdb6266d1"
 NEEDED = ["transformer/*", "vae/*", "text_tokenizer/*", "model_index.json"]  # about 32GB; no sound or vision encoder
 FRAMES = 17
+VIEW = "third_person_view"  # the camera sentence of the prompt
 CAPTION = "A small six-joint robot arm on a table moves its joints and gripper to handle the objects in front of it."
-BRIDGE_DOMAIN = "bridge_orig_lerobot"  # a small arm filmed from outside, the closest of the released embodiments
 
 
 def find_snapshot(path: Path | None = None) -> Path:
@@ -64,12 +65,13 @@ class Reader:
             return torch.frombuffer(data, dtype=dtype, count=int(np.prod(shape)), offset=start + entry["data_offsets"][0]).view(shape)
 
 
-def prompt_ids(snapshot: Path, height: int, width: int, caption: str = CAPTION, fps: float = tw.FPS) -> list[int]:
+def prompt_ids(snapshot: Path, height: int, width: int, caption: str = CAPTION, fps: float = tw.FPS,
+               view: str = VIEW) -> list[int]:
     """Token ids of the structured action caption, as Cosmos3OmniPipeline.tokenize_prompt builds them."""
     from diffusers import Cosmos3OmniPipeline
     from transformers import AutoTokenizer
 
-    text = Cosmos3OmniPipeline._build_action_json_prompt(caption, view_point="third_person_view", num_frames=FRAMES,
+    text = Cosmos3OmniPipeline._build_action_json_prompt(caption, view_point=view, num_frames=FRAMES,
                                                          fps=fps, height=height, width=width)
     tok = AutoTokenizer.from_pretrained(str(Path(snapshot) / "text_tokenizer"))
     ids = tok.apply_chat_template([{"role": "user", "content": text}], tokenize=True, add_generation_prompt=True,
@@ -78,8 +80,8 @@ def prompt_ids(snapshot: Path, height: int, width: int, caption: str = CAPTION, 
 
 
 def text_cache(snapshot: Path, cfg: tw.C3Config, read: Reader, height: int, width: int, device,
-               cache_dir: Path | None = None) -> tuple[dict[str, torch.Tensor], int]:
-    ids = prompt_ids(snapshot, height, width)
+               cache_dir: Path | None = None, view: str = VIEW) -> tuple[dict[str, torch.Tensor], int]:
+    ids = prompt_ids(snapshot, height, width, view=view)
     path = None
     if cache_dir is not None:
         tag = hashlib.sha256(json.dumps([ids, cfg.hidden, cfg.layers]).encode()).hexdigest()[:12]
@@ -93,13 +95,6 @@ def text_cache(snapshot: Path, cfg: tw.C3Config, read: Reader, height: int, widt
     return text, len(ids)
 
 
-def action_bias(read: Reader, domain: str = BRIDGE_DOMAIN) -> torch.Tensor:
-    """What the released model adds to an all-zero action of this embodiment; our projection starts there."""
-    from diffusers.pipelines.cosmos.pipeline_cosmos3_omni import _EMBODIMENT_TO_DOMAIN_ID
-
-    return read("action_proj_in.bias.weight")[_EMBODIMENT_TO_DOMAIN_ID[domain]].float()
-
-
 def pick_store(device) -> str:
     device = torch.device(device)
     big = device.type != "cuda" or torch.cuda.get_device_properties(device).total_memory > 20 * 2**30
@@ -107,13 +102,13 @@ def pick_store(device) -> str:
 
 
 def load_model(snapshot: Path, height: int, width: int, device, store: str = "resident", lora: tw.LoraSet | None = None,
-               features: int = 18, train_small: bool = False, slots: int = 3, cache_dir: Path | None = None,
-               joint: bool = False) -> tw.GenModel:
+               action_input: ActionInput = ActionInput(), train_small: bool = False, slots: int = 3, cache_dir: Path | None = None,
+               joint: bool = False, view: str = VIEW) -> tw.GenModel:
     """store: resident (all layer weights on the device), stream (from RAM), or auto by the size of the GPU."""
     snapshot = Path(snapshot)
     cfg = tw.C3Config.from_json(snapshot / "transformer" / "config.json")
     read = Reader(snapshot / "transformer")
-    text, n_text = text_cache(snapshot, cfg, read, height, width, device, cache_dir)
+    text, n_text = text_cache(snapshot, cfg, read, height, width, device, cache_dir, view)
     if store == "auto":
         store = pick_store(device)
     if store == "resident":
@@ -131,9 +126,8 @@ def load_model(snapshot: Path, height: int, width: int, device, store: str = "re
         flats = [[read(f"layers.{i}.{suffix}") for suffix, _ in cfg.matrices().values()] for i in range(cfg.layers)]
         weights = tw.StreamStore(cfg, flats, device, slots=slots)
     small = {n: read(n).clone() for n in tw.small_names(cfg)}  # these are trained, the mapped file is read-only
-    init = {"weight": torch.zeros(cfg.hidden, features), "bias": action_bias(read)}
-    return tw.GenModel(cfg, weights, small, text, n_text, features, lora, train_small=train_small, action_init=init,
-                       joint=joint).to(device)
+    return tw.GenModel(cfg, weights, small, text, n_text, action_input.width, lora, train_small=train_small,
+                       action_init=action_input.start(read), joint=joint).to(device)
 
 
 class Vae:

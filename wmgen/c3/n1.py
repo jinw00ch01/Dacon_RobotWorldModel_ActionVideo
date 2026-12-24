@@ -3,7 +3,11 @@ learning rates, the registered choice between them, and the chosen run continued
 only good at the start is caught at 16,000 clips: if the validation error is not lower than at 1,600, the run goes back to
 the next lower setting. Resumable: finished steps are skipped and a stopped training continues where it was.
 
-python -m wmgen.c3.n1 --out C:/Dacon/WM_Shared/c3/runs/n1 --save-latents C:/Dacon/WM_Shared/c3/latents_256x320
+With --input (STATUS 28) the chosen learning rates get one more short run, whose actions enter in the release's own format
+as wmgen.c3.zeroshot chose it. It replaces the joint features by the same rule, and the winner is continued.
+
+python -m wmgen.c3.n1 --out C:/Dacon/WM_Shared/c3/runs/n1 --save-latents C:/Dacon/WM_Shared/c3/latents_256x320 \
+    --input C:/Dacon/WM_Shared/c3/zeroshot/choice.json
 """
 from __future__ import annotations
 
@@ -63,6 +67,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True, help="run folder; the short runs go to <out>_a, _b and _c")
     ap.add_argument("--size", nargs=2, default=["256", "320"], metavar=("H", "W"))
     ap.add_argument("--save-latents", type=Path, default=None)
+    ap.add_argument("--input", type=Path, default=None, help="choice.json of wmgen.c3.zeroshot")
     args = ap.parse_args()
     size = ["--size", *args.size]
     keep = [] if args.save_latents is None else ["--save-latents", str(args.save_latents)]
@@ -82,8 +87,21 @@ def main() -> None:
             chosen = arm if better else chosen
         note.write_text(json.dumps({"chosen": chosen, "flags": ARMS[chosen], "steps": steps}, indent=1), encoding="utf-8")
     choice = json.loads(note.read_text(encoding="utf-8"))
+    released = json.loads(args.input.read_text(encoding="utf-8"))["flags"] if args.input is not None else []
+    short_run = lambda arm, flags: args.out.with_name(f"{args.out.name}_{'p' if flags else ''}{arm}")
+    first = lambda arm, flags: train(short_run(arm, flags), COMPARED[1], [*size, *ARMS[arm], *flags, "--val-every", str(COMPARED[0])])
+    if released and "input" not in choice:
+        runs = [short_run(choice["chosen"], flags) for flags in ([], released)]
+        better, row = replaces(*runs) if first(choice["chosen"], released) else (False, {"run": runs[1].name, "failed": True})
+        choice["steps"].append(row)
+        choice["input"] = released if better else []
+        note.write_text(json.dumps(choice, indent=1), encoding="utf-8")
+        print(json.dumps(row), flush=True)
+    given = choice.get("input", [])
     while True:
-        chosen, short = choice["chosen"], args.out.with_name(f"{args.out.name}_{choice['chosen']}")
+        chosen, short = choice["chosen"], short_run(choice["chosen"], given)
+        if not first(chosen, given):
+            raise SystemExit(f"{short.name} diverged")
         if not args.out.exists():  # the short run is the beginning of the long one
             tmp = args.out.with_name(args.out.name + "_tmp")
             shutil.rmtree(tmp, ignore_errors=True)
@@ -92,7 +110,7 @@ def main() -> None:
         if choice.get("checked") == chosen:
             break
         print(f"continuing {chosen} to {CHECK} clips", flush=True)
-        ok = train(args.out, CHECK, [*size, *ARMS[chosen], *keep])
+        ok = train(args.out, CHECK, [*size, *ARMS[chosen], *given, *keep])
         val = [last_validation(r)["act_mean"] for r in (short, args.out)]
         choice["steps"].append({"run": chosen, "clips": [COMPARED[1], CHECK], "val": val, "finite": ok})
         if ok and val[1] < val[0]:
@@ -105,7 +123,7 @@ def main() -> None:
         note.write_text(json.dumps(choice, indent=1), encoding="utf-8")
         print(json.dumps(choice["steps"][-1]), flush=True)
     print(f"continuing {chosen} to {TOTAL} clips", flush=True)
-    if not train(args.out, TOTAL, [*size, *ARMS[chosen], "--final-clips", str(FINAL), *keep]):
+    if not train(args.out, TOTAL, [*size, *ARMS[chosen], *given, "--final-clips", str(FINAL), *keep]):
         raise SystemExit("the long run diverged")
 
 

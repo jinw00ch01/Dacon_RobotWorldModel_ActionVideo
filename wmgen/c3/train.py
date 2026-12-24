@@ -3,7 +3,7 @@
 Input: the released snapshot and open/data/train. Clips are decoded, encoded by the Wan2.2 VAE and used once, in the
 fixed order of wmgen.c3.clips, so there is no latent cache, and a stopped run continues at the next unseen clip.
 Trainable: LoRA on the seven matrices of every generation layer, all small generation modules (norms, input and output
-projections, time embedder), and a new projection of the 18 action features per step.
+projections, time embedder), and the projection of the actions (--action-input, see wmgen.c3.pose).
 
 python -m wmgen.c3.train --out <run folder> --size 256 320 --samples 64000
 
@@ -28,11 +28,11 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 
-from wmgen.actions import FEATURES_PER_STEP, action_features
 from wmgen.c3 import clips as cl
 from wmgen.c3 import reader as rd
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
+from wmgen.c3.pose import ActionInput
 from wmscore import data as wdata
 
 VAL_WINDOWS = wdata.REPO / "configs" / "splits" / "holdout_v1_val_windows.csv"
@@ -250,7 +250,7 @@ class Mirror:
 
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
-          "joint_weight", "motion_loss", "motion_noise", "ema", "seed")
+          "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -331,7 +331,7 @@ class Validation:
     """
 
     def __init__(self, vae: wt.Vae, rows: pd.DataFrame, train_root: Path, height: int, width: int, count: int, batch: int,
-                 judge: MotionJudge | None = None):
+                 action_input: ActionInput, judge: MotionJudge | None = None):
         rows = rows.iloc[np.unique(np.linspace(0, len(rows) - 1, count).astype(int))]
         lat, act = [], []
         for r in rows.itertuples():
@@ -340,7 +340,7 @@ class Validation:
             frames = wdata.decode_frames((Path(train_root) / r.video).resolve(), range(s, s + cl.CLIP))
             lat.append(vae.encode(torch.from_numpy(cl.resize_clip(frames, height, width))[None]).cpu())
             act.append(torch.from_numpy(a[s : s + cl.STEPS]))
-        self.x0, self.feats = torch.cat(lat), action_features(torch.stack(act))
+        self.x0, self.feats = torch.cat(lat), action_input.features(torch.stack(act))
         self.noise = torch.randn(self.x0.shape, generator=torch.Generator().manual_seed(1234))
         self.still = float((self.x0[:, :, 1:] - self.x0[:, :, :1]).pow(2).mean())
         self.batch, self.judge = batch, judge
@@ -394,6 +394,9 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--shift", type=float, default=5.0, help="flow shift of the noise levels, also used for sampling")
     ap.add_argument("--grid-prob", type=float, default=0.5, help="share of noise levels taken from the 30-step sampler")
     ap.add_argument("--action-dropout", type=float, default=0.1)
+    ap.add_argument("--action-input", type=lambda s: str(ActionInput.parse(s)), default="joints",
+                    help="joints, or pose:<robot>:<scaled|raw>:<roll offset|none> to start from what the release knows")
+    ap.add_argument("--view", choices=["third_person_view", "ego_view"], default=wt.VIEW, help="camera sentence of the prompt")
     ap.add_argument("--joint-prob", type=float, default=0.0,
                     help="share of clips whose actions are noised like the video and have to be predicted too")
     ap.add_argument("--joint-weight", type=float, default=0.1, help="weight of the action error of those clips")
@@ -436,6 +439,7 @@ def main() -> None:
     mirror = Mirror(args.out, args.mirror, args.mirror_keep)
     mirror.pull()
     args.commit = git_commit()
+    action_input = ActionInput.parse(args.action_input)
     (args.out / "config.json").write_text(json.dumps(vars(args), default=str, indent=1), encoding="utf-8")
 
     def log(row: dict) -> None:
@@ -458,15 +462,18 @@ def main() -> None:
     val = None
     if args.val_every:
         val_judge = MotionJudge(args.val_reader, device, 0.3, 0.3) if args.val_reader is not None else None
-        val = Validation(vae, pd.read_csv(VAL_WINDOWS), args.train_root, height, width, args.val_clips, args.batch, val_judge)
+        val = Validation(vae, pd.read_csv(VAL_WINDOWS), args.train_root, height, width, args.val_clips, args.batch, action_input,
+                         val_judge)
     if args.motion_loss and args.motion_reader is None:
         raise SystemExit("--motion-loss needs --motion-reader")
+    if args.joint_prob and action_input.robot:
+        raise SystemExit("--joint-prob only knows the noise scale of the joint features")
     judge = MotionJudge(args.motion_reader, device, *args.motion_noise) if args.motion_loss else None
     action_std = torch.from_numpy(wdata.load_action_stats()[1]).float()
     store = wt.pick_store(device) if args.store == "auto" else args.store
     lora = tw.LoraSet(tw.C3Config.from_json(args.snapshot / "transformer" / "config.json"), args.rank)
-    model = wt.load_model(args.snapshot, height, width, device, store, lora, FEATURES_PER_STEP, train_small=True,
-                          slots=args.slots, cache_dir=args.out, joint=args.joint_prob > 0)
+    model = wt.load_model(args.snapshot, height, width, device, store, lora, action_input, train_small=True,
+                          slots=args.slots, cache_dir=args.out, joint=args.joint_prob > 0, view=args.view)
     if args.init_adapter is not None:
         load_trainable(model, torch.load(args.init_adapter, map_location="cpu", weights_only=False)["ema"])
     g = groups(model)
@@ -511,7 +518,7 @@ def main() -> None:
         x0 = vae.encode(frames) if encode else kept.get(clips).to(device, torch.float32)
         b = len(x0)
         used = torch.rand(b, device=device, generator=rng) >= args.action_dropout
-        feats = action_features(actions).to(device) * used[:, None, None]
+        feats = action_input.features(actions).to(device) * used[:, None, None]
         sigma = wt.sample_sigma(b, device, args.shift, args.grid_prob, grid, rng)
         noise = torch.randn(x0.shape, device=device, generator=rng)
         s = sigma.view(b, 1, 1, 1, 1)
@@ -521,7 +528,7 @@ def main() -> None:
         noisy = act_target = None
         if args.joint_prob > 0:
             noisy = torch.rand(b, device=device, generator=rng) < args.joint_prob
-            clean = action_features(actions).to(device)
+            clean = action_input.features(actions).to(device)
             act_noise = torch.randn(clean.shape, device=device, generator=rng)
             act_target = act_noise - clean / rms
             level = sigma.view(b, 1, 1)

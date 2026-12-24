@@ -20,11 +20,11 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from wmgen.actions import FEATURES_PER_STEP, action_features
 from wmgen.c3 import reader as rd
 from wmgen.c3 import clips as cl
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
+from wmgen.c3.pose import ActionInput
 from wmgen.c3.train import load_trainable
 from wmgen.offset_route import ENVELOPES, load_envelope, routed_joints
 from wmgen.video_io import NUM_FRAMES, write_mp4
@@ -104,14 +104,15 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
 
 
 def load_adapted(snapshot: Path, adapter: Path, device, store: str, size: tuple[int, int] | None, cache_dir: Path):
-    """-> model, saved state, (height, width)."""
+    """-> model, saved state, (height, width), how it takes the actions."""
     state = torch.load(adapter, map_location="cpu", weights_only=False)
     height, width = size or state["args"]["size"]
     cfg = tw.C3Config.from_json(snapshot / "transformer" / "config.json")
-    model = wt.load_model(snapshot, height, width, device, store, tw.LoraSet(cfg, int(state["args"]["rank"])), FEATURES_PER_STEP,
-                          cache_dir=cache_dir)
+    action_input = ActionInput.parse(state["args"].get("action_input", "joints"))
+    model = wt.load_model(snapshot, height, width, device, store, tw.LoraSet(cfg, int(state["args"]["rank"])), action_input,
+                          cache_dir=cache_dir, view=state["args"].get("view", wt.VIEW))
     load_trainable(model, state["ema"])
-    return model.eval(), state, (height, width)
+    return model.eval(), state, (height, width), action_input
 
 
 def main() -> None:
@@ -144,7 +145,7 @@ def main() -> None:
     device = torch.device(args.device)
     snapshot = wt.find_snapshot(args.snapshot)
     args.out.mkdir(parents=True, exist_ok=True)
-    model, state, (height, width) = load_adapted(snapshot, args.adapter, device, args.store, args.size, args.adapter.parent)
+    model, state, (height, width), action_input = load_adapted(snapshot, args.adapter, device, args.store, args.size, args.adapter.parent)
     shift = args.shift if args.shift is not None else float(state["args"]["shift"])
     vae = wt.Vae(snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32)
     env = load_envelope(ENVELOPES["sub5"]) if args.abs_mode == "auto" else None
@@ -166,7 +167,7 @@ def main() -> None:
                 rel = routed_joints(actions, env)
                 if rel.any():
                     routed[p.stem] = [int(j) for j in np.flatnonzero(rel)]
-            feats.append(action_features(actions, rel))
+            feats.append(action_input.features(actions, rel))
             want.append(rd.relative_z(torch.from_numpy(actions)[None].float(), std)[0])
         videos = generate(model, vae, images, torch.stack(feats), height, width, args.steps, shift, args.guidance, args.seed,
                           steer, torch.stack(want), args.samples, notes)
@@ -177,7 +178,7 @@ def main() -> None:
                 f.writelines(json.dumps({"id": p.stem, "errors": [round(e, 4) for e in row]}) + "\n" for p, row in zip(chunk, notes))
     stats = {"adapter": str(args.adapter), "adapter_step": state["step"], "adapter_clips": state["seen"], "steps": args.steps,
              "shift": shift, "guidance": args.guidance, "seed": args.seed, "abs_mode": args.abs_mode, "routed": routed,
-             "size": [height, width], "n": len(todo), "batch": args.batch,
+             "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,
              **({"reader": str(args.reader), "reader_weight": args.reader_weight, "reader_limit": args.reader_limit,
                  "reader_range": args.reader_range, "samples": args.samples} if args.reader else {}),
              "sec_per_sample": round((time.time() - t0) / len(todo), 2) if todo else None,

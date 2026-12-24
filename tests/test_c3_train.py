@@ -14,7 +14,7 @@ from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
 from PIL import Image
 
 from tools.analysis import compare_runs
-from wmgen.c3 import encode, gen, n1, reader, train, weights
+from wmgen.c3 import encode, gen, n1, pose, reader, train, weights, zeroshot
 from wmgen.video_io import read_mp4
 
 H, W, FRAMES = 64, 96, 30
@@ -24,7 +24,7 @@ def save_snapshot(folder: Path) -> None:
     torch.manual_seed(0)
     Cosmos3OmniTransformer(hidden_size=64, intermediate_size=96, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
                            num_hidden_layers=2, hidden_act="silu", qk_norm_for_text=True, rms_norm_eps=1e-6, rope_theta=5e6,
-                           vocab_size=50, action_gen=True, action_dim=8, num_embodiment_domains=32, sound_gen=False,
+                           vocab_size=50, action_gen=True, action_dim=12, num_embodiment_domains=32, sound_gen=False,
                            rope_axes_dim=(4, 2, 2)).to(torch.bfloat16).save_pretrained(folder / "transformer")
     AutoencoderKLWan(base_dim=8, decoder_base_dim=8, z_dim=48, dim_mult=[1, 2, 4, 4], num_res_blocks=1, attn_scales=[],
                      temperal_downsample=[False, True, True], is_residual=True, in_channels=12, out_channels=12, patch_size=2,
@@ -71,7 +71,7 @@ class TrainAndGenerateTest(unittest.TestCase):
                   mock.patch.object(train, "VAL_WINDOWS", self.root / "windows.csv"),
                   mock.patch.object(train.cl, "build_plan", lambda *a, **k: plan),
                   *(mock.patch(f"{m}.load_action_stats", lambda: (np.zeros(6, np.float32), np.ones(6, np.float32)))
-                    for m in ("wmgen.actions", "wmscore.data"))):
+                    for m in ("wmgen.actions", "wmscore.data", "wmgen.c3.pose", "wmgen.c3.zeroshot"))):
             m.start()
             self.addCleanup(m.stop)
         self.addCleanup(self.tmp.cleanup)
@@ -198,6 +198,43 @@ class TrainAndGenerateTest(unittest.TestCase):
         rows = [json.loads(line) for line in (self.root / "a" / "reader_errors.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual([len(r["errors"]) for r in rows], [2, 2, 2])
 
+    def test_released_action_input(self):
+        """Training and sampling from the release's own projection of the gripper motion, and the test without training."""
+        out, folder, name = self.root / "run", self.root / "latents", "pose:bridge_orig_lerobot:scaled:-90"
+        self.train(out, 8, "--action-input", name, "--save-latents", str(folder), "--lr", "0", "--small-lr", "0", "--action-lr", "0")
+        ema = torch.load(out / "adapter_0000008.pt", weights_only=False)["ema"]
+        weight, bias = pose.released_projection(weights.Reader(self.root / "snap" / "transformer"), "bridge_orig_lerobot")
+        torch.testing.assert_close(ema["act_in.weight"].float(), torch.cat([weight, torch.zeros(64, 18)], dim=1), atol=1e-3, rtol=0)
+        torch.testing.assert_close(ema["act_in.bias"].float(), bias, atol=1e-3, rtol=0)
+        with self.assertRaisesRegex(SystemExit, "action_input"):
+            self.train(out, 12, "--action-input", "joints", "--lr", "0", "--small-lr", "0", "--action-lr", "0")
+        self.generate(out / "adapter_0000008.pt", 8, "--abs-mode", "rel")
+        self.assertEqual(json.loads((self.root / "a" / "gen_stats.json").read_text())["action_input"], name)
+
+        argv = ["zeroshot", "--snapshot", str(self.root / "snap"), "--latents", str(folder), "--plan", str(out / "plan.npz"),
+                "--out", str(self.root / "zero"), "--clips", "4", "--batch", "3", "--sigmas", "1.0", "0.5", "--device", "cpu"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(zeroshot, "SIZE", (H, W)):
+            zeroshot.main()
+        table = pd.read_csv(self.root / "zero" / "summary.csv").set_index(["part", "way"])
+        self.assertEqual(len(table), 2 * len(zeroshot.WAYS))
+        self.assertEqual(table.loc[("all", "none"), "minus_none_%"], 0)
+        self.assertNotEqual(table.loc[("all", "bridge"), "minus_none_%"], 0)
+        choice = json.loads((self.root / "zero" / "choice.json").read_text(encoding="utf-8"))
+        self.assertEqual(bool(choice["flags"]), choice["understood"])
+
+    def test_choice_of_the_action_format(self):
+        """The way with the lowest error wins, but only if it is clearly better than no, no real, and a wrong motion."""
+        rng = np.random.default_rng(0)
+        base = rng.uniform(0.2, 0.6, 30)
+
+        def rows(**shift: float) -> pd.DataFrame:
+            return pd.DataFrame([{"way": w.replace("_", " "), "sigma": s, "clip": c, "all": 0.0, "moving": base[c] + d + rng.normal(0, 0.004)}
+                                 for w, d in shift.items() for c in range(30) for s in (1.0, 0.7)])
+
+        got = zeroshot.choose(rows(none=0, still=0, reversed=0.01, bridge=-0.02, droid_raw=-0.01, bridge_ego=-0.03))
+        self.assertEqual((got["way"], got["flags"]), ("bridge ego", ["--action-input", "pose:bridge_orig_lerobot:scaled:-90", "--view", "ego_view"]))
+        self.assertEqual(zeroshot.choose(rows(none=0, still=-0.02, reversed=0.01, bridge=-0.02))["flags"], [])
+
     def test_n1_plan(self):
         """Three short runs, the registered choice, and the chosen one continued; a second start only finishes what is left."""
         calls = []
@@ -233,6 +270,20 @@ class TrainAndGenerateTest(unittest.TestCase):
             self.assertEqual(sorted(int(f.name[6:13]) for f in (self.root / "latents").glob("*.pt")), [0, 16, 24])
             n1.main()
             self.assertEqual(len(calls), 6)
+
+            # the release's own action format gets one more short run and is continued if it wins (n3) or not (n4)
+            flags = ["--action-input", "pose:bridge_orig_lerobot:scaled:-90", "--view", "ego_view"]
+            (self.root / "choice.json").write_text(json.dumps({"flags": flags}), encoding="utf-8")
+            for name, p_val, want in (("n3", 0.2, flags), ("n4", 0.45, [])):
+                out, start = self.root / name / "n1", len(calls)
+                vals.update({"n1_c": 0.45, "n1_pb": p_val})
+                val = iter([0.1])
+                with mock.patch.object(sys, "argv", ["n1", "--out", str(out), *argv[3:6], "--input", str(self.root / "choice.json")]):
+                    n1.main()
+                self.assertEqual([Path(a[1]).name for a in calls[start:]], ["n1_a", "n1_b", "n1_c", "n1_pb", "n1", "n1"])
+                self.assertEqual(json.loads((out.parent / "n1_choice.json").read_text(encoding="utf-8"))["input"], want)
+                state = train.torch.load(out / "adapter_0000032.pt", weights_only=False)["args"]
+                self.assertEqual((state["action_input"], state["view"]), (flags[1], flags[3]) if want else ("joints", "third_person_view"))
 
             # a setting whose gradients are not finite is left out, any other failure stops the job
             row = {"failed": "gradient is not finite"}
