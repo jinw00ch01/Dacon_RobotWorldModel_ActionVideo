@@ -139,6 +139,9 @@ mean, std = (json.loads(re.search(rf"{k} `(\[[^\]]+\])`", text).group(1)) for k 
 assert len(mean) == len(std) == 6
 json.dump({"mean": mean, "std": std}, open(sys.argv[2], "w"))
 PYEOF
+for side in base merged; do  # where the Ultra has the file, because not everything reads it through wmscore.data
+  mkdir -p "$TMP/$side/open/data/train" && cp "$TMP/stats.json" "$TMP/$side/open/data/train/so100_action_statistics.json" || exit 2
+done
 cat >"$TMP/bin/taskkill" <<PYEOF
 #!$PY
 import sys, psutil
@@ -198,7 +201,7 @@ PYEOF
 
 # --- tests, base and merged tree at the same time ----------------------------------------------------------------------
 for side in base merged; do
-  (cd "$TMP/$side" && WM_ACTION_STATS=$TMP/stats.json PATH=$TMP/bin:$PATH PYTHONDONTWRITEBYTECODE=1 \
+  (cd "$TMP/$side" && PATH=$TMP/bin:$PATH PYTHONDONTWRITEBYTECODE=1 \
     timeout "${WM_PR_CHECK_TIMEOUT:-600}" "$PY" "$TMP/run_tests.py" "$TMP/$side.json" >"$TMP/$side.log" 2>&1) &
 done
 wait
