@@ -14,8 +14,9 @@
 
 ## 에이전트 역할 (Ultra 한 대, 2026-10-05 결정)
 
-- 리드 (`.claude/roles/ultra5060.md`): 모델 코드·통합, GPU 작업, 제출 후보 mp4 생성, `main` 통합.
+- 리드 (`.claude/roles/ultra5060.md`): 모델 코드·통합, GPU 작업, 제출 후보 mp4 생성.
 - 검증·데이터 (`.claude/roles/verifier.md`): 데이터 인덱스·분할, 독립 재계산, 생성 영상 QA, 리뷰.
+- PR 관리 (프로젝트 스레드 "PR 검토와 병합 관리", 클라우드에서 실행): 모든 PR 의 검토와 테스트, `main` 병합.
 - 클라우드 GPU, Pro 360, Syncthing 은 쓰지 않는다. 학습·추론은 Ultra 의 RTX 5060 8GB 에서 한다.
 
 같은 PC 에서 두 에이전트가 일할 때:
@@ -45,6 +46,7 @@ python 은 `C:\Dacon\RobotWorldModel_ActionVideo\.venv-ultra5060\Scripts\python.
 ## Git
 
 - 원격: github.com/jinw00ch01/Dacon_RobotWorldModel_ActionVideo. 기본 브랜치 `main`.
-- 리드는 테스트 통과 후 `main` 에 커밋·푸시한다. 검증 에이전트는 `verify/<주제>` 브랜치로 푸시하고 리드가 병합한다.
+- `main` 은 PR 로만 바꾼다 (2026-12-25, 프로젝트 지침). 각 스레드는 자기 브랜치(검증은 `verify/<주제>`)에 커밋·푸시하고, 테스트가 통과하면 PR 을 연 뒤 "PR 검토와 병합 관리" 스레드에 번호를 알린다. 병합은 그 스레드만 한다. PR 을 열 수 없는 환경이면 브랜치만 푸시하고 이름을 알리면 그 스레드가 PR 을 연다.
+- GPU 작업은 복제본의 커밋된 코드로 돌므로 병합을 기다리지 않아도 된다. Colab 노트북은 `main` 을 내려받으므로 실행 전에 병합을 요청한다.
 - 강제 푸시, `reset --hard`, 히스토리 재작성 금지. 대회 데이터·가중치·mp4 는 커밋하지 않는다.
 - 테스트: `.venv-ultra5060\Scripts\python.exe -m unittest discover -s tests -t .`
