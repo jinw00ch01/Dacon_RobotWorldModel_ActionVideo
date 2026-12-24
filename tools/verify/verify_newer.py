@@ -18,6 +18,7 @@ from tools.verify import verify_stage as vs
 
 GATE = os.path.join(vs.SH, "newer_gates")
 SUBMISSION = os.path.join(vs.SH, "submissions", "sub5_newer")
+WRITTEN = os.path.join(vs.SH, "holdout_v1_sub64_newdegrees")  # W's commands. Finished before STATUS 40: the wrist is left as it is
 NUMBERS = ["dino", "r3d", "action", "action_written", "visual", "T", "T_written"]
 
 
@@ -26,7 +27,7 @@ def commands(root, clip):
 
 
 def as_newer(a):
-    """The same motion as newer LeRobot software writes it."""
+    """The same motion as newer LeRobot software writes it, with the wrist left out as this gate did (docs/STATUS.md 40)."""
     a = a.copy()
     a[:, 1], a[:, 2] = 90 - a[:, 1], a[:, 2] - 90
     return a
@@ -74,7 +75,7 @@ def test(gate):
     known = {m: t.loc[ids] for m, t in vs.baselines()["full"].items()}  # our scores of submission 5 on these windows, from October
     bad = [f"R is not submission 5: {m} {c}" for m in vs.IDMS for c in ("dino", "r3d", "action") if (r[m][c] - known[m][c]).abs().max() > 2e-5]
     clips = lambda root: sorted(f[:-4] for f in os.listdir(os.path.join(root, "actions")))
-    found, wrong = (sum(looks_newer(commands(root, i)) for i in clips(root)) for root in (vs.NEW64, vs.FULL))
+    found, wrong = (sum(looks_newer(commands(root, i)) for i in clips(root)) for root in (WRITTEN, vs.FULL))
     user = pd.read_csv(os.path.join(vs.SUB64, "windows.csv")).set_index("sample_id").loc[ids, "user"].to_numpy()
     ours, lead = judge(r, w, user, int(found), int(wrong)), vs.read_json(gate, "verdict.json")
 
@@ -89,7 +90,7 @@ def test(gate):
     if (again := vs.read_json(gate, "again.json")) and min(again.values()) < 99:
         bad.append(f"rewritten commands do not give the known videos: {again}")
     base = vs.read_json(vs.BASE, "raw", "gen_stats.json")
-    bad += vs.check_settings(os.path.join(gate, "w"), base["adapter"], {**vs.SETTINGS, "adapter_step": base["adapter_step"], "abs_mode": "auto"}, vs.NEW64)
+    bad += vs.check_settings(os.path.join(gate, "w"), base["adapter"], {**vs.SETTINGS, "adapter_step": base["adapter_step"], "abs_mode": "auto"}, WRITTEN)
     return bad, {"ours": ours, "largest_difference_from_the_gate": off, "videos_made_again": again}
 
 

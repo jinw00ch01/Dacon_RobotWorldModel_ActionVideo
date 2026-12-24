@@ -143,6 +143,9 @@ class ReadingTest(unittest.TestCase):
                 self.assertEqual((get("keep", self.POSE)["newer"], get("rel", self.POSE)["newer"]), ([], ["f_newer"]))
                 left = get("auto", {}, converts=False)
                 self.assertEqual((left["newer"], left["routed"]["f_newer"]), ([], [1]))
+                folded[4] = 170  # such a robot also counts its wrist backwards: -170 is outside the training robots' range, 170 is not
+                np.save(self.root / "actions" / "f_newer.npy", np.tile(folded, (16, 1)).astype(np.float32))
+                self.assertEqual(get("auto", self.POSE)["routed"]["f_newer"], [4])
 
     def test_which_clips_are_written_the_newer_way(self):
         self.assertEqual([vs.written_newer(vs.EVAL, f"sample_{i:06d}") for i in (0, 153, 154, 215)], [False, False, True, True])

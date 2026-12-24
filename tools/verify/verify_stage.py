@@ -30,7 +30,7 @@ BASE = os.path.join(SH, "submissions", "sub5")  # what the candidate has to beat
 IDMS = ("idm_v2", "idm_v1")
 D1 = os.path.join(SH, "holdout_v1_sub64_d1")  # SUB64 with shifted commands
 PARTS = {"full": (FULL, FULL, "auto"), "shift": (D1, SUB64, "keep"), "rel": (SUB64, SUB64, "rel")}  # gate folder: inputs, scoring targets, --abs-mode
-NEW64 = os.path.join(SH, "holdout_v1_sub64_newdegrees")  # SUB64 with commands as newer LeRobot software writes them
+NEW64 = os.path.join(SH, "holdout_v1_sub64_newer")  # SUB64 with commands as newer LeRobot software writes them (STATUS 40)
 POSE_PARTS = {**PARTS, "newer": (NEW64, SUB64, "auto")}  # one more set for a model that reads gripper poses (STATUS 31)
 MIRRORED_AT = 3.0  # STATUS 29: threshold for a robot that counts lift and elbow backwards
 RULE = {"ANCHOR_MARGIN": 0.003, "G1_MAX_DT": 0.005, "G1_MAX_VISUAL": 0.005, "G1_MAX_BLOWUPS": 4, "DINO_BLOWUP": 0.15,
@@ -150,13 +150,13 @@ def same_file(a, b):
 
 
 def written_newer(root, clip):
-    """STATUS 31: which clips come from a robot that counts lift and elbow as newer LeRobot software does. The list is written
+    """STATUS 31: which clips come from a robot that counts its joints as newer LeRobot software does. The list is written
     down here, so a generator whose rule judges otherwise is found."""
     return same_file(root, NEW64) or (same_file(root, EVAL) and int(clip[-6:]) >= 154)
 
 
 def expected_notes(root, mode, trained, converts, last=None):
-    """How the commands of every clip have to be read (docs/STATUS.md 6, 29 and 31, written here from the text), in the words
+    """How the commands of every clip have to be read (docs/STATUS.md 6, 29, 31 and 40, written here from the text), in the words
     of gen_stats.json. trained: the settings of the model's training. converts: does the pipeline rewrite commands that are
     written the newer way? last: only the last clips, all that a resumed run records."""
     from wmgen.mirrored import looks_mirrored, turn_round
@@ -169,7 +169,7 @@ def expected_notes(root, mode, trained, converts, last=None):
     for f in sorted(os.listdir(os.path.join(root, "actions")))[-last if last else None:]:
         clip, a = os.path.splitext(f)[0], np.load(os.path.join(root, "actions", f)).astype(float)
         if mode != "keep" and converts and written_newer(root, clip):
-            a[:, 1], a[:, 2] = 90 - a[:, 1], a[:, 2] + 90
+            a[:, 1], a[:, 2], a[:, 4] = 90 - a[:, 1], a[:, 2] + 90, -a[:, 4]
             newer.append(clip)
         elif mode != "keep" and fixed and looks_mirrored(a, MIRRORED_AT):
             a = turn_round(a)
