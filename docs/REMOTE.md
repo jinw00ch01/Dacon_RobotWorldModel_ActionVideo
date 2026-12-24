@@ -24,7 +24,7 @@ L4 가 켜지지 않으면 더 할 일은 없다. v5 는 Nano 의 첫 학습이 
 **학습**
 
 6. 노트북 열기: https://colab.research.google.com/github/jinw00ch01/Dacon_RobotWorldModel_ActionVideo/blob/main/colab/train_cosmos_ac_v5.ipynb
-   (모델 스레드가 L4 에 맞게 고치고 있다. 고친 노트북이 `main` 에 병합됐다고 스레드에서 말한 뒤에 연다.)
+   (L4 에 맞게 고친 노트북이 `main` 에 있다. 4번의 파일이 Drive 에 없으면 어느 파일인지 알리고 멈춘다.)
 7. 런타임 > 런타임 유형 변경 > L4 GPU > 저장, 이어서 런타임 > 모두 실행. Google Drive 접근 허용 창이 뜨면 허용한다.
 8. 마지막 셀에 `resumed at step ...` 이 나오는지 본다. `initialised from ...` 이 나오면 처음부터 다시 학습하는 것이므로 런타임을 멈추고 스레드에 알린다.
 9. 세션은 12시간쯤에 끊긴다. 다시 모두 실행하면 Drive 에 저장된 마지막 체크포인트부터 이어진다.
