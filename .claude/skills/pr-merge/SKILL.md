@@ -21,7 +21,11 @@ description: 이 저장소에서 바꾼 것을 main 에 넣는 절차. 브랜치
    ```
    gh api repos/jinw00ch01/Dacon_RobotWorldModel_ActionVideo/pulls -f title="<한 줄>" -f head=<브랜치> -f base=main -F draft=true -F body=@<본문 파일>
    ```
-6. 병합해도 되는 상태가 되면 초안을 풀고 PR 번호를 "PR 검토와 병합 관리" 스레드에 알린다. PR 을 열 수 없는 환경이면 브랜치만 푸시하고 이름을 알린다. Ultra 에서 도는 스레드는 코디네이터를 거친다.
+6. 병합해도 되는 상태가 되면 초안을 풀고 PR 번호를 "PR 검토와 병합 관리" 스레드에 알린다. 클라우드에서는 이렇게 푼다.
+   ```
+   gh api -X POST repos/jinw00ch01/Dacon_RobotWorldModel_ActionVideo/pulls/<번호>/ccr/ready_for_review
+   ```
+   PR 을 열 수 없는 환경이면 브랜치만 푸시하고 이름을 알린다. Ultra 에서 도는 스레드는 코디네이터를 거친다.
 
 `docs/STATUS.md` 와 `docs/EXPERIMENTS.md` 만 바꾸는 기록은 작업 하나가 끝날 때 모아서 한 번에 올린다. GPU 작업은 복제본의 커밋으로 도니 병합을 기다리지 않아도 된다.
 
