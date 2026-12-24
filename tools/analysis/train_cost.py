@@ -43,11 +43,12 @@ ENCODE_SECONDS = 0.28  # Wan2.2 autoencoder at 256x320; 288x384 took 0.38 and 48
 A100_OVER_ULTRA = 1.46 / 0.304  # the 2B model: STATUS 24 against Colab's A100 40GB (EXPERIMENTS, v4_aug)
 # Speed relative to the A100 40GB: published training and generation benchmarks; the L4 is 0.39 by its data sheet and
 # often lower because of its 72 W limit. Prices per hour: Hugging Face Jobs in dollars, Colab in compute units
-# (100 units = $9.99; Google publishes no fixed rate, so the range users reported; Colab's G4 is the RTX PRO 6000).
+# (100 units = $9.99; Google publishes no fixed rate, so the widest range of the two lists of user reports linked in
+# docs/GPU_RENTAL.md section 4; Colab's G4 is the RTX PRO 6000).
 RELATIVE_TO_A100 = {"RTX 5060 8GB": (1 / A100_OVER_ULTRA,) * 2, "L4 24GB": (0.25, 0.40), "A100 40GB": (1.0, 1.0),
                     "A100 80GB": (1.0, 1.1), "RTX PRO 6000 96GB": (1.37, 1.61), "H200 141GB": (2.3, 2.56)}
 HF_USD = {"A100 80GB": 2.50, "RTX PRO 6000 96GB": 2.75, "H200 141GB": 5.00}
-COLAB_UNITS = {"L4 24GB": (2.7, 4.8), "A100 40GB": (5.3, 15.0), "A100 80GB": (6.8, 15.0), "RTX PRO 6000 96GB": (9.0, 11.0)}
+COLAB_UNITS = {"L4 24GB": (1.5, 4.8), "A100 40GB": (5.3, 15.0), "A100 80GB": (6.8, 15.0), "RTX PRO 6000 96GB": (9.0, 11.0)}
 
 
 def gpu_attention(query, key, value, *args, **kwargs):
