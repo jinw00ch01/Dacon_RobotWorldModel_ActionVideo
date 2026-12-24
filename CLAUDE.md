@@ -19,7 +19,7 @@
 - 검증·데이터 (스레드 "제출 후보 독립 검증하기", Ultra, `.claude/roles/verifier.md`): 데이터 인덱스·분할, 독립 재계산, 생성 영상 QA, 리뷰.
 - 제출 (스레드 "DACON에 CSV 직접 제출하기"): 검증된 CSV 를 DACON 에 내고 점수를 기록한다. 다른 스레드는 제출하지 않는다.
 - PR 관리 (스레드 "PR 검토와 병합 관리", 클라우드): 모든 PR 의 검토와 테스트, `main` 병합.
-- 클라우드 GPU, Pro 360, Syncthing 은 쓰지 않는다. 학습·추론은 Ultra 의 RTX 5060 8GB 에서 한다.
+- 학습·추론은 Ultra 의 RTX 5060 8GB 에서 한다. 더 큰 모델의 학습만 Colab 유료 단위로 한다 (2026-12-25, JINWOO, `docs/GPU_RENTAL.md`). 결제와 대회 데이터의 Drive 복사는 JINWOO 가 직접 한다. 다른 클라우드 GPU, Pro 360, Syncthing 은 쓰지 않는다.
 
 같은 PC 에서 두 에이전트가 일할 때:
 - 각 에이전트는 자기 복제본 `work\agents\<lead|verifier>` 에서 코드를 고치고 커밋한다 (`scripts\new_agent_checkout.ps1 -Name <이름>` 이 만들고 `open` 데이터 정션도 건다). main 폴더 자체는 작업 실행기가 `main` 을 따라가게 깨끗하게 둔다.
