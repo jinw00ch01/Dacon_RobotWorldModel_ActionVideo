@@ -17,6 +17,7 @@ from PIL import Image
 
 from wmgen import cosmos_ac as ca
 from wmgen.actions import FEATURES_PER_STEP, action_features
+from wmgen.conventions import looks_newer, to_older
 from wmgen.offset_route import ENVELOPES, load_envelope, routed_joints
 from wmgen.video_io import NUM_FRAMES, write_mp4
 from wmscore.data import load_action_stats
@@ -91,6 +92,9 @@ def main() -> None:
                     help="keep: absolute channel as trained; auto: relative for joints outside the training "
                          "calibration envelope (wmgen.offset_route, sub5 rule); liftlo: auto plus shoulder_lift below "
                          "the envelope (submission 6 rule); rel: relative for every joint")
+    ap.add_argument("--convert-newer", action="store_true",
+                    help="first rewrite the commands of robots that count lift and elbow as LeRobot does since its hardware "
+                         "redesign (wmgen.conventions); submissions up to 7 did not")
     ap.add_argument("--null", choices=["zero", "hold"], default="zero",
                     help="action-guidance null: zero features (as trained with action dropout) or the first pose held")
     ap.add_argument("--auto-guidance", type=float, default=0.0,
@@ -125,13 +129,16 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     env_path = {"auto": ENVELOPES["sub5"], "liftlo": ENVELOPES["s6"]}.get(args.abs_mode)
     env = load_envelope(env_path) if env_path else None
-    times, routed = [], {}
+    times, routed, newer = [], {}, []
     for img_path in images:
         out = args.out / f"{img_path.stem}.mp4"
         if out.exists():
             continue
         image = np.asarray(Image.open(img_path).convert("RGB"))
         actions = np.load(args.eval_root / "actions" / f"{img_path.stem}.npy")
+        if args.convert_newer and looks_newer(actions):
+            actions = to_older(actions)
+            newer.append(img_path.stem)
         rel_joints = None
         if args.abs_mode == "rel":
             rel_joints = np.ones(actions.shape[-1], bool)
@@ -161,6 +168,7 @@ def main() -> None:
     stats = {"adapter": str(args.adapter), "adapter_step": state["step"], "steps": args.steps,
              "guidance": args.guidance, "null": args.null, "auto_guidance": args.auto_guidance, "seed": args.seed,
              "abs_mode": args.abs_mode, "envelope": str(env_path) if env_path else None, "routed": routed,
+             "convert_newer": args.convert_newer, "newer": newer,
              "navg": args.navg, "best_of": args.best_of, "select_idm": str(args.select_idm) if args.best_of > 1 else None,
              "selection_rel_mae": selection, "size": [args.height, args.width], "n": len(times),
              "sec_per_sample": float(np.mean(times)) if times else None,
