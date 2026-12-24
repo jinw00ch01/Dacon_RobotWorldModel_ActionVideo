@@ -542,7 +542,7 @@ python -m wm_ops status
 | [`docs/STATUS.md`](docs/STATUS.md) | 에이전트가 함께 쓰는 현황판. 결정, 사전 등록한 판정과 결과 |
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | 에이전트 구성, 작업 실행기, GPU 나눠 쓰기 |
 | [`docs/REMOTE.md`](docs/REMOTE.md) | 다른 노트북에서 Colab 학습을 돌릴 때의 안내 |
-| [`docs/GPU_RENTAL.md`](docs/GPU_RENTAL.md) | 클라우드 GPU 를 알아본 기록(사용하지 않음) |
+| [`docs/GPU_RENTAL.md`](docs/GPU_RENTAL.md) | 학습용 GPU 경로 비교. 모델별 메모리, 시간, 비용과 Colab 을 고른 근거 |
 | [`CLAUDE.md`](CLAUDE.md) | 사람과 에이전트가 함께 따르는 작업 규칙 |
 | [`.claude/skills/`](.claude/skills) | 후보 판정, DACON 제출, Ultra 작업, PR 병합 절차 |
 

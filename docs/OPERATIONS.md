@@ -1,6 +1,6 @@
 # 멀티 에이전트 운영 (Ultra 한 대)
 
-2026-10-05 결정: 프로젝트는 Galaxy Book6 Ultra 한 대로 진행하고, 클라우드 GPU 는 빌리지 않으며, Pro 360 과 Syncthing 은 쓰지 않는다.
+2026-10-05 결정: 프로젝트는 Galaxy Book6 Ultra 한 대로 진행하고, 클라우드 GPU 는 빌리지 않으며, Pro 360 과 Syncthing 은 쓰지 않는다. 2026-12-25 결정: 더 큰 모델의 학습만 Colab 유료 단위로 한다 (`docs/GPU_RENTAL.md`).
 
 ## 스레드 구성 (2026-12-25)
 
