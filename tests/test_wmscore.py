@@ -1,9 +1,12 @@
+import tempfile
 import unittest
+from pathlib import Path
 
+import av
 import numpy as np
 import torch
 
-from wmscore.data import letterbox
+from wmscore.data import decode_frames, letterbox
 from wmscore.features import EVAL_H, EVAL_W, framewise_cosine_distance, to_eval_frames
 from wmscore.idm import InverseDynamics
 
@@ -15,6 +18,20 @@ class WmscoreTest(unittest.TestCase):
         self.assertEqual(out.shape, (EVAL_H, EVAL_W, 3))
         self.assertEqual(out[:, :40].max(), 0)  # side bars (427 wide content, 42 px bars)
         self.assertEqual(out[:, 100:400].min(), 200)
+
+    def test_decoding_turns_codec_messages_off(self):
+        """With torchvision loaded they are on, and a decoder thread that sends one can hang the process."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            path = Path(tmp) / "a.mp4"
+            with av.open(str(path), mode="w") as out:
+                stream = out.add_stream("libx264", rate=6)
+                stream.width, stream.height, stream.pix_fmt = 64, 48, "yuv420p"
+                for t in range(8):
+                    out.mux(stream.encode(av.VideoFrame.from_ndarray(np.full((48, 64, 3), 30 * t, np.uint8), format="rgb24")))
+                out.mux(stream.encode())
+            av.logging.set_level(av.logging.ERROR)  # as torchvision.io does when it is imported
+            self.assertEqual(decode_frames(path, range(2, 5)).shape, (3, 48, 64, 3))
+            self.assertIsNone(av.logging.get_level())
 
     def test_eval_frames_shape(self):
         video = np.zeros((16, 480, 640, 3), np.uint8)
