@@ -433,6 +433,9 @@ class TrainAndGenerateTest(unittest.TestCase):
 
         def call(args: list[str], module: str = "wmgen.c3.train") -> int:
             calls.append(args)
+            if module == "wmgen.c3.probe":
+                self.assertTrue(Path(args[1]).exists())
+                return 1  # a failed look does not stop the training
             if module == "wmgen.c3.follow":
                 check, name = Path(args[args.index("--out") + 1]), Path(args[args.index("--adapter") + 1]).parent.name
                 check.mkdir(exist_ok=True)
@@ -475,11 +478,15 @@ class TrainAndGenerateTest(unittest.TestCase):
                 out, start = self.root / name / "n1", len(calls)
                 vals.update({"n1_c": 0.45, "n1_pb": 0.3})
                 val = iter([0.1])
-                with mock.patch.object(sys, "argv", ["n1", "--out", str(out), *argv[3:6], "--released"]):
+                look = ["--look", str(self.root / name / "look")] if name == "n3" else []
+                with mock.patch.object(sys, "argv", ["n1", "--out", str(out), *argv[3:6], "--released", *look]):
                     n1.main()
-                    n1.main()
+                    if not look:
+                        n1.main()
                 self.assertEqual([Path(a[a.index("--out") + 1]).name for a in calls[start:]],
-                                 ["n1_a", "n1_b", "n1_c", "n1_pb", "n1_pb_check", "n1_pb_check", "n1", "n1"])
+                                 ["n1_a", "n1_b", "n1_c", "n1_pb", "n1_pb_check", "n1_pb_check", "n1", *(["look"] if look else []), "n1"])
+                if look:
+                    self.assertEqual(calls[start + 7][:2], ["--adapter", str(out / "adapter_0000024.pt")])
                 self.assertEqual([Path(a[1]).parent.name for a in calls[start + 4 : start + 6]], ["n1_b", "n1_pb"])
                 self.assertEqual(calls[start + 5][-2:], ["--against", "n1_b"])
                 self.assertEqual(json.loads((out.parent / "n1_choice.json").read_text(encoding="utf-8"))["input"],

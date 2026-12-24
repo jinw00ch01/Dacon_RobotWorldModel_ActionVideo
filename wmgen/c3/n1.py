@@ -5,9 +5,11 @@ the next lower setting (or drops the action format of --released first). Resumab
 
 With --released (STATUS 28) the chosen learning rates get one more short run, whose actions enter in the format that the
 release knows from its own robots. Both runs then predict clips from episodes that neither has seen (wmgen.c3.follow), and
-the winner is continued.
+the winner is continued. With --look the 64 small holdout clips are generated and scored at 16,000 clips (wmgen.c3.probe,
+STATUS 34). Nothing about the candidate follows from them, and the training goes on whatever they show.
 
-python -m wmgen.c3.n1 --out C:/Dacon/WM_Shared/c3/runs/n1 --save-latents C:/Dacon/WM_Shared/c3/latents_256x320 --released
+python -m wmgen.c3.n1 --out C:/Dacon/WM_Shared/c3/runs/n1 --save-latents C:/Dacon/WM_Shared/c3/latents_256x320 --released \
+    --look C:/Dacon/WM_Shared/c3/probe/n1_16k
 """
 from __future__ import annotations
 
@@ -82,6 +84,7 @@ def main() -> None:
     ap.add_argument("--size", nargs=2, default=["256", "320"], metavar=("H", "W"))
     ap.add_argument("--save-latents", type=Path, default=None)
     ap.add_argument("--released", action="store_true", help="also try the action format that the release knows")
+    ap.add_argument("--look", type=Path, default=None, help="folder for an early look at the videos after the check")
     args = ap.parse_args()
     size = ["--size", *args.size]
     keep = [] if args.save_latents is None else ["--save-latents", str(args.save_latents)]
@@ -139,6 +142,9 @@ def main() -> None:
             choice["chosen"] = list(ARMS)[list(ARMS).index(chosen) - 1]
         note.write_text(json.dumps(choice, indent=1), encoding="utf-8")
         print(json.dumps(choice["steps"][-1]), flush=True)
+    if args.look is not None:
+        code = call(["--adapter", str(args.out / f"adapter_{CHECK:07d}.pt"), "--out", str(args.look)], "wmgen.c3.probe")
+        print(f"early look in {args.look} (code {code})", flush=True)
     print(f"continuing {chosen} to {TOTAL} clips", flush=True)
     if not train(args.out, TOTAL, [*size, *ARMS[chosen], *given, "--final-clips", str(FINAL), *keep]):
         raise SystemExit("the long run diverged")
