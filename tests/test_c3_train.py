@@ -386,7 +386,7 @@ class TrainAndGenerateTest(unittest.TestCase):
                                  n1.RELEASED if name == "n3" else [])
                 state = train.torch.load(out / "adapter_0000032.pt", weights_only=False)["args"]
                 self.assertEqual([state[k] for k in ("action_input", "view", "pose_dropout", "fix_mirrored")],
-                                 [n1.RELEASED[1], "ego_view", 0.25, True] if name == "n3" else ["joints", "third_person_view", 0.0, False])
+                                 [n1.RELEASED[1], "ego_view", 0.0, True] if name == "n3" else ["joints", "third_person_view", 0.0, False])
 
             # the new input wins the short comparison but does not improve by the second number: back to the run it replaced (n5)
             out, start = self.root / "n5" / "n1", len(calls)

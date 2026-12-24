@@ -27,7 +27,7 @@ ARMS = {  # in the order of their learning rates; the warmup is 400 clips in eac
     "b": ["--accum", "1", "--lr", "2e-4", "--small-lr", "5e-5", "--action-lr", "6e-4", "--ema", "0.9995", "--warmup", "100"],
     "c": ["--accum", "1", "--lr", "4e-4", "--small-lr", "5e-5", "--action-lr", "1.2e-3", "--ema", "0.9995", "--warmup", "100"],
 }
-RELEASED = ["--action-input", "pose:bridge_orig_lerobot:scaled:-90", "--view", "ego_view", "--pose-dropout", "0.25", "--fix-mirrored"]
+RELEASED = ["--action-input", "pose:bridge_orig_lerobot:scaled:-90", "--view", "ego_view", "--fix-mirrored"]
 COMPARED = (800, 1_600)  # the arms stop at the second number and are compared on the clips in between
 CHECK, TOTAL, FINAL = 16_000, 64_000, 16_000
 
