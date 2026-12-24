@@ -191,8 +191,9 @@ class TrainAndGenerateTest(unittest.TestCase):
             broken.mkdir()
             (broken / "log.jsonl").write_text(json.dumps(row), encoding="utf-8")
             self.assertFalse(n1.train(broken, 16, []))
-            with mock.patch.object(n1, "call", lambda args: 1), self.assertRaises(SystemExit):
-                n1.train(out.parent / "n3_a", 16, [])
+            for code in (1, 0):  # 0: a STOP file ended it early
+                with mock.patch.object(n1, "call", lambda args, code=code: code), self.assertRaises(SystemExit):
+                    n1.train(out.parent / "n3_a", 16, [])
 
     def test_n1_rule(self):
         """b replaces a only if both the paired training error and the validation error are clearly lower."""

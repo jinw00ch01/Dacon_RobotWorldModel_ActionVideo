@@ -39,12 +39,13 @@ def last_row(folder: Path) -> dict:
 
 
 def train(folder: Path, samples: int, flags: list[str]) -> bool:
-    """False if the run diverged. Any other failure stops the job, which can then be started again."""
+    """False if the run diverged. Any other early end, also one by a STOP file, stops the job; it can be started again."""
+    finished = lambda row: bool(row.get("done")) and row["clip"] >= samples
     row = last_row(folder)
-    if not (row.get("done") and row["clip"] >= samples or row.get("failed")):
+    if not (finished(row) or row.get("failed")):
         code, row = call(["--out", str(folder), "--samples", str(samples), *COMMON, *flags]), last_row(folder)
-        if code and not row.get("failed"):
-            raise SystemExit(f"{folder.name} stopped with code {code}")
+        if not (finished(row) or row.get("failed")):
+            raise SystemExit(f"{folder.name} ended before clip {samples} (code {code})")
     return not row.get("failed")
 
 

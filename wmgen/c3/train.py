@@ -508,13 +508,14 @@ def main() -> None:
             break
         if crossed(args.milestone) or time.time() - saved > args.save_minutes * 60:
             t = time.time()
+            latents.flush()  # a restart continues from this checkpoint, so nothing before it may be missing
             run.save(step, seen, milestone=crossed(args.milestone))
             saved = time.time()
             mark += saved - t
         fetch = time.time()
+    latents.flush()
     run.save(step, before, milestone=True)
     log_clips(rows)
-    latents.flush()
     mirror.wait()
     log({"done": before >= min(args.samples, len(data)) - args.batch * args.accum, "step": step, "clip": before,
          "hours": round((time.time() - start) / 3600, 2)})
