@@ -5,7 +5,8 @@
 #
 # 1. Trial-merges it into the base in a throwaway worktree, so your checkout and the remote stay untouched.
 # 2. Runs the unit tests on the base and on the merged tree at the same time and compares the failures.
-# 3. Lists files that must never be committed and added lines to read against the competition rules.
+# 3. Lists files that must never be committed, in any commit of the branch because a merge keeps them all, and added
+#    lines to read against the competition rules.
 #
 # Exit code: 0 nothing blocks the merge, 1 new test failures or forbidden files, 2 usage or setup error or a PR from a
 # fork (its code is not run), 3 merge conflict.
@@ -15,6 +16,7 @@
 # from the rounded values in docs/DATA_ANALYSIS.md, `taskkill` is emulated, and the test that asserts Windows process
 # flags runs with os.name patched. Tests that need the holdout videos on the Ultra are skipped.
 set -uo pipefail
+git() { command git -c core.quotepath=off "$@"; }  # Korean file names unquoted, so that the patterns below match them
 
 REF=${1:-}; BASE=${2:-main}
 [ -n "$REF" ] || { sed -n '2,4p' "$0"; exit 2; }
@@ -57,20 +59,51 @@ git diff --stat "$MB" "$HEAD_SHA" | tail -n 25
 # --- files and lines -------------------------------------------------------------------------------------------------
 BLOCK=0
 MERGED_SHA=$(git -C "$TMP/merged" rev-parse HEAD)
-ADDED=$(git diff --name-only --diff-filter=AMR "$BASE_SHA" "$MERGED_SHA")
-FORBIDDEN=$(grep -iE '(^|/)open/|\.(zip|7z|tar|t?gz|mp4|avi|mov|mkv|ckpt|safetensors|pt|pth|bin|onnx|parquet|npy|npz|h5)$|submission[^/]*\.csv$|(^|/)(Rule4Competition|Overview|Evaluation|Dataset Description)\.md$|(^|/)\.env' <<<"$ADDED")
-BIG=$(while read -r f; do [ -n "$f" ] && s=$(stat -c %s "$TMP/merged/$f" 2>/dev/null) && [ "$s" -gt 1000000 ] && echo "$f ($s bytes)"; done <<<"$ADDED")
-git diff -U0 "$BASE_SHA" "$MERGED_SHA" | awk '/^\+\+\+ b\//{f=substr($0,7)} /^\+[^+]/{print f": "substr($0,2,220)}' >"$TMP/added"
-SECRETS=$(grep -E '\b(hf_[A-Za-z0-9]{25,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{30,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})|-----BEGIN [A-Z ]*PRIVATE KEY' "$TMP/added" | cut -c1-120)
-[ -n "$FORBIDDEN" ] && { BLOCK=1; echo "FORBIDDEN files (data, weights, videos, submissions):"; sed 's/^/  /' <<<"$FORBIDDEN"; }
-[ -n "$SECRETS" ] && { BLOCK=1; echo "FORBIDDEN possible secrets:"; sed 's/^/  /' <<<"$SECRETS"; }
-[ -n "$BIG" ] && { echo "REVIEW files over 1 MB:"; sed 's/^/  /' <<<"$BIG"; }
-IMAGES=$(grep -iE '\.(jpe?g|png|gif|webp)$' <<<"$ADDED")
-[ -n "$IMAGES" ] && { echo "REVIEW images (holdout scenes only, never eval scenes):"; sed 's/^/  /' <<<"$IMAGES"; }
-RULES=$(grep -E 'submission_kit|action_extractor|data[/\\]+eval|reset --hard|push (-f|--force)' "$TMP/added")
-[ -n "$RULES" ] && { echo "REVIEW lines on the kit, eval inputs or history rewriting (rules 3, 4, 7):"; sed 's/^/  /' <<<"$RULES"; }
-QUOTED=$(grep -iE "(token|password|secret|api_?key)[\"']?\s*[:=]\s*[\"'][^\"' ]{8,}[\"']" "$TMP/added")
-[ -n "$QUOTED" ] && { echo "REVIEW quoted values that look like credentials:"; sed 's/^/  /' <<<"$QUOTED"; }
+OPTS=(--no-renames --diff-filter=ACMT)
+# Every file version the merge brings into main's history, also one that a later commit deletes: "<blob> <bytes> <path>".
+BLOBS=$(git rev-list --objects "$HEAD_SHA" "^$BASE_SHA" | git cat-file --batch-check='%(objecttype) %(objectname) %(objectsize) %(rest)' | sed -n 's/^blob //p')
+PATHS=$(cut -d' ' -f3- <<<"$BLOBS" | sort -u)
+# Added lines of a diff as "file: text". They stay whole: a paragraph of STATUS.md runs to thousands of characters.
+added() { awk '/^\+\+\+ b\//{f = substr($0, 7); sub(/\t$/, "", f); next} /^\+/{print f": "substr($0, 2)}'; }
+git diff -U0 "${OPTS[@]}" "$BASE_SHA" "$MERGED_SHA" | added >"$TMP/added"
+{ cat "$TMP/added"; git log -p -U0 "${OPTS[@]}" --format= "$HEAD_SHA" "^$BASE_SHA" | added; } | sort -u >"$TMP/added_ever"
+# lines <pattern> [grep options]: every match in the added lines on stdin, with a little context.
+lines() {
+  local LC_ALL=C.UTF-8
+  export LC_ALL
+  grep -aE "${@:2}" -e "$1" | while IFS= read -r line; do
+    grep -aoE "${@:2}" -e ".{0,60}($1).{0,80}" <<<"${line#*: }" | while IFS= read -r match; do echo "${line%%: *}: $match"; done
+  done
+}
+report() {  # <title> <findings, one per line>
+  [ -n "$2" ] || return 0
+  echo "$1:"
+  while IFS= read -r x; do
+    [ -z "$x" ] || [ -e "$TMP/merged/${x%%: *}" ] || x="$x (deleted again, but the merge would keep it in main's history)"
+    echo "  $x"
+  done <<<"$2"
+}
+IMAGE='\.(jpe?g|png|gif|webp)$'
+FORBIDDEN=$(grep -iE '(^|/)open/|\.(zip|7z|tar|t?gz|mp4|avi|mov|mkv|ckpt|safetensors|pt|pth|bin|onnx|parquet|npy|npz|h5)$|submission[^/]*\.csv$|(^|/)(Rule4Competition|Overview|Evaluation|Dataset Description)\.md$|(^|/)\.env' <<<"$PATHS")
+# A submission or an answer table keeps its columns, whatever the file is called.
+TABLES=$(while read -r blob _ path; do
+  grep -qaE '^[^[:alnum:]]*sample_id[^[:alnum:]_]+feature_component' < <(git cat-file blob "$blob" 2>/dev/null | head -c 300) && echo "$path"
+done <<<"$BLOBS" | sort -u)
+SECRETS=$(lines '\b(hf_[A-Za-z0-9]{25,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-[A-Za-z0-9_-]{30,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})|-----BEGIN [A-Z ]*PRIVATE KEY' <"$TMP/added_ever" |
+  sed -E 's/([A-Za-z0-9_-]{8})[A-Za-z0-9_-]{12,}/\1***/g')
+[ -n "$FORBIDDEN$TABLES$SECRETS" ] && BLOCK=1
+report "FORBIDDEN files (data, weights, videos, submissions)" "$FORBIDDEN"
+report "FORBIDDEN submission or answer tables" "$TABLES"
+report "FORBIDDEN possible secrets, in any commit of the branch" "$SECRETS"
+report "REVIEW files over 1 MB" "$(awk '$2 > 1000000 {b = $2; sub(/^[^ ]+ [^ ]+ /, ""); print $0": "b" bytes"}' <<<"$BLOBS")"
+report "REVIEW binary files" "$(git log --numstat "${OPTS[@]}" --format= "$HEAD_SHA" "^$BASE_SHA" | awk -F'\t' '$1 == "-" {print $3}' | grep -viE "$IMAGE" | sort -u)"
+report "REVIEW images (holdout scenes only, never eval scenes)" "$(grep -iE "$IMAGE" <<<"$PATHS")"
+report "REVIEW lines on the kit, eval inputs or history rewriting (rules 3, 4, 7)" \
+  "$(lines 'submission_kit|action_extractor|data[/\\]+eval|reset --hard|push (-f|--force)' <"$TMP/added")"
+report "REVIEW outside sources (never outside data or evaluation answers; code and weights need an allowed licence)" \
+  "$(sed 's#github\.com/jinw00ch01/##gI' "$TMP/added" | lines '(github|githubusercontent|huggingface|hf|kaggle|drive\.google|dropbox|zenodo)\.(com|co|org)/|git\+https|load_dataset|snapshot_download|hf_hub_download|torch\.hub' -i)"
+report "REVIEW quoted values that look like credentials" \
+  "$(lines "(token|password|secret|api_?key)[\"']?\s*[:=]\s*[\"'][^\"' ]{8,}[\"']" -i <"$TMP/added")"
 [ "$BLOCK" = 0 ] && echo "files: no data, weights, videos or known secret formats"
 
 CHANGED=$(git diff --name-only --no-renames "$BASE_SHA" "$MERGED_SHA")
