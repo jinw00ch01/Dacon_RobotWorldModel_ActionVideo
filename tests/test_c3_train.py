@@ -160,22 +160,32 @@ class TrainAndGenerateTest(unittest.TestCase):
 
     def test_a_session_ends_with_falling_learning_rates(self):
         """The end is fixed once, when the time left is that of the final clips."""
-        end = lambda seconds, seen=1_000, last=400_000: train.session_end(seen, last, seconds, 0.5, 16_000, 8)
+        end = lambda seconds, seen=1_000, last=400_000, paces=(0.5,) * 5: train.session_end(seen, last, seconds, list(paces), 16_000, 8)
         self.assertEqual(end(36_000), 400_000)  # ten hours: too early to say
         self.assertEqual(end(8_400), 1_000 + 15_960)  # 16,800 clips of time, a twentieth to spare
         self.assertEqual(end(8_401, seen=1_004), 16_960)  # whole optimizer steps
         self.assertEqual(end(8_400, last=10_000), 10_000)  # the run ends before the session
         self.assertEqual(end(0), 1_000)
+        self.assertEqual(end(8_400, paces=[0.5] * 4), 400_000)  # the speed is not known yet
+        self.assertEqual(end(36_000, paces=[9.0, 0.5, 0.5, 0.5, 0.5]), 400_000)  # the first line holds the start of the loader
+        self.assertEqual(end(36_000, paces=[0.5] * 9 + [9.0]), 400_000)  # one pause of an hour
+        self.assertEqual(end(36_000, paces=[0.5] * 9 + [2.5] * 5), 1_000 + 13_680)  # a GPU that stays slow
         with self.assertRaisesRegex(SystemExit, "needs --final-clips and --max-hours"):
             self.train(self.root / "run", 40, "--finish-in-session", "--final-clips", "8")
-        asked = []
+        asked, one_session = [], ("--finish-in-session", "--final-clips", "16", "--max-hours", "1")
         with mock.patch.object(train, "session_end", lambda seen, last, *a: asked.append((seen, last, *a[2:])) or 12):
-            log = self.train(self.root / "run", 40, "--finish-in-session", "--final-clips", "16", "--max-hours", "1")
+            (self.root / "run").mkdir()
+            (self.root / "run" / "STOP").touch()  # cut after the first step
+            self.assertEqual(self.train(self.root / "run", 40, *one_session)[-1]["clip"], 4)
+            (self.root / "run" / "STOP").unlink()
+            log = self.train(self.root / "run", 40, *one_session)  # goes on to the same end
         self.assertEqual(asked, [(4, 40, 16, 4)])  # once
         self.assertEqual([r["ends_at"] for r in log if "ends_at" in r], [12])
         self.assertEqual([r["lr_scale"] for r in log if "lr_scale" in r], [1.0, 0.325])  # 4 of 16 clips left after the second step
         self.assertEqual((log[-1]["done"], log[-1]["clip"]), (True, 12))
         self.assertTrue((self.root / "run" / "adapter_0000012.pt").exists())
+        with self.assertRaisesRegex(SystemExit, "has ended as planned at clip 12"):  # the notebook was started once more
+            self.train(self.root / "run", 40, *one_session)
 
     def test_a_reader_of_the_old_file_does_not_stop_the_training(self):
         path, tries = self.root / "state.pt", []

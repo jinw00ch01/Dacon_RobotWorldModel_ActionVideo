@@ -440,12 +440,22 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
-def session_end(seen: int, end: int, seconds: float, pace: float, final_clips: int, unit: int) -> int:
+def session_end(seen: int, end: int, seconds: float, paces: list[float], final_clips: int, unit: int) -> int:
     """Where a run that has `seconds` left should end so that its last clips still see the falling learning rates. The place is
     fixed once, when the time left is that of the final clips, with a twentieth to spare: a repetition of the run only needs
-    this number. Until then `end` comes back as it is."""
-    reach = seen + 0.95 * max(seconds, 0) / pace
+    this number. Until then `end` comes back as it is. paces: seconds per clip in the log lines of this session. The median of
+    the last nine counts and nothing is fixed before the fifth, because the first line holds the start of the loader, and one
+    pause of a few minutes must not end the run hours early."""
+    if len(paces) < 5:
+        return end
+    reach = seen + 0.95 * max(seconds, 0) / float(np.median(paces[-9:]))
     return max(seen, int(reach) // unit * unit) if reach < end and reach - seen <= final_clips else end
+
+
+def planned_end(log: Path) -> int | None:
+    """The end that --finish-in-session has fixed for a run, from its log. A session that is cut on the way there goes on to it."""
+    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+    return next((r["ends_at"] for r in reversed(rows) if "ends_at" in r), None)
 
 
 def main() -> None:
@@ -509,10 +519,13 @@ def main() -> None:
     params = [p for _, p in named]
     ema = Ema(named, args.ema, *((1, device) if store == "resident" else (10, "cpu")))
     run = Run(args.out, mirror, ema, opt, args)
-    step, seen = 0, args.first_sample
+    step, seen, planned = 0, args.first_sample, None
     if (args.out / "resume.pt").exists():
         step, seen = run.restore()
         print(f"resumed at step {step}, clip {seen}", flush=True)
+        planned = planned_end(args.out / "log.jsonl") if args.finish_in_session else None
+        if planned is not None and seen >= planned:  # started once more by mistake: the learning rates would go up again
+            raise SystemExit(f"this run has ended as planned at clip {planned}")
     tokens = 5 * (height // 32) * (width // 32) + tw.ACTION_STEPS
     keep = args.keep if args.keep >= 0 else auto_keep(model, args.batch, tokens, args.reserve_gib)
     log({"gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu", "store": store, "keep": keep,
@@ -535,7 +548,7 @@ def main() -> None:
     backwards = turned_robots(plan) if args.fix_mirrored else None
     start = saved = mark = time.time()
     mark_seen, waited, losses, bins, joint_losses, motion_losses, rows = seen, 0.0, [], {}, [], [], []
-    before, end = seen, args.samples  # clips seen at the last optimizer step, and where the run is to end
+    before, end, paces = seen, planned or args.samples, []  # clips seen at the last optimizer step, where the run is to end, its speed
     fetch = time.time()
     for micro, (frames, actions, clips) in enumerate(loader, 1):
         waited += time.time() - fetch
@@ -621,8 +634,9 @@ def main() -> None:
                  "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device.type == "cuda" else 0})
             log_clips(rows)
             losses, bins, waited, mark, mark_seen, joint_losses, motion_losses, rows = [], {}, 0.0, time.time(), seen, [], [], []
+            paces.append(pace)
             if args.finish_in_session and end == args.samples:
-                end = session_end(seen, end, left, pace, args.final_clips, args.batch * args.accum)
+                end = session_end(seen, end, left, paces, args.final_clips, args.batch * args.accum)
                 if end < args.samples:
                     log({"ends_at": end, "clip": seen, "final_clips": args.final_clips})
         crossed = lambda every, was=before: bool(every) and seen // every > was // every
