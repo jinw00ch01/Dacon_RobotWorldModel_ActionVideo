@@ -5,12 +5,12 @@ sampler towards videos that carry the commanded motion (classifier guidance, wmg
 finished latents chooses among several samples, and as a frozen judge it can add a motion loss to training.
 
 Targets are relative, (a_t - a_0) / std, so a robot's joint zero does not matter. Latent frame 0 is the given image and
-stays clean; latent frame k >= 1 covers video frames 4k-3..4k, i.e. actions 4k-4..4k-1. Datasets of a fifth of the users
-are held out while a design is being judged (--holdout-users 0.2): the reader has to work on robots and cameras it has
-not seen.
+stays clean; latent frame k >= 1 covers video frames 4k-3..4k, i.e. actions 4k-4..4k-1. The reader has to work on robots
+and cameras it has not seen, so it is validated on the holdout datasets (--val-latents, never used for training) or, while
+a design is being judged, on a fifth of the users that are left out of its training.
 
 python -m wmgen.c3.reader --latents C:/Dacon/WM_Shared/c3/latents_256x320 --plan C:/Dacon/WM_Shared/c3/runs/n1/plan.npz \
-    --out C:/Dacon/WM_Shared/c3/reader/reader_v1.pt
+    --val-latents C:/Dacon/WM_Shared/c3/latents_holdout_256x320.pt --out C:/Dacon/WM_Shared/c3/reader/reader_v1.pt
 """
 from __future__ import annotations
 
@@ -140,34 +140,68 @@ def load(path: Path, device) -> Reader:
     return reader.to(device).eval().requires_grad_(False)
 
 
+def clip_names(path: Path, shard: dict, plan: dict | None) -> list[str]:
+    """user/dataset of every clip of a file. Three layouts: one file per dataset (wmgen.latent_cache), the files of
+    --save-latents, whose clips are positions in the training plan, and files that carry the names (wmgen.c3.encode)."""
+    if "names" in shard:
+        return list(shard["names"])
+    if "clip" in shard:
+        return [str(n) for n in plan["names"][plan["dataset"][shard["clip"].numpy()]]]
+    return [path.stem.replace("__", "/", 1)] * len(shard["actions"])
+
+
 class Shards:
-    """Cached latents of training clips, memory-mapped. Two layouts: one file per dataset (wmgen.latent_cache) and the
-    files of --save-latents, whose clips are positions in the training plan."""
+    """Cached latents of training clips.
 
-    def __init__(self, folders: list[Path], plan: Path | None):
+    keep = 0 holds all of them in RAM. Otherwise a pool of `keep` clips is held and `renew` of them are exchanged at every
+    call of draw(), all from one file: for a run beside another job that needs the RAM. Files are mapped only while they
+    are being copied from: Windows counts a mapped file as memory in use.
+    """
+
+    def __init__(self, folders: list[Path], plan: Path | None = None, keep: int = 0, renew: int = 16,
+                 use=lambda names, clips: np.ones(len(names), bool), seed: int = 0):
         plan = dict(np.load(plan)) if plan is not None else None
-        self.files, self.rows, names, seen = [], [], [], set()
-        for path in [p for f in folders for p in sorted(Path(f).glob("*.pt"))]:
-            s = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
-            k = len(self.files)
-            self.files.append(s)
-            for i in range(len(s["actions"])):
-                if "clip" in s:
-                    c = int(s["clip"][i])
-                    if c in seen:  # written twice by a run that was stopped and resumed
-                        continue
-                    seen.add(c)
-                    name = str(plan["names"][plan["dataset"][c]])
-                else:
-                    name = path.stem.replace("__", "/", 1)
-                self.rows.append((k, i))
-                names.append(name)
-        self.rows, self.names = np.array(self.rows), np.array(names)
+        self.keep, self.renew, self.rng = keep, renew, np.random.default_rng(seed)
+        self.rows, self.names, parts, seen = [], [], [], set()  # rows: file and position of every usable clip
+        self.paths = [p for f in folders for p in ([Path(f)] if Path(f).is_file() else sorted(Path(f).glob("*.pt")))]
+        for k, path in enumerate(self.paths):
+            shard = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+            clips = shard["clip"].tolist() if "clip" in shard else [-1] * len(shard["actions"])
+            names = np.array(clip_names(path, shard, plan))
+            good = use(names, np.array(clips))
+            for i, c in enumerate(clips):  # a run that was stopped and resumed may have written a clip twice
+                good[i] &= c < 0 or c not in seen
+            seen.update(c for c in clips if c >= 0)
+            pick = np.flatnonzero(good)
+            self.rows += [(k, i) for i in pick]
+            self.names += names[pick].tolist()
+            if not keep and len(pick):
+                parts.append((shard["latents"][pick].clone(), shard["actions"][pick].float().clone()))
+            del shard
+        self.rows, self.names = np.array(self.rows), np.array(self.names)
+        if keep:
+            chosen = self.rng.permutation(len(self.rows))[:keep]
+            parts = [self.copy(k, self.rows[chosen][self.rows[chosen][:, 0] == k][:, 1]) for k in np.unique(self.rows[chosen][:, 0])]
+            sizes = np.bincount(self.rows[:, 0], minlength=len(self.paths))
+            self.share = sizes / sizes.sum()
+        self.latents, self.actions = (torch.cat(t) for t in zip(*parts))
 
-    def fetch(self, rows: np.ndarray, device) -> tuple[torch.Tensor, torch.Tensor]:
-        lat = torch.stack([self.files[k]["latents"][i] for k, i in self.rows[rows]]).float()
-        act = torch.stack([self.files[k]["actions"][i] for k, i in self.rows[rows]]).float()
-        return lat.to(device), act.to(device)
+    def copy(self, k: int, rows: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+        shard = torch.load(self.paths[k], map_location="cpu", mmap=True, weights_only=True)
+        return shard["latents"][rows].clone(), shard["actions"][rows].float().clone()
+
+    def draw(self, count: int, device) -> tuple[torch.Tensor, torch.Tensor]:
+        """A random batch; with a pool, some of its clips are exchanged first."""
+        if self.keep:
+            k = self.rng.choice(len(self.paths), p=self.share)
+            mine = self.rows[self.rows[:, 0] == k][:, 1]
+            lat, act = self.copy(k, np.sort(self.rng.choice(mine, size=min(self.renew, len(mine), len(self.latents)), replace=False)))
+            at = self.rng.choice(len(self.latents), size=len(lat), replace=False)
+            self.latents[at], self.actions[at] = lat, act
+        return self.fetch(self.rng.integers(len(self.latents), size=count), device)
+
+    def fetch(self, at: np.ndarray, device) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.latents[at].to(device).float(), self.actions[at].to(device)
 
 
 def noised(x0: torch.Tensor, sigma: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
@@ -198,6 +232,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--latents", type=Path, nargs="+", required=True)
     ap.add_argument("--plan", type=Path, default=None, help="plan.npz of the run that saved the latents")
+    ap.add_argument("--clips", type=int, nargs=2, default=None, metavar=("FIRST", "LAST"), help="use only these plan positions")
+    ap.add_argument("--val-latents", type=Path, default=None, help="clips to validate on (wmgen.c3.encode) instead of held-out users")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--steps", type=int, default=10_000)
     ap.add_argument("--minutes", type=float, default=0, help="end the schedule after this long instead of after --steps")
@@ -211,8 +247,8 @@ def main() -> None:
     ap.add_argument("--shift", type=float, default=3.0)
     ap.add_argument("--clean", type=float, default=0.2, help="share of nearly clean clips")
     ap.add_argument("--move", type=int, default=2, help="largest random shift of a clip in latent cells")
-    ap.add_argument("--holdout-users", type=float, default=0.0, help="share of the users whose clips only validate")
-    ap.add_argument("--limit", type=int, default=0, help="use only this many clips")
+    ap.add_argument("--holdout-users", type=float, default=0.2, help="share of the users whose clips only validate")
+    ap.add_argument("--pool", type=int, default=0, help="clips held in RAM at a time (0: all)")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--val-clips", type=int, default=512)
     ap.add_argument("--log-every", type=int, default=500)
@@ -225,25 +261,21 @@ def main() -> None:
         torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
-    data = Shards(args.latents, args.plan)
-    rng = np.random.default_rng(args.seed)
-    users = np.array([n.split("/")[0] for n in data.names])
-    if args.holdout_users:
-        every = np.unique(users)
-        held = np.random.default_rng(7).permutation(every)[: max(1, round(args.holdout_users * len(every)))]
-        is_val = np.isin(users, held)
+    inside = lambda clips: np.ones(len(clips), bool) if args.clips is None else (clips >= args.clips[0]) & (clips < args.clips[1])
+    if args.val_latents is not None:
+        val = Shards([args.val_latents])
+        data = Shards(args.latents, args.plan, args.pool, use=lambda names, clips: inside(clips), seed=args.seed)
     else:
-        is_val = np.arange(len(users)) % 50 == 0
-    train, val = np.flatnonzero(~is_val), np.flatnonzero(is_val)
-    if args.limit:
-        train = rng.permutation(train)[: args.limit]
-    val = np.random.default_rng(1).permutation(val)[: args.val_clips]
+        every = np.unique([n.split("/")[0] for n in Shards(args.latents, args.plan, keep=1).names])
+        held = np.random.default_rng(7).permutation(every)[: max(1, round(args.holdout_users * len(every)))]
+        mine = lambda names: np.isin([n.split("/")[0] for n in names], held)
+        val = Shards(args.latents, args.plan, args.val_clips, use=lambda names, clips: mine(names), seed=1)
+        data = Shards(args.latents, args.plan, args.pool, use=lambda names, clips: ~mine(names) & inside(clips), seed=args.seed)
     _, std = load_action_stats()
     std_t = torch.from_numpy(std).float().to(device)
-    lat, _ = data.fetch(train[:1], "cpu")
-    c, h = lat.shape[1], lat.shape[3]
+    c, h, w = val.latents.shape[1], *val.latents.shape[3:]
     patch = 2 if h > 20 else 1
-    grid = tuple(math.ceil(math.ceil(n / patch / 2) / 2) for n in lat.shape[3:])
+    grid = tuple(math.ceil(math.ceil(n / patch / 2) / 2) for n in (h, w))
     model = Reader(c, patch, args.width, args.dim, args.blocks, args.layers, grid).to(device)
     ema = copy.deepcopy(model).requires_grad_(False)
     decay = [p for p in model.parameters() if p.ndim > 1]
@@ -252,15 +284,16 @@ def main() -> None:
                             betas=(0.9, 0.98), fused=device.type == "cuda")
     gen = torch.Generator(device).manual_seed(args.seed)
     amp = torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
-    print(json.dumps({"train": len(train), "val": len(val), "val_datasets": len(np.unique(data.names[val])),
-                      "params_m": round(sum(p.numel() for p in model.parameters()) / 1e6, 2), "latents": list(lat.shape[1:])}), flush=True)
+    print(json.dumps({"train": len(data.rows), "datasets": len(np.unique(data.names)), "in_ram": len(data.latents),
+                      "val": len(val.latents), "val_datasets": len(np.unique(val.names)),
+                      "params_m": round(sum(p.numel() for p in model.parameters()) / 1e6, 2), "latents": [c, 5, h, w]}), flush=True)
 
     @torch.no_grad()
     def validate(net: Reader) -> dict:
         out: dict[str, list] = {f"{s:g}": [] for s in VAL_SIGMAS} | {"still": []}
         vgen = torch.Generator(device).manual_seed(99)
-        for rows in np.array_split(val, max(1, len(val) // args.batch)):
-            x0, act = data.fetch(rows, device)
+        for rows in np.array_split(np.arange(len(val.latents)), max(1, len(val.latents) // args.batch)):
+            x0, act = val.fetch(rows, device)
             want = relative_z(act, std_t)
             out["still"].append(want[:, 1:].abs().mean(dim=(1, 2)).cpu())
             for s in VAL_SIGMAS:
@@ -279,7 +312,7 @@ def main() -> None:
         lr = args.lr * min(1, (step + 1) / 200) * (0.5 * (1 + math.cos(math.pi * done)) * 0.98 + 0.02)
         for group in opt.param_groups:
             group["lr"] = lr
-        x0, act = data.fetch(train[rng.integers(len(train), size=args.batch)], device)
+        x0, act = data.draw(args.batch, device)
         if args.move:
             x0 = moved(x0, args.move, gen)
         sigma = draw_sigma(len(x0), args.shift, args.clean, gen, device)

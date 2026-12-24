@@ -28,7 +28,7 @@ from wmgen.c3 import weights as wt
 from wmgen.c3.train import load_trainable
 from wmgen.offset_route import ENVELOPES, load_envelope, routed_joints
 from wmgen.video_io import NUM_FRAMES, write_mp4
-from wmscore.data import load_action_stats
+from wmscore import data as wdata
 
 LATENT_FRAMES = 1 + (cl.CLIP - 1) // tw.TEMPORAL
 
@@ -149,7 +149,7 @@ def main() -> None:
     vae = wt.Vae(snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32)
     env = load_envelope(ENVELOPES["sub5"]) if args.abs_mode == "auto" else None
     steer = Steer(rd.load(args.reader, device), args.reader_weight, args.reader_limit, *args.reader_range) if args.reader else None
-    _, std = load_action_stats()
+    std = torch.from_numpy(wdata.load_action_stats()[1]).float()
     paths = sorted((args.eval_root / "images").glob("*.png"))[: args.limit or None]
     todo = [p for p in paths if not (args.out / f"{p.stem}.mp4").exists()]
     routed, t0 = {}, time.time()
@@ -167,7 +167,7 @@ def main() -> None:
                 if rel.any():
                     routed[p.stem] = [int(j) for j in np.flatnonzero(rel)]
             feats.append(action_features(actions, rel))
-            want.append(rd.relative_z(torch.from_numpy(actions)[None].float(), torch.from_numpy(std).float())[0])
+            want.append(rd.relative_z(torch.from_numpy(actions)[None].float(), std)[0])
         videos = generate(model, vae, images, torch.stack(feats), height, width, args.steps, shift, args.guidance, args.seed,
                           steer, torch.stack(want), args.samples, notes)
         for p, frames in zip(chunk, videos):

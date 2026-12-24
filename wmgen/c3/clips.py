@@ -85,10 +85,12 @@ def resize_clip(frames: np.ndarray, height: int, width: int) -> np.ndarray:
 
 
 class PlannedClips(Dataset):
-    """Item i of the plan: uint8 frames (17, H, W, 3), raw actions (16, 6), i."""
+    """Item i of the plan: uint8 frames (17, H, W, 3), raw actions (16, 6), i. The frames of `without_video` clips, whose
+    latents exist already, are not read: they come back empty."""
 
     def __init__(self, plan: dict, train_root: Path, height: int, width: int):
         self.plan, self.root, self.height, self.width = plan, Path(train_root).resolve(), height, width
+        self.without_video: set[int] = set()
 
     def __len__(self) -> int:
         return len(self.plan["start"])
@@ -96,9 +98,11 @@ class PlannedClips(Dataset):
     def __getitem__(self, i: int):
         cv2.setNumThreads(0)
         e, s = int(self.plan["episode"][i]), int(self.plan["start"][i])
+        actions = torch.from_numpy(wdata.read_actions(self.root / str(self.plan["parquet"][e]))[s : s + STEPS].astype(np.float32))
+        if i in self.without_video:
+            return torch.empty(0, dtype=torch.uint8), actions, i
         frames = wdata.decode_frames(self.root / str(self.plan["video"][e]), range(s, s + CLIP))
-        actions = wdata.read_actions(self.root / str(self.plan["parquet"][e]))[s : s + STEPS]
-        return torch.from_numpy(resize_clip(frames, self.height, self.width)), torch.from_numpy(actions.astype(np.float32)), i
+        return torch.from_numpy(resize_clip(frames, self.height, self.width)), actions, i
 
 
 def main() -> None:

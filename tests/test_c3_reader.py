@@ -128,14 +128,20 @@ class ReaderTest(unittest.TestCase):
             torch.save({"clip": torch.arange(2, 5), "latents": lat[2:].clone(), "actions": act[2:].clone()}, d / "a" / "clips_0000002_0000004.pt")
             torch.save({"latents": lat[:2].clone(), "actions": act[:2].clone(), "episode": torch.zeros(2), "start": torch.zeros(2)},
                        d / "b" / "cid__z.pt")
+            torch.save({"latents": lat[:1].clone(), "actions": act[:1].clone(), "names": ["dan/w"]}, d / "c.pt")
             one = rd.Shards([d / "a"], d / "plan.npz")
-            two = rd.Shards([d / "b"], None)
+            two = rd.Shards([d / "b", d / "c.pt"])
+            bob = rd.Shards([d / "a"], d / "plan.npz", use=lambda names, clips: (names == "bob/y") & (clips > 1))
             x, a = one.fetch(np.array([4, 2, 0]), "cpu")
-            del one.files[:], two.files[:]  # Windows cannot delete files that are still mapped
+            pool = rd.Shards([d / "a"], d / "plan.npz", keep=2, renew=1)
+            held = {tuple(pool.draw(4, "cpu")[1][:, 0, 0].tolist()) for _ in range(30)}
         self.assertEqual(list(one.names), ["ann/x", "bob/y", "ann/x", "bob/y", "ann/x"])
-        self.assertEqual(list(two.names), ["cid/z", "cid/z"])
+        self.assertEqual(list(two.names), ["cid/z", "cid/z", "dan/w"])
+        self.assertEqual((list(bob.names), bob.actions[:, 0, 0].tolist()), (["bob/y"], [3.0]))
         self.assertEqual(x[:, 0, 0, 0, 0].tolist(), [4.0, 2.0, 0.0])
         self.assertEqual(a[:, 0, 0].tolist(), [4.0, 2.0, 0.0])
+        self.assertEqual(len(pool.latents), 2)
+        self.assertEqual({v for t in held for v in t}, {0.0, 1.0, 2.0, 3.0, 4.0})  # over time every clip gets its turn
 
     def test_moved_clips_repeat_the_edge(self):
         x = torch.arange(20.0).view(1, 1, 1, 4, 5).expand(8, 2, 5, 4, 5)
