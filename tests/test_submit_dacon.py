@@ -63,7 +63,7 @@ class SubmitDaconTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             code = submit_dacon.main([action, "--csv", str(self.csv), "--sha256", sha256, "--memo", "sub8 메모",
                                       "--token-file", str(self.token_file), "--log", str(self.log)])
-        self.assertNotIn(TOKEN, out.getvalue() + (self.log.read_text(encoding="utf-8") if self.log.exists() else ""))
+        self.assertNotIn(TOKEN[:6], out.getvalue() + (self.log.read_text(encoding="utf-8") if self.log.exists() else ""))
         return code, out.getvalue()
 
     def last_entry(self) -> dict:
@@ -108,7 +108,7 @@ class SubmitDaconTest(unittest.TestCase):
         self.assertEqual(self.run_main("submit", sha)[0], 0)
 
     def test_unsettled_outcome_blocks_a_blind_retry(self):
-        replies = [None, (307, ""), (502, "<html>bad gateway</html>"), (200, '["ok"]'), (200, f'{{"message": "대회 마감 {TOKEN}"}}')]
+        replies = [None, (307, ""), (502, "x" * 1990 + TOKEN), (200, '["ok"]'), (200, f'{{"message": "대회 마감 {TOKEN}"}}')]
         sha = write_csv(self.csv)
         for reply in replies:
             with self.subTest(reply=reply):

@@ -114,7 +114,7 @@ def send(path: Path, token: str, memo: str, team: str) -> dict:
         submitted = REPLIES.get(response.json()["message"])
     except (ValueError, KeyError, TypeError):  # an error page, or JSON of another shape
         submitted = None
-    return {"submitted": submitted, "detail": f"HTTP {response.status_code} {response.text[:2000]}".replace(token, "***")}
+    return {"submitted": submitted, "detail": f"HTTP {response.status_code} {response.text.replace(token, '***')[:2000]}"}
 
 
 def main(argv: list[str] | None = None) -> int:
