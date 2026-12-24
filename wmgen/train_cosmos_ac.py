@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import pathlib
 import random
 import time
 from pathlib import Path
@@ -117,11 +119,28 @@ def build_embedder(device, frame_tokens: bool = False) -> ca.ActionEmbedder:
     return emb.to(device)
 
 
+def settings(args: argparse.Namespace) -> dict:
+    """The arguments as stored in a checkpoint. Paths become text: a Path saved on Windows cannot be read on Linux, nor the
+    other way round, and a run may move between the Ultra and Colab."""
+    return {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()} | {"latents": str(args.latents)}
+
+
+def load_checkpoint(path: Path) -> dict:
+    """An adapter file from either system, also one whose settings still hold Path objects of the other system (v5 runs
+    started before this function existed); those are read as plain paths."""
+    name, plain = ("WindowsPath", pathlib.PureWindowsPath) if os.name == "posix" else ("PosixPath", pathlib.PurePosixPath)
+    foreign = getattr(pathlib, name)
+    setattr(pathlib, name, plain)
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False)
+    finally:
+        setattr(pathlib, name, foreign)
+
+
 def save(out: Path, transformer, embedder, opt, step: int, args) -> None:
     from peft.utils import get_peft_model_state_dict
 
-    state = {"lora": get_peft_model_state_dict(transformer), "embedder": embedder.state_dict(),
-             "step": step, "args": vars(args) | {"latents": str(args.latents), "out": str(args.out)}}
+    state = {"lora": get_peft_model_state_dict(transformer), "embedder": embedder.state_dict(), "step": step, "args": settings(args)}
     torch.save(state, out / "adapter_last.pt.tmp")
     (out / "adapter_last.pt.tmp").replace(out / "adapter_last.pt")
     torch.save(opt.state_dict(), out / "optimizer_last.pt.tmp")
@@ -204,7 +223,7 @@ def main() -> None:
                              {"params": embedder.parameters(), "lr": args.embedder_lr}], weight_decay=args.weight_decay)
     start, warm_from = 0, 0
     if (args.out / "adapter_last.pt").exists():
-        state = torch.load(args.out / "adapter_last.pt", map_location="cpu", weights_only=False)
+        state = load_checkpoint(args.out / "adapter_last.pt")
         set_peft_model_state_dict(transformer, state["lora"])
         embedder.load_state_dict(state["embedder"])
         opt.load_state_dict(torch.load(args.out / "optimizer_last.pt", map_location="cpu", weights_only=False))
@@ -212,7 +231,7 @@ def main() -> None:
         warm_from = int(state["args"].get("warm_from", 0))
         print(f"resumed at step {start}", flush=True)
     elif args.init_adapter is not None:
-        state = torch.load(args.init_adapter, map_location="cpu", weights_only=False)
+        state = load_checkpoint(args.init_adapter)
         set_peft_model_state_dict(transformer, state["lora"])
         embedder.load_state_dict(state["embedder"])
         start = warm_from = int(state["step"])

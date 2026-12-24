@@ -40,6 +40,9 @@ def decode_frames(video_rel_or_path, indices=None) -> np.ndarray:
     wanted = None if indices is None else set(int(i) for i in indices)
     last = None if indices is None else max(wanted)
     frames = {}
+    # torchvision, which diffusers loads, makes PyAV hand codec errors to Python. A decoder thread that reports one while its
+    # codec is being freed waits for the interpreter lock, which the freeing thread holds, and the process hangs for good.
+    av.logging.set_level(None)
     with av.open(str(path)) as container:
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
