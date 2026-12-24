@@ -81,5 +81,5 @@ T3 부터는 모델을 키워야 할 가능성이 크다. 방법이 알려진 �
 ## 5. 출처
 
 - 리더보드: https://www.dacon.io/competitions/official/236736/leaderboard (2026-12-25 01:15 KST 에 브라우저로 읽음). Public 1~10위: 0.08919, 0.10777, 0.12683, 0.12978, 0.13604, 0.13732, 0.13928, 0.14724, 0.15049, 0.16234. 마감 뒤에 낸 점수도 PUBLIC 순위에 들어간다. 07:45 KST 에 다시 읽었을 때 1위는 그대로였고, 우리는 0.18857 로 20위, 바로 위는 0.18462 (19위), 0.1823 (18위), 0.18104 (17위), 0.17533 (16위)이었다.
-- 공개 해법: [gxonu](https://github.com/gxonu/Worldmodel-AI-Challenge) (Public 0.17533, Private 0.19226, 첫 프레임 반복의 보드 지표별 값도 여기서 가져왔다), [window7458](https://github.com/window7458/inha-worldmodel) (0.1872), [lexxsh](https://github.com/lexxsh/inha_chall_2026) (Cosmos 0.22, Wan2.1 14B 0.25).
+- 공개 해법: [gxonu](https://github.com/gxonu/Worldmodel-AI-Challenge) (Public 0.17533, Private 0.19226), [window7458](https://github.com/window7458/inha-worldmodel) (0.1872), [lexxsh](https://github.com/lexxsh/inha_chall_2026) (Cosmos 0.22, Wan2.1 14B 0.25).
 - 우리 점수와 홀드아웃 값: `docs/EXPERIMENTS.md`, `docs/STATUS.md` 8, 13, 18, 22, 23, `docs/VERIFY_SUB7_ANALYSIS.md`.

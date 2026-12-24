@@ -50,7 +50,7 @@ $py = "C:\Dacon\RobotWorldModel_ActionVideo\.venv-ultra5060\Scripts\python.exe"
 
 ## 4. 판독, 기록, 알림
 
-1. `python tools/targets.py read --public <값> --private <값> --changed <바뀐 클립 수>` 로 승패와 닿은 목표를 본다.
+1. `python tools/targets.py read --public <값> --private <값> --changed <바뀐 클립 수>` 로 승패와 닿은 목표를 본다. 후보마다 등록한 기준으로 읽어야 하므로, 넘겨받은 틀의 "판독" 줄에 적힌 옵션을 그대로 쓴다. 제출 5 와 비교하기로 먼저 등록한 후보(`v5_24k`, `v5_32k`, `n1`, `n12`)는 `--changed` 대신 `--candidate <이름>` 이다 (STATUS 39).
 2. `docs/EXPERIMENTS.md` 의 제출 행과 `docs/STATUS.md` 에 점수, C, 판독을 적어 PR 로 올린다 (`pr-merge` 스킬).
 3. JINWOO 에게 알린다. 첫 문장에 Public 점수와 순위, 다음 목표까지 남은 차이를 쓴다. 그다음에 Private, 판독 결과, 페이지 링크를 붙인다.
 4. 모델 스레드와 검증 스레드에 같은 숫자를 전한다. 둘 다 Ultra 에서 도므로 코디네이터에게 전달을 부탁한다.
