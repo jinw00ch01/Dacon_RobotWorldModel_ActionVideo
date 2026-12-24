@@ -9,6 +9,7 @@ to relative readings in wmgen.gen_cosmos_ac.
 python -m wmgen.v5_run --soup C:/Dacon/WM_Shared/cosmos_ac/soups/soup_mean_v5_30500-32000.pt --gen-flags "--guidance 3 --abs-mode auto"
 Another backbone: --generator wmgen.c3.gen, a module that takes --adapter, --eval-root, --out and --abs-mode like
 wmgen.gen_cosmos_ac and writes the same gen_stats.json. G1 then counts ruined windows net (wmgen.v5_gate --net-blowups).
+--true-angles, for a model that gets the gripper's path: one more set and the rule of the same name in wmgen.v5_gate.
 """
 from __future__ import annotations
 
@@ -21,10 +22,12 @@ from wmgen.c2_run import IDMS, THRESHOLD, run
 
 SH = Path(r"C:\Dacon\WM_Shared")
 FULL, SUB64, SIM = SH / "holdout_v1", SH / "holdout_v1_sub64", SH / "holdout_v1_sub64_d1"
+NEWER = SH / "holdout_v1_sub64_newdegrees"
 EVAL = Path(r"C:\Dacon\RobotWorldModel_ActionVideo\open\data\eval")
 GENERATOR = "wmgen.gen_cosmos_ac"  # the backbone of submission 5, which every candidate is compared with
 # folder, inputs, scoring targets, --abs-mode (None: the candidate pipeline's own)
 PARTS = (("full", FULL, FULL, None), ("shift", SIM, SUB64, "keep"), ("rel", SUB64, SUB64, "rel"))
+TRUE_ANGLES = (("newer", NEWER, SUB64, None),)  # one set more for a model that needs true joint angles (docs/STATUS.md 31)
 
 
 def n_mp4(d: Path) -> int:
@@ -68,20 +71,23 @@ def main() -> None:
     ap.add_argument("--soup", type=Path, required=True)
     ap.add_argument("--gen-flags", required=True, help="--generator flags of the candidate pipeline")
     ap.add_argument("--generator", default=GENERATOR)
+    ap.add_argument("--true-angles", action="store_true")
     ap.add_argument("--out", type=Path, default=SH / "v5_gates")
     ap.add_argument("--submission", type=Path, default=SH / "submissions" / "sub8")
     args = ap.parse_args()
     assert args.soup.exists(), args.soup
     flags = shlex.split(args.gen_flags)
-    run_args = {"soup": str(args.soup), "gen_flags": args.gen_flags, "generator": args.generator}
+    run_args = {"soup": str(args.soup), "gen_flags": args.gen_flags, "generator": args.generator,
+                **({"true_angles": True} if args.true_angles else {})}
     claim(args.submission, run_args, write=False)  # stop now rather than after the gate
     claim(args.out, run_args)
-    for part, root, targets, abs_mode in PARTS:
+    for part, root, targets, abs_mode in PARTS + (TRUE_ANGLES if args.true_angles else ()):
         part_flags = flags if abs_mode is None else [*flags, "--abs-mode", abs_mode]  # argparse takes the last one
         raw, anchored = gen_anchor(args.generator, args.soup, root, args.out / part, part_flags)
         score(anchored, targets, args.out, f"{part}_v5")
         score(raw, targets, args.out, f"{part}_v5raw")
-    run("wmgen.v5_gate", "--dir", str(args.out), *([] if args.generator == GENERATOR else ["--net-blowups"]))
+    run("wmgen.v5_gate", "--dir", str(args.out), *([] if args.generator == GENERATOR else ["--net-blowups"]),
+        *(["--true-angles"] if args.true_angles else []))
     verdict = json.loads((args.out / "verdict.json").read_text())
     if not verdict["PASS"]:
         print("gate FAILED: no eval build", flush=True)

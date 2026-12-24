@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 import pandas as pd
+import torch
 
 from wmgen.c3 import stage
 
@@ -24,7 +25,7 @@ class StageTest(unittest.TestCase):
             for i in range(3):
                 (d / "sub64" / "images" / f"{i}.png").touch()
             adapter = d / "adapter.pt"
-            adapter.touch()
+            torch.save({"args": {"action_input": "joints"}}, adapter)
 
             def run(module, *args):
                 calls.append((module, args))
