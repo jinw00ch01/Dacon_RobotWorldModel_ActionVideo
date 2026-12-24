@@ -1,5 +1,6 @@
 """The Cosmos3 trainer and generator end to end on a tiny random model and two synthetic episodes (CPU)."""
 import json
+import os
 import re
 import shutil
 import sys
@@ -211,6 +212,34 @@ class TrainAndGenerateTest(unittest.TestCase):
         used = {w.strip("\"'") for line in (*lines, *re.findall(r"END = .*", text)) for w in line.split() if w.startswith(("--", "'--"))}
         self.assertLessEqual({"--shared", "--mirror", "--out", "--samples", "--max-hours", "--finish-in-session"}, used)
         self.assertLessEqual(used - {"--shared"}, {o for a in train.parser()._actions for o in a.option_strings})
+
+    def test_the_notebook_looks_at_the_state_before_the_long_preparation(self):
+        cells = json.loads((Path(__file__).parents[1] / "colab" / "train_cosmos3_nano.ipynb").read_text(encoding="utf-8"))["cells"]
+        part = next(re.search(r"(?ms)^def saved.*?(?=^free =)", s)[0] for s in map("".join, (c["source"] for c in cells)) if "def saved(" in s)
+
+        def look(**settings) -> dict:
+            names = {"json": json, "os": os, "Path": Path, "RUN": str(self.root), "START_NEW": False, "ONE_SESSION": True, "TARGET_CLIPS": 336_000, **settings}
+            with mock.patch("builtins.print"):
+                exec(part, names)
+            return names
+
+        def state(slot: str, seen: int, size: int) -> None:
+            (self.root / f"{slot}.pt").write_bytes(b"abc")
+            (self.root / f"{slot}.json").write_text(json.dumps({"seen": seen, "bytes": size}), encoding="utf-8")
+
+        with self.assertRaisesRegex(AssertionError, "다 올라온 학습 상태가 없습니다"):
+            look()
+        self.assertFalse(look(START_NEW=True)["STARTED"])
+        state("resume_a", 72_000, 4)  # the upload is not complete
+        with self.assertRaisesRegex(AssertionError, "다 올라온 학습 상태가 없습니다"):
+            look()
+        state("resume_b", 64_000, 3)
+        self.assertEqual((look()["SEEN"], look()["GOAL"]), (64_000, 336_000))
+        (self.root / "log.jsonl").write_text('{"clip": 1}\n{"ends_at": 200000, "clip": 184000}\n', encoding="utf-8")
+        self.assertEqual((look()["GOAL"], look(ONE_SESSION=False, TARGET_CLIPS=128_000)["GOAL"]), (200_000, 128_000))
+        state("resume_a", 200_000, 3)
+        with self.assertRaisesRegex(AssertionError, "할 일이 없습니다"):
+            look()
 
     def test_recipe_flags(self):
         saved = vars(train.parser().parse_args(["--out", "x", *n1.ARMS["a"], *n1.RELEASED, "--size", "480", "640", "--motion-loss", "0.5"]))
