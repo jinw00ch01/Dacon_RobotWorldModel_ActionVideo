@@ -10,6 +10,7 @@
 - 2026-10-05 (JINWOO): S3 본 학습만 Colab(A100/H100)에서 한다. Ultra 는 데이터 준비(잠재 캐시)·채점·제출 파일. 전달은 Google Drive `MyDrive/dacon_wm`, 노트북 `colab/train_cosmos_ac.ipynb`. Claude 의 안전장치가 대회 데이터(파생 잠재 포함)를 Drive 로 옮기는 걸 막으므로, 잠재 캐시와 행동 통계 json 의 Drive 복사는 사람이 직접 한다 (`robocopy C:\Dacon\WM_Shared\latents_240x320 "G:\내 드라이브\dacon_wm\latents_240x320" /E`). 변환한 Cosmos 가중치는 이미 Drive 에 있음.
 
 - 2026-10-06 (JINWOO): 이 PC 의 다른 프로젝트(microstructure-hardness-prediction)와 GPU 를 번갈아 쓴다. 그쪽은 GPU 명령을 `wm_ops/gpu_turn.py` 로 감싸 실행하고, 작업 실행기는 그동안 우리 GPU 작업을 일시정지했다가 끝나면 재개한다 (`docs/OPERATIONS.md`). 우리 작업에는 바꿀 것이 없다.
+- 2026-12-25 (JINWOO): 작업 재개. 목표를 Public 0.15 이하에서 **리더보드 Public 1위** (지금 0.08919) 로 바꿨다. 단계별 목표와 근거는 `docs/TARGETS.md`. 세부 작업마다 스레드를 하나씩 두고(`docs/OPERATIONS.md`), CSV 는 제출 스레드가 DACON 공식 API 로 직접 내며, 되풀이되는 절차는 `.claude/skills/` 의 스킬을 따른다.
 
 ## Now
 
