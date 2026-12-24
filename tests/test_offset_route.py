@@ -63,6 +63,14 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(len(env["lo"]), 6)
         self.assertLessEqual(len(env["holdout_routed"]) / env["holdout_windows"], 0.05)
 
+    def test_range_with_the_backwards_robots_corrected(self):
+        """Only the low ends of lift and elbow change: robots that count these backwards had set them."""
+        old, new = (json.loads((REPO / "configs" / f"offset_envelope{n}.json").read_text()) for n in ("", "_turned"))
+        self.assertEqual((old["hi"], old["delta"], old["n_train_datasets"]), (new["hi"], new["delta"], new["n_train_datasets"]))
+        self.assertEqual([j for j in range(6) if old["lo"][j] != new["lo"][j]], [1, 2])
+        self.assertTrue(new["lo"][1] > old["lo"][1] and new["lo"][2] > old["lo"][2])
+        self.assertLessEqual(len(new["holdout_routed"]) / new["holdout_windows"], 0.05)
+
 
 class SimHoldoutTest(unittest.TestCase):
     def test_refuses_competition_eval(self):

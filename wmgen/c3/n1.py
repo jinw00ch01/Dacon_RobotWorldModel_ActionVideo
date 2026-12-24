@@ -1,13 +1,13 @@
 """The registered N1 training as one GPU job (docs/STATUS.md 26): three short runs over the same first clips with different
 learning rates, the registered choice between them, and the chosen run continued to 64,000 clips. A learning rate that is
 only good at the start is caught at 16,000 clips: if the validation error is not lower than at 1,600, the run goes back to
-the next lower setting. Resumable: finished steps are skipped and a stopped training continues where it was.
+the next lower setting (or drops the action format of --released first). Resumable: finished steps are skipped and a stopped training continues where it was.
 
-With --input (STATUS 28) the chosen learning rates get one more short run, whose actions enter in the release's own format
-as wmgen.c3.zeroshot chose it. It replaces the joint features by the same rule, and the winner is continued.
+With --released (STATUS 28) the chosen learning rates get one more short run, whose actions enter in the format that the
+release knows from its own robots. Both runs then predict clips from episodes that neither has seen (wmgen.c3.follow), and
+the winner is continued.
 
-python -m wmgen.c3.n1 --out C:/Dacon/WM_Shared/c3/runs/n1 --save-latents C:/Dacon/WM_Shared/c3/latents_256x320 \
-    --input C:/Dacon/WM_Shared/c3/zeroshot/choice.json
+python -m wmgen.c3.n1 --out C:/Dacon/WM_Shared/c3/runs/n1 --save-latents C:/Dacon/WM_Shared/c3/latents_256x320 --released
 """
 from __future__ import annotations
 
@@ -27,12 +27,13 @@ ARMS = {  # in the order of their learning rates; the warmup is 400 clips in eac
     "b": ["--accum", "1", "--lr", "2e-4", "--small-lr", "5e-5", "--action-lr", "6e-4", "--ema", "0.9995", "--warmup", "100"],
     "c": ["--accum", "1", "--lr", "4e-4", "--small-lr", "5e-5", "--action-lr", "1.2e-3", "--ema", "0.9995", "--warmup", "100"],
 }
+RELEASED = ["--action-input", "pose:bridge_orig_lerobot:scaled:-90", "--view", "ego_view", "--pose-dropout", "0.25", "--fix-mirrored"]
 COMPARED = (800, 1_600)  # the arms stop at the second number and are compared on the clips in between
 CHECK, TOTAL, FINAL = 16_000, 64_000, 16_000
 
 
-def call(args: list[str]) -> int:
-    cmd = [sys.executable, "-m", "wmgen.c3.train", *args]
+def call(args: list[str], module: str = "wmgen.c3.train") -> int:
+    cmd = [sys.executable, "-m", module, *args]
     print("running:", " ".join(cmd), flush=True)
     return subprocess.call(cmd, creationflags=CREATE_NO_WINDOW, stdout=sys.stdout, stderr=sys.stderr)
 
@@ -62,12 +63,25 @@ def replaces(chosen: Path, other: Path) -> tuple[bool, dict]:
     return better, {"against": chosen.name, **pair, "val": val, "replaces": better}
 
 
+def follows_better(chosen: Path, other: Path) -> tuple[bool, dict]:
+    """The registered choice between two action inputs, on clips from episodes that neither run has seen."""
+    out = other.with_name(f"{other.name}_check")
+    for run, against, result in ((chosen, [], f"errors_{chosen.name}.csv"), (other, ["--against", chosen.name], "verdict.json")):
+        if not (out / result).exists():  # a process for each, so that only one model is in memory
+            code = call(["--adapter", str(run / f"adapter_{COMPARED[1]:07d}.pt"), "--plan", str(chosen / "plan.npz"),
+                         "--out", str(out), *against], "wmgen.c3.follow")
+            if code or not (out / result).exists():
+                raise SystemExit(f"the comparison of {chosen.name} and {other.name} failed at {run.name} (code {code})")
+    row = json.loads((out / "verdict.json").read_text(encoding="utf-8"))
+    return row["replaces"], {"run": other.name, "against": chosen.name, **row}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, required=True, help="run folder; the short runs go to <out>_a, _b and _c")
     ap.add_argument("--size", nargs=2, default=["256", "320"], metavar=("H", "W"))
     ap.add_argument("--save-latents", type=Path, default=None)
-    ap.add_argument("--input", type=Path, default=None, help="choice.json of wmgen.c3.zeroshot")
+    ap.add_argument("--released", action="store_true", help="also try the action format that the release knows")
     args = ap.parse_args()
     size = ["--size", *args.size]
     keep = [] if args.save_latents is None else ["--save-latents", str(args.save_latents)]
@@ -87,14 +101,14 @@ def main() -> None:
             chosen = arm if better else chosen
         note.write_text(json.dumps({"chosen": chosen, "flags": ARMS[chosen], "steps": steps}, indent=1), encoding="utf-8")
     choice = json.loads(note.read_text(encoding="utf-8"))
-    released = json.loads(args.input.read_text(encoding="utf-8"))["flags"] if args.input is not None else []
     short_run = lambda arm, flags: args.out.with_name(f"{args.out.name}_{'p' if flags else ''}{arm}")
     first = lambda arm, flags: train(short_run(arm, flags), COMPARED[1], [*size, *ARMS[arm], *flags, "--val-every", str(COMPARED[0])])
-    if released and "input" not in choice:
-        runs = [short_run(choice["chosen"], flags) for flags in ([], released)]
-        better, row = replaces(*runs) if first(choice["chosen"], released) else (False, {"run": runs[1].name, "failed": True})
+    if args.released and "input" not in choice:
+        runs = [short_run(choice["chosen"], flags) for flags in ([], RELEASED)]
+        ok = first(choice["chosen"], RELEASED)
+        better, row = follows_better(*runs) if ok else (False, {"run": runs[1].name, "failed": True})
         choice["steps"].append(row)
-        choice["input"] = released if better else []
+        choice["input"] = RELEASED if better else []
         note.write_text(json.dumps(choice, indent=1), encoding="utf-8")
         print(json.dumps(row), flush=True)
     given = choice.get("input", [])
@@ -115,6 +129,9 @@ def main() -> None:
         choice["steps"].append({"run": chosen, "clips": [COMPARED[1], CHECK], "val": val, "finite": ok})
         if ok and val[1] < val[0]:
             choice["checked"] = chosen
+        elif given:  # back to the run that the new input had replaced
+            args.out.rename(args.out.with_name(f"{args.out.name}_dropped_p{chosen}"))
+            choice["input"] = given = []
         elif chosen == "a":
             raise SystemExit("the lowest learning rate does not improve either, look at the runs")
         else:

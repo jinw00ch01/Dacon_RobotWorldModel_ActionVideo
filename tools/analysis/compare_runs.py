@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -44,7 +45,7 @@ def last_validation(run: Path) -> dict | None:
     if not rows:
         return None
     val = rows[-1]["val"]
-    act = [v for k, v in val.items() if k.startswith("act_") and k != "act_skill"]
+    act = [v for k, v in val.items() if re.fullmatch(r"act_[\d.]+", k)]  # the noise levels, not act_skill or act_motion_*
     return {"clip": rows[-1]["clip"], "act_mean": round(float(np.mean(act)), 4), **val}
 
 

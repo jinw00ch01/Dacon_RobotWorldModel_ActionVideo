@@ -18,6 +18,7 @@ import numpy as np
 import torch
 
 from wmgen.actions import FEATURES_PER_STEP, action_features
+from wmgen.mirrored import MIRRORED
 from wmscore.data import load_action_stats
 
 STEPS = 16
@@ -49,6 +50,11 @@ QUANTILES = {
     "fractal": ((-0.039816, -0.049270, -0.056266, 0.983667, -0.134543, -0.107048, -0.126518, 0.977277, -0.091363, 0.0),
                 (0.043860, 0.050352, 0.072505, 1.0, 0.127404, 0.107273, 0.134140, 1.0, 0.179731, 1.0)),
 }
+
+
+def turned_robots(plan: dict) -> torch.Tensor:
+    """For every clip of a training plan: is it from a robot that counts lift and elbow backwards (wmgen.mirrored)?"""
+    return torch.from_numpy(np.isin(plan["names"], sorted(MIRRORED))[plan["dataset"]])
 
 
 def follow_matrix() -> np.ndarray:
@@ -118,6 +124,9 @@ class ActionInput:
     joints: the 18 features of wmgen.actions through a projection that starts at zero.
     pose:<robot>:<scaled or raw>:<roll offset or none>: the ten numbers through the release's own projection for that robot,
     followed by the 18 features, whose part of the projection starts at zero.
+
+    The ten numbers need the true joint angles, so they point the wrong way for a robot whose joints have another zero
+    point. Trainings therefore hide them (all zero) in part of the clips, and `features` can do the same.
     """
 
     robot: str | None = None  # None: joints only
@@ -148,12 +157,18 @@ class ActionInput:
         raw = pose_steps(commands, 0.0 if self.roll is None else self.roll, self.roll is not None)
         return scaled(raw, self.robot) if self.scale else raw
 
-    def features(self, commands: np.ndarray | torch.Tensor, rel_joints: np.ndarray | None = None) -> torch.Tensor:
-        """(..., 16, 6) commands -> (..., 16, width). rel_joints: see wmgen.actions."""
+    def needs(self, joints: np.ndarray) -> bool:
+        """Do the ten numbers need the true angle of one of these joints? The pan and the gripper do not matter to them."""
+        return self.robot is not None and bool(np.any(np.asarray(joints)[1 : 4 if self.roll is None else 5]))
+
+    def features(self, commands: np.ndarray | torch.Tensor, rel_joints: np.ndarray | None = None, hide: bool = False) -> torch.Tensor:
+        """(..., 16, 6) commands -> (..., 16, width). rel_joints: see wmgen.actions. hide: leave the ten numbers out."""
         joints = action_features(commands, rel_joints)
         if self.robot is None:
             return joints
         commands = torch.as_tensor(commands, dtype=torch.float32)
+        if hide:
+            return torch.cat([joints.new_zeros(*joints.shape[:-1], POSE_NUMBERS), joints], dim=-1)
         if rel_joints is not None and np.any(rel_joints):  # their readings are shifted, so they start at the training mean
             mean = torch.from_numpy(load_action_stats()[0]).float()
             moved = commands - commands[..., :1, :] + mean
