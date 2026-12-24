@@ -1,3 +1,5 @@
+import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,9 +25,10 @@ def scores(n: int, **shift: float) -> pd.DataFrame:
 class V5GateTest(unittest.TestCase):
     """The gate decides without a person whether the eval videos are generated, so a broken model must not get through."""
 
-    def judge(self, clean=None, offset=None, raw=None, edit=None) -> dict:
-        """clean, offset: term shifts of v5 against 16k on the 192 clean and the 64 offset windows (offset=False: not
-        scored); raw: what leaving out the anchor adds to clean (default: a little worse)."""
+    def judge(self, clean=None, offset=None, rel=None, raw=None, edit=None, net_blowups=False) -> dict:
+        """clean, offset, rel: term shifts of v5 against 16k on the 192 clean windows, the 64 offset windows and the 64
+        windows read relatively (False: not scored); raw: what leaving out the anchor adds to clean (default: a little
+        worse)."""
         clean = clean or {}
         raw = {k: clean.get(k, 0) + (raw or {"dino": 0.01}).get(k, 0) for k in ("dino", "r3d", "action")}
         with tempfile.TemporaryDirectory() as tmp:
@@ -33,17 +36,17 @@ class V5GateTest(unittest.TestCase):
             d.mkdir(), ref.mkdir()
             for idm in v5_gate.IDMS:
                 scores(192).to_csv(ref / f"full_{idm}.csv", index=False)
-                scores(64).to_csv(ref / f"shift_16k_{idm}.csv", index=False)
                 scores(192, **clean).to_csv(d / f"full_v5_{idm}.csv", index=False)
                 scores(192, **raw).to_csv(d / f"full_v5raw_{idm}.csv", index=False)
-                if offset is not False:
-                    for sfx in ("", "raw"):
-                        scores(64, **(offset or {})).to_csv(d / f"shift_v5{sfx}_{idm}.csv", index=False)
+                for part, shift in (("shift", offset), ("rel", rel)):
+                    scores(64).to_csv(ref / f"{part}_16k_{idm}.csv", index=False)
+                    for sfx in ("", "raw") if shift is not False else ():
+                        scores(64, **(shift or {})).to_csv(d / f"{part}_v5{sfx}_{idm}.csv", index=False)
             if edit:
                 edit(d)
             with mock.patch.object(v5_gate, "baseline_full", lambda idm: v5_gate.per_window(ref / f"full_{idm}.csv")), \
                     mock.patch.object(v5_gate, "D1", ref):
-                return v5_gate.gate(d)
+                return v5_gate.gate(d, net_blowups)
 
     def test_equal_model_passes_with_the_anchor(self):
         v = self.judge()
@@ -70,6 +73,21 @@ class V5GateTest(unittest.TestCase):
         self.assertEqual(v["G1"]["idm_v2"]["dino_blowups"], 5)
         self.assertFalse(v["PASS"])
 
+    def test_net_count_forgives_only_what_goes_both_ways(self):
+        jumps = lambda worse, better: {"dino": np.repeat([0.2, -0.2, 0], [worse, better, 192 - worse - better])}
+        self.assertFalse(self.judge(clean=jumps(10, 10))["PASS"])
+        v = self.judge(clean=jumps(10, 10), net_blowups=True)  # another backbone draws other samples
+        self.assertEqual((v["G1"]["idm_v2"]["dino_blowups"], v["G1"]["ruined_windows"], v["PASS"]), (10, 0, True))
+        self.assertTrue(self.judge(clean=jumps(10, 6), net_blowups=True)["PASS"])
+        self.assertFalse(self.judge(clean=jumps(10, 5), net_blowups=True)["PASS"])
+
+    def test_broken_or_missing_relative_route_fails(self):
+        self.assertTrue(self.judge(rel={"action": 0.045})["PASS"])  # dT +0.018
+        v = self.judge(rel={"action": 0.055})  # dT +0.022
+        self.assertTrue(v["G1"]["pass"] and v["G2"]["pass"])
+        self.assertFalse(v["PASS"])
+        self.assertFalse(self.judge(rel=False)["PASS"])
+
     def test_worse_or_missing_offset_set_fails(self):
         v = self.judge(offset={"action": 0.02})
         self.assertTrue(v["G1"]["pass"])
@@ -92,6 +110,52 @@ class V5GateTest(unittest.TestCase):
     def test_anchor_is_dropped_only_for_a_clear_gain(self):
         self.assertEqual(self.judge(raw={"dino": -0.005})["anchor_choice"]["anchor"], "t20")  # -0.0015
         self.assertEqual(self.judge(raw={"dino": -0.02})["anchor_choice"]["anchor"], "none")  # -0.006
+
+
+class V5RunPipelineTest(unittest.TestCase):
+    """Which videos are generated and how, and that a failed gate never reaches the eval clips."""
+
+    def calls(self, passed, *extra):
+        """-> [(module, {option: last value}, name of the input or target folder)] of one run with every step faked."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp, seen = Path(tmp), []
+            at = {p: tmp / name for p, name in ((v5_run.FULL, "clean192"), (v5_run.SUB64, "clean64"), (v5_run.SIM, "offset64"), (v5_run.EVAL, "eval"))}
+            for p in at.values():
+                (p / "images").mkdir(parents=True)
+                (p / "images" / "a.png").write_bytes(b"")
+            (tmp / "soup_x.pt").write_bytes(b"")
+
+            def run(module, *cmd):
+                opts = {cmd[i]: cmd[i + 1] if i + 1 < len(cmd) else None for i in range(len(cmd)) if cmd[i].startswith("--")}
+                seen.append((module, opts, Path(opts.get("--eval-root") or opts.get("--holdout") or "").name))
+                if module == "wmgen.v5_gate":
+                    (tmp / "gate" / "verdict.json").write_text(json.dumps({"PASS": passed, "anchor_choice": {"anchor": "t20"}}))
+
+            argv = ["v5_run", "--soup", str(tmp / "soup_x.pt"), "--gen-flags", "--guidance 3 --abs-mode auto", "--out", str(tmp / "gate"),
+                    "--submission", str(tmp / "sub"), *extra]
+            parts = tuple((part, at[root], at[targets], mode) for part, root, targets, mode in v5_run.PARTS)
+            with mock.patch.multiple(v5_run, PARTS=parts, EVAL=at[v5_run.EVAL], run=run), mock.patch.object(sys, "argv", argv):
+                v5_run.main()
+            return seen
+
+    def test_three_sets_then_the_gate_then_the_eval_clips(self):
+        seen = self.calls(True)
+        made = [(folder, o["--abs-mode"], o["--guidance"]) for module, o, folder in seen if module == "wmgen.gen_cosmos_ac"]
+        self.assertEqual(made, [("clean192", "auto", "3"), ("offset64", "keep", "3"), ("clean64", "rel", "3"), ("eval", "auto", "3")])
+        scored = [(Path(o["--out"]).stem, folder) for module, o, folder in seen if module == "wmscore.score"]
+        want = {"full": "clean192", "shift": "clean64", "rel": "clean64"}  # always against the true clips and actions
+        self.assertEqual(scored, [(f"{p}_v5{sfx}_{m}", t) for p, t in want.items() for sfx in ("", "raw") for m in v5_run.IDMS])
+        self.assertNotIn("--net-blowups", next(o for module, o, _ in seen if module == "wmgen.v5_gate"))
+        self.assertEqual(Path(seen[-1][1]["--out"]).name, "submission_sub_guidance_3_abs-mode_auto_anchor_t20.csv")
+
+    def test_a_failed_gate_stops_before_the_eval_clips(self):
+        self.assertEqual(self.calls(False)[-1][0], "wmgen.v5_gate")
+
+    def test_another_backbone_uses_its_own_generator_and_the_net_count(self):
+        seen = self.calls(True, "--generator", "wmgen.c3.gen")
+        self.assertEqual(sum(module == "wmgen.c3.gen" for module, *_ in seen), 4)
+        self.assertNotIn("wmgen.gen_cosmos_ac", [module for module, *_ in seen])
+        self.assertIn("--net-blowups", next(o for module, o, _ in seen if module == "wmgen.v5_gate"))
 
 
 class V5RunFolderTest(unittest.TestCase):

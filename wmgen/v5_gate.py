@@ -1,4 +1,5 @@
-"""Gate for the v5 candidate (Colab v5: 5.4x clips, latent-IDM loss, shift-5 noise levels), fixed before its GPU run.
+"""Gate for the v5 candidates (5.4x clips, latent-IDM loss, shift-5 noise levels) and for larger models, fixed before their
+GPU runs (docs/STATUS.md 23, 25, 26).
 
 The clean holdout ranked longer-trained weights wrongly twice (submissions 4 and 7), so here it only screens for breakage;
 the board judges the gain. G1 and G2 compare v5 with submission 5's model and pipeline on the same windows.
@@ -8,10 +9,15 @@ drops the anchor only if the raw videos score lower by more than ANCHOR_MARGIN u
 near-perfect VAE reconstruction worse, docs/STATUS.md 18, so a better generator may not need it); otherwise t20 stays.
 G1, clean holdout_v1 (192 windows, true targets), v5 - 16k (16k = submission 5's videos: KEEP with the 5 routed windows
     replaced by AUTO): mean dT(idm_v2) <= G1_MAX_DT, mean dT(idm_v1) <= G1_MAX_DT, mean d(visual) <= G1_MAX_VISUAL, at most
-    G1_MAX_BLOWUPS windows with dDINO > DINO_BLOWUP.
+    G1_MAX_BLOWUPS windows with dDINO > DINO_BLOWUP. --net-blowups, for another backbone: windows with dDINO < -DINO_BLOWUP
+    are subtracted from that count, because two equally good models that draw unrelated samples differ by that much in
+    many windows, in both directions (docs/VERIFY_C3_GATE.md).
 G2, diagnostic D1's offset set (holdout_v1_sub64_d1: every joint read through another training robot's zero; true
     targets), v5 - 16k keep, with the chosen anchor setting: mean dT(idm_v2) <= G2_MAX_DT.
-PASS = G1 and G2. Also reported: per-uploader dT, the components, the window and uploader-cluster CIs.
+G3, the relative route: clean holdout_v1_sub64 with every joint read relatively, v5 - 16k the same way, with the chosen
+    anchor setting: mean dT(idm_v2) <= G3_MAX_DT. A quarter of the eval clips take this route for a joint, 5 of the 192
+    clean windows do, so G1 cannot see it break. The limit is loose: it looks for breakage only.
+PASS = G1, G2 and G3. Also reported: per-uploader dT, the components, the window and uploader-cluster CIs.
 
 python -m wmgen.v5_gate --dir C:/Dacon/WM_Shared/v5_gates
 """
@@ -30,6 +36,7 @@ G1_MAX_DT = 0.005
 G1_MAX_VISUAL = 0.005
 G1_MAX_BLOWUPS = 4
 G2_MAX_DT = 0.005
+G3_MAX_DT = 0.02
 ANCHOR_MARGIN = 0.003
 DINO_BLOWUP = 0.15
 IDMS = ("idm_v2", "idm_v1")
@@ -41,6 +48,7 @@ def summary(d) -> dict:
     return {"n": len(d), "dT": float(t.mean()), "ci95": bootstrap_ci(t), "cluster_ci95": cluster_ci(t, d["user"].to_numpy()),
             "d_dino": float(d["dino"].mean()), "d_r3d": float(d["r3d"].mean()), "d_action": float(d["action"].mean()),
             "d_visual": float(d["visual"].mean()), "dino_blowups": int((d["dino"] > DINO_BLOWUP).sum()),
+            "dino_rescues": int((d["dino"] < -DINO_BLOWUP).sum()),
             "by_user_dT": d.groupby("user")["T"].mean().round(4).to_dict()}
 
 
@@ -51,27 +59,36 @@ def anchor_choice(d: Path) -> dict:
             "T": {f"{'raw' if a else 't20'}_{idm}": v for (a, idm), v in t.items()}}
 
 
-def gate(d: Path) -> dict:
+def side_set(d: Path, name: str, reference: str, max_dt: float) -> dict:
+    """G2 and G3: 64 windows against the 16k model on the same inputs."""
+    if not all((d / f"{name}_{idm}.csv").exists() for idm in IDMS):
+        return {"pass": False, "note": "not run"}
+    g = {idm: summary(diff(per_window(d / f"{name}_{idm}.csv"), per_window(D1 / f"{reference}_{idm}.csv"))) for idm in IDMS}
+    return {**g, "pass": bool(g["idm_v2"]["n"] == 64 and g["idm_v2"]["dT"] <= max_dt)}
+
+
+def gate(d: Path, net_blowups: bool = False) -> dict:
     choice = anchor_choice(d)
     sfx = choice["suffix"]
     g1 = {idm: summary(diff(per_window(d / f"full_v5{sfx}_{idm}.csv"), baseline_full(idm))) for idm in IDMS}
-    G1 = {**g1, "pass": bool(g1["idm_v2"]["n"] == 192 and g1["idm_v2"]["dT"] <= G1_MAX_DT and g1["idm_v1"]["dT"] <= G1_MAX_DT
-                            and g1["idm_v2"]["d_visual"] <= G1_MAX_VISUAL and g1["idm_v2"]["dino_blowups"] <= G1_MAX_BLOWUPS)}
-    G2 = {"pass": False, "note": "not run"}
-    if all((d / f"shift_v5{sfx}_{idm}.csv").exists() for idm in IDMS):
-        g2 = {idm: summary(diff(per_window(d / f"shift_v5{sfx}_{idm}.csv"), per_window(D1 / f"shift_16k_{idm}.csv")))
-              for idm in IDMS}
-        G2 = {**g2, "pass": bool(g2["idm_v2"]["n"] == 64 and g2["idm_v2"]["dT"] <= G2_MAX_DT)}
+    ruined = g1["idm_v2"]["dino_blowups"] - (g1["idm_v2"]["dino_rescues"] if net_blowups else 0)
+    G1 = {**g1, "ruined_windows": ruined,
+          "pass": bool(g1["idm_v2"]["n"] == 192 and g1["idm_v2"]["dT"] <= G1_MAX_DT and g1["idm_v1"]["dT"] <= G1_MAX_DT
+                       and g1["idm_v2"]["d_visual"] <= G1_MAX_VISUAL and ruined <= G1_MAX_BLOWUPS)}
+    G2 = side_set(d, f"shift_v5{sfx}", "shift_16k", G2_MAX_DT)
+    G3 = side_set(d, f"rel_v5{sfx}", "rel_16k", G3_MAX_DT)
     thresholds = {k: v for k, v in globals().items() if k.isupper() and isinstance(v, (int, float))}
-    return {"anchor_choice": choice, "G1": G1, "G2": G2, "PASS": G1["pass"] and G2["pass"], "thresholds": thresholds,
+    return {"anchor_choice": choice, "G1": G1, "G2": G2, "G3": G3, "PASS": G1["pass"] and G2["pass"] and G3["pass"],
+            "thresholds": {**thresholds, "net_blowups": net_blowups},
             "bootstrap": BOOTSTRAP, "board_tie_band_216": 2 * 0.13 * np.sqrt(216) / 216}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", type=Path, required=True)
+    ap.add_argument("--net-blowups", action="store_true", help="G1 counts much worse minus much better windows (another backbone)")
     args = ap.parse_args()
-    verdict = gate(args.dir)
+    verdict = gate(args.dir, args.net_blowups)
     (args.dir / "verdict.json").write_text(json.dumps(verdict, indent=1))
     print(json.dumps(verdict, indent=1))
 
