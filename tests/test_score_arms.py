@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import unittest
 
 import numpy as np
@@ -38,6 +39,12 @@ class ScoreArmsTest(unittest.TestCase):
             self.assertEqual(list(pd.read_csv(final + ".csv").sample_id), ["a", "b", "c"])
             with np.load(final + ".pred.npz") as z:
                 self.assertEqual(sorted(z.files), ["a", "b", "c"])
+
+            # another process that finished at the same moment is reading the result: Windows lets nobody replace it until then
+            reader = open(final + ".csv")
+            threading.Timer(0.4, reader.close).start()
+            self.assertTrue(merge(parts, final))
+            self.assertTrue(reader.closed or os.name != "nt")
 
 
 if __name__ == "__main__":

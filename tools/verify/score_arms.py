@@ -26,12 +26,25 @@ def refuse_eval(path):
         raise SystemExit(f"refusing an eval path, holdout data only: {path}")
 
 
+def patiently(act, seconds=20):
+    """Windows refuses to replace a file that another process reads, and to open one that is being replaced. Processes that
+    finish together do both to the merged files, so try again for a while."""
+    end = time.time() + seconds
+    while True:
+        try:
+            return act()
+        except PermissionError:
+            if time.time() > end:
+                raise
+            time.sleep(0.05)
+
+
 def replace_write(path, write):
     """Write to a temporary name first, so a reader or a second merger never sees half a file."""
     root, ext = os.path.splitext(path)
     tmp = f"{root}.tmp{os.getpid()}{ext}"
     write(tmp)
-    os.replace(tmp, path)
+    patiently(lambda: os.replace(tmp, path))
 
 
 def finished(paths, videos):
@@ -111,7 +124,7 @@ def main():
     for arm in arms:
         for m in IDMS:
             if merge([part(arm, m, s) for s in range(n)], final(arm, m)):
-                d = pd.read_csv(final(arm, m) + ".csv")
+                d = patiently(lambda: pd.read_csv(final(arm, m) + ".csv"))
                 assert list(d.sample_id) == all_ids, f"{arm} {m}: merged clips differ from the reference set"
                 x = d[["dino", "r3d", "action"]].mean()
                 print(f"{arm} {m}: n={len(d)} dino={x.dino:.4f} r3d={x.r3d:.4f} action={x.action:.4f} "
