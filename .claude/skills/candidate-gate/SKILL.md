@@ -22,6 +22,8 @@ description: DACON 제출 후보의 판정 기준을 GPU 를 돌리기 전에 �
 | 추론 규칙, 후처리 (가중치는 그대로) | 개선을 판정한다. 제출 5 에서 방향과 크기가 맞았다 | `wmgen/c2_gate.py`, `wmgen/s6_gate.py` |
 | 더 학습한 가중치, 새 백본 | 고장 검사만 한다. 16k 이후 두 번 모두 방향이 틀렸다 | `wmgen/v5_gate.py` |
 
+가중치 후보가 게이트를 통과했다는 것은 고장이 없다는 뜻일 뿐이다. 보드에서 진 제출 7 의 모델도 v5 게이트를 여유 있게 통과한다 (깨끗한 192창 dT −0.022 / −0.017, D1 −0.031 / −0.025).
+
 추론 규칙은 후보마다 하나만 바꾼다. 둘을 함께 바꾸면 점수가 움직여도 이유를 알 수 없다. 학습은 한 번이 길어 여러 변경을 묶을 수 있지만, 그때는 추론 설정을 기준 제출과 같게 둔다.
 
 ## 쓰지 않는 자료
@@ -49,8 +51,12 @@ NN. (리드, 날짜 시각 KST, GPU 시험 전 사전 등록) 제출 N 후보 = 
 
 - 승과 패의 경계는 `python tools/targets.py read --public <기준의 Public> --private <기준의 Private> --changed <k>` 가 내는 `win_at`, `loss_at` 이다.
 - 추론 규칙 후보의 통과 기준에는 이것을 넣는다: idm_v2 와 idm_v1 각각의 평균 차이 임계값, 창 부트스트랩과 업로더 묶음 부트스트랩의 95% 상한 < 0, 화면 항목(0.3·DINO + 0.3·R3D)이 나빠지지 않음, DINO 가 0.15 넘게 나빠진 창의 수, 규칙이 필요 없는 창에서 치르는 비용.
-- 가중치 후보는 나빠지지 않았는지만 본다. v5 는 깨끗한 192창에서 dT ≤ +0.005 (두 IDM 모두), 화면 ≤ +0.005, DINO 가 0.15 넘게 나빠진 창 ≤ 4, 관절 기준점을 옮긴 64창(D1)에서 dT ≤ +0.005 다.
-- 상수는 학습 데이터나 홀드아웃에서만 구한다 (규칙 3).
+- 가중치 후보는 나빠지지 않았는지만 본다. v5 는 깨끗한 192창에서 dT ≤ +0.005 (두 IDM 모두), 화면 ≤ +0.005, DINO 가 0.15 넘게 나빠진 창 ≤ 4, 관절 기준점을 옮긴 64창(D1)에서 dT ≤ +0.005 (idm_v2) 다.
+- 상수는 학습 데이터나 홀드아웃에서만 구한다 (규칙 3). 학습 데이터, 증강, 손실을 바꿨으면 그 이유도 적는다. eval 을 보고 안 사실이 이유에 들어가면 안 된다.
+- 한 학습에서 후보를 여러 번 낼 때는 (중간 체크포인트를 따로 판정하는 경우) 이것도 결과 전에 적는다.
+  - 게이트는 후보마다 따로 거친다. 홀드아웃 점수로 체크포인트를 고르지 않는다.
+  - 보드에서는 모두 지금의 기준 제출과 비교한다. 둘 이상 이기면 C 가 가장 낮은 것이 새 기준이다. 뒤의 후보에게 앞의 후보를 동점 폭만큼 이기라고 하면, 실제로 0.01 더 좋은 모델도 넷 중 셋은 버리게 된다 (`docs/VERIFY_D1_V5.md` 4절).
+  - 여러 번 보는 만큼 잘못 이길 확률이 커진다. 216클립이 다 바뀌면 한 번에 2.3%, 같은 기준으로 두 번이면 약 4% 다. 이 숫자를 적거나 추가 판독의 승 기준을 좁힌다.
 
 ## 2. 판정 작업
 
@@ -61,20 +67,28 @@ NN. (리드, 날짜 시각 KST, GPU 시험 전 사전 등록) 제출 N 후보 = 
 
 ## 3. 독립 검증
 
-검증 스레드가 리드와 다른 코드로, CPU 에서 확인한다. 아래 도구는 `tools/verify/` 에 있다.
+검증 스레드가 리드와 다른 코드로, CPU 에서 확인한다. 아래 도구는 `tools/verify/` 에 있고, `$py` 는 `C:\Dacon\RobotWorldModel_ActionVideo\.venv-ultra5060\Scripts\python.exe` 다. Ultra 에서 그냥 `python` 을 치면 av 와 timm 이 없는 다른 파이썬이 떠서 채점이 실패한다.
+
+**가중치 후보**는 리드가 판정 작업을 띄울 때 검증 스레드도 아래 작업을 걸어 둔다. 게이트의 `verdict.json` 이 생기면 저절로 시작해 2, 4, 5번을 한 번에 확인하고, 따로 짠 코드로 판정을 다시 내려 리드의 판정과 견준다. 평균 모델이 정말 그 체크포인트들의 평균인지, eval 영상이 그 모델과 등록한 설정에서 나왔는지도 본다.
+```
+& $py -m wm_ops job start --kind cpu --timeout 518400 --name verify-<후보> -- $py tools/verify/verify_stage.py --gate <판정 폴더> --submission <제출 폴더> --run <학습 폴더 이름> --step <마지막 스텝>
+```
+결과는 `C:\Dacon\WM_Shared\verify_scores\<판정 폴더 이름>.json` 에 남는다. `state` 가 `done` 이고 `problems` 가 비어 있어야 통과다. 1번은 사람이 읽어야 한다.
+
+**추론 규칙 후보**는 아래를 차례로 한다.
 
 1. **사전 등록이 먼저였나.** `docs/STATUS.md` 항목과 게이트 상수가 작업의 `code_commit` (`python -m wm_ops job show <id>`) 에 들어 있고, 글과 상수가 같은지 본다.
-2. **재채점.** 이름은 `<prefix>_<후보>` 로 준다 (예: `sub64_v5soup`, `full192_v5soup`). 3번 비교가 이 이름으로 결과를 찾는다. `--idm` 을 idm_v1 과 idm_v2 로 바꿔 두 번 돌린다.
+2. **재채점.** 이름은 `<prefix>_<후보>` 로 준다 (예: `sub64_v5soup`, `full192_v5soup`). 3번 비교가 이 이름으로 결과를 찾는다. `--idm` 을 idm_v1 과 idm_v2 로 바꿔 두 번 돌린다. 후보가 여럿이거나 창이 많으면 `score_arms.py` 가 빠르다 (두 IDM 을 한 번에, 여러 프로세스로 나눠 채점하고 같은 이름으로 저장한다).
    ```
-   python tools/verify/qa_when_ready.py --pred <영상 폴더> --holdout <홀드아웃 세트> --name <prefix>_<후보> --score --idm C:\Dacon\WM_Shared\idm\idm_v2.pt
+   & $py tools/verify/qa_when_ready.py --pred <영상 폴더> --holdout <홀드아웃 세트> --name <prefix>_<후보> --score --idm C:\Dacon\WM_Shared\idm\idm_v2.pt
    ```
 3. **비교.** 출력에 나오는 대괄호가 `[verify_scores]` 여야 우리가 다시 잰 값이다. `[wmscore]` 면 리드의 값끼리 비교한 것이니, 다시 잰 두 후보에 리드가 쓰지 않은 prefix 를 준다. 192창이면 `--windows C:\Dacon\WM_Shared\holdout_v1\windows.csv` 를 붙인다. 가중치 후보라면 이 판정은 참고로만 적는다.
    ```
-   python tools/verify/compare_candidates.py --a <후보> --b <기준> --prefix <prefix>
+   & $py tools/verify/compare_candidates.py --a <후보> --b <기준> --prefix <prefix>
    ```
 4. **eval 영상의 형식.** 꼭 `--format-only` 를 붙인다. eval 행동으로 점수를 재면 eval 로 튜닝하는 셈이다 (규칙 3).
    ```
-   python tools/verify/qa_when_ready.py --pred <eval 영상 폴더> --holdout C:\Dacon\RobotWorldModel_ActionVideo\open\data\eval --name <제출 이름> --format-only
+   & $py tools/verify/qa_when_ready.py --pred <eval 영상 폴더> --holdout C:\Dacon\RobotWorldModel_ActionVideo\open\data\eval --name <제출 이름> --format-only
    ```
    - 216개, 모두 16프레임, 0번 프레임 PSNR ≥ 52dB. 멈춘 클립은 이전 제출과 비교해 새로 생긴 것을 적는다.
    - 바뀌지 않아야 하는 클립은 기준 제출의 파일과 해시가 같아야 한다.

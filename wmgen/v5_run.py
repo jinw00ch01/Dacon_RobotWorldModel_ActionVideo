@@ -25,6 +25,20 @@ def n_mp4(d: Path) -> int:
     return len(list(d.glob("*.mp4"))) if d.exists() else 0
 
 
+def claim(folder: Path, run_args: dict, write: bool = True) -> None:
+    """Finished steps are skipped by file name, so a folder made with another model or other flags must not be reused:
+    its videos would be judged, and submitted, under the new model's name."""
+    record = folder / "run_args.json"
+    if record.exists():
+        if json.loads(record.read_text()) != run_args:
+            raise SystemExit(f"{folder} holds results of {record.read_text()}: give this run its own --out and --submission")
+    elif any(f for pattern in ("*.mp4", "submission*.csv") for f in folder.rglob(pattern)):
+        raise SystemExit(f"{folder} holds results that do not say which model they belong to: use another folder")
+    if write:
+        folder.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps(run_args, indent=1))
+
+
 def gen_anchor(adapter: Path, root: Path, out: Path, flags: list[str]) -> tuple[Path, Path]:
     """-> (raw videos, t20-anchored videos)."""
     n = len(list((root / "images").glob("*.png")))
@@ -52,8 +66,9 @@ def main() -> None:
     args = ap.parse_args()
     assert args.soup.exists(), args.soup
     flags = shlex.split(args.gen_flags)
-    args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "run_args.json").write_text(json.dumps({"soup": str(args.soup), "gen_flags": args.gen_flags}, indent=1))
+    run_args = {"soup": str(args.soup), "gen_flags": args.gen_flags}
+    claim(args.submission, run_args, write=False)  # stop now rather than after the gate
+    claim(args.out, run_args)
     raw, anchored = gen_anchor(args.soup, FULL, args.out / "full", flags)
     score(anchored, FULL, args.out, "full_v5")
     score(raw, FULL, args.out, "full_v5raw")
@@ -69,6 +84,7 @@ def main() -> None:
     if not verdict["PASS"]:
         print("v5 gate FAILED: no eval build", flush=True)
         return
+    claim(args.submission, run_args)
     raw, anchored = gen_anchor(args.soup, EVAL, args.submission, flags)
     anchor = verdict["anchor_choice"]["anchor"]
     videos = raw if anchor == "none" else anchored
