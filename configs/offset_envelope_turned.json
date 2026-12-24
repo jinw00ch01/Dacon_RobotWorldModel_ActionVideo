@@ -1,0 +1,42 @@
+{
+ "lo": [
+  -2.6112,
+  -0.7938,
+  -1.2841,
+  -2.1957,
+  -1.2363,
+  -0.6229
+ ],
+ "hi": [
+  3.395,
+  0.8134,
+  1.2253,
+  1.4388,
+  3.4003,
+  1.8619
+ ],
+ "delta": 0.75,
+ "n_train_datasets": 116,
+ "turned_round": [
+  "paszea/so100_lego_2cam",
+  "sihyun77/mond_1",
+  "sihyun77/sihyun_3_17_2",
+  "sihyun77/sihyun_3_17_5",
+  "sihyun77/sihyun_main_2",
+  "sihyun77/sihyun_main_3",
+  "sihyun77/suho_3_17_1",
+  "sihyun77/suho_3_17_3",
+  "sihyun77/suho_main_2"
+ ],
+ "holdout_routed": [
+  "hold_000003",
+  "hold_000033",
+  "hold_000045",
+  "hold_000047",
+  "hold_000082",
+  "hold_000085"
+ ],
+ "holdout_windows": 192,
+ "holdout_flagged": [],
+ "max_holdout_fraction": 0.05
+}
