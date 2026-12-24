@@ -130,6 +130,19 @@ def test() -> bool:
     return verdict["PASS"]
 
 
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def still_the_same(given, changed, new: Path, old: Path) -> list[str]:
+    """Every clip outside `changed` must be the old file. Returns the changed ones that are too: without any motion in the
+    commands the anchored video is the first picture, whichever way they are read."""
+    same = {i for i in given if sha(new / f"{i}.mp4") == sha(old / f"{i}.mp4")}
+    untouched = set(given) - set(changed)
+    assert untouched <= same, f"{len(untouched - same)} clips differ from submission 5 without a reason: {sorted(untouched - same)[:5]}"
+    return sorted(same - untouched)
+
+
 def build() -> None:
     """The 216 clips: submission 5's own files where nothing changes, new ones for the robots that the rule recognizes."""
     given = commands(EVAL)
@@ -141,16 +154,14 @@ def build() -> None:
         shutil.copy2(SUB5 / "raw" / "videos" / f"{i}.mp4", raw / f"{i}.mp4")
     generate(EVAL, raw, "--convert-newer")
     anchor(EVAL, raw, anchored)
-    sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-    kept = [i for i in given if sha(anchored / f"{i}.mp4") == sha(SUB5 / ANCHORED / "videos" / f"{i}.mp4")]
-    assert sorted(kept) == sorted(set(given) - set(changed)), f"{len(kept)} clips equal submission 5, expected {216 - CHANGED}"
+    same = still_the_same(given, changed, anchored, SUB5 / ANCHORED / "videos")
     choice = {"chosen": "v2long_s16000", "adapter": str(ADAPTER), "guidance": float(GUIDANCE), "anchor_threshold": float(THRESHOLD),
-              "abs_mode": "auto", "convert_newer": True, "seed": 0, "gate": str(OUT / "verdict.json"), "changed": changed}
+              "abs_mode": "auto", "convert_newer": True, "seed": 0, "gate": str(OUT / "verdict.json"), "changed": changed, "changed_but_same_video": same}
     (SUBMISSION / "choice.json").write_text(json.dumps(choice, indent=1), encoding="utf-8")
     csv = SUBMISSION / NAME
     if not csv.exists():
         run("wmgen.make_kit_csv", "--videos", str(anchored), "--out", str(csv))
-    print(json.dumps({"csv": str(csv), "bytes": csv.stat().st_size, "sha256": sha(csv), "changed": len(changed)}), flush=True)
+    print(json.dumps({"csv": str(csv), "bytes": csv.stat().st_size, "sha256": sha(csv), "changed": len(changed), "of them the same video": len(same)}), flush=True)
 
 
 def main() -> None:

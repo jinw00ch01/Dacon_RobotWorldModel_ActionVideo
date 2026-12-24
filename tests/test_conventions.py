@@ -95,6 +95,20 @@ class RuleTest(unittest.TestCase):
 
 
 class GateTest(unittest.TestCase):
+    def test_files_that_stay(self):
+        """b is rewritten and moves, c is rewritten but its commands do not move, a and d must stay as they were."""
+        with tempfile.TemporaryDirectory() as d:
+            new, old = Path(d) / "new", Path(d) / "old"
+            for folder in (new, old):
+                folder.mkdir()
+                for i in "abcd":
+                    (folder / f"{i}.mp4").write_bytes(i.encode())
+            (new / "b.mp4").write_bytes(b"other motion")
+            self.assertEqual(newer_gate.still_the_same("abcd", "bc", new, old), ["c"])
+            (new / "d.mp4").write_bytes(b"re-encoded")
+            with self.assertRaisesRegex(AssertionError, "1 clips differ"):
+                newer_gate.still_the_same("abcd", "bc", new, old)
+
     def test_every_limit_counts(self):
         """Made-up scores of 64 windows: clearly better passes, and each limit alone can stop it."""
         rng, ids = np.random.default_rng(0), [f"hold_{i:06d}" for i in range(64)]
