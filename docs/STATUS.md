@@ -11,7 +11,7 @@
 
 - 2026-10-06 (JINWOO): 이 PC 의 다른 프로젝트(microstructure-hardness-prediction)와 GPU 를 번갈아 쓴다. 그쪽은 GPU 명령을 `wm_ops/gpu_turn.py` 로 감싸 실행하고, 작업 실행기는 그동안 우리 GPU 작업을 일시정지했다가 끝나면 재개한다 (`docs/OPERATIONS.md`). 우리 작업에는 바꿀 것이 없다.
 - 2026-12-25 (JINWOO): 작업 재개. 목표를 Public 0.15 이하에서 **리더보드 Public 1위** (지금 0.08919) 로 바꿨다. 단계별 목표와 근거는 `docs/TARGETS.md`. 세부 작업마다 스레드를 하나씩 두고(`docs/OPERATIONS.md`), CSV 는 제출 스레드가 DACON 공식 API 로 직접 내며, 되풀이되는 절차는 `.claude/skills/` 의 스킬을 따른다.
-- 2026-12-25 (JINWOO): 더 큰 모델은 Colab 유료 단위로 학습한다. HF Jobs, Modal, Ultra 만 쓰기와 비교해 골랐다. 모델 스레드의 권고로 단위는 v5 가 아니라 Cosmos3-Nano 에 먼저 쓰고, v5 는 Ultra 에서 계속 돈다. 계산값으로 Nano 256x320 1회에 A100 11~16시간, 60~210단위(약 1만~3만 원)다. 12월에는 단위가 있어도 A100 을 못 받는다는 신고가 많아, 처음에는 남은 단위를 확인하고 100단위까지만 산다. 비교와 비용은 `docs/GPU_RENTAL.md`, 할 일의 순서는 `docs/REMOTE.md` 1절.
+- 2026-12-25 (JINWOO): 더 큰 모델은 Colab 유료 단위로 학습한다. HF Jobs, Modal, Ultra 만 쓰기와 비교해 골랐다. 같은 날 A100 이 켜지지 않았고 Cosmos3-Nano 가 Ultra 8GB 에서 돌아가는 것을 재서, Nano 의 첫 학습은 Ultra 에서 한다 (모델 스레드 판단, 256x320, 6.4만 클립에 약 21시간). Colab 단위는 GPU 가 나올 때 두 번째 GPU 로 쓴다. 비교, 비용, L4 에 맡길 일은 `docs/GPU_RENTAL.md`, 할 일의 순서는 `docs/REMOTE.md` 1절.
 
 ## Now
 
@@ -202,3 +202,4 @@
 - S0 (2026-10-05, 커밋 3cda924): 216개 생성 21초, 0번 프레임 평균 절대오차 ≤0.40 (yuv444p crf0). 제출킷 CSV 649행, 형식 일치. `.venv-kit` 에 `omegaconf` 가 없어 체크포인트 로드가 실패해서 설치 (`setup_env.ps1` 반영, 제출킷 코드는 그대로).
 - 작업 대기열 시험: CPU·GPU 시험 작업 성공 (2026-10-05, `runs/*smoke*`).
 - GPU 공유 실측 (2026-10-06 13:46 KST, 커밋 d251b53): `gpu_turn.py` 요청 후 11초 만에 허가, latents-resume 의 작업 프로세스 3개 일시정지, 명령이 끝난 뒤 다음 폴링에 재개. 이때는 잠재 캐시가 배터리로 AC 대기 중이어서 13:53 KST 에 계산 중인 잠재 캐시로 다시 쟀다: 25초 차례 요청 후 12초 뒤 GPU 사용률 100%→0%, 차례 동안 0%, 끝나고 4초 뒤 100%. 멈췄던 데이터셋 `pietroom__actualeasytask.pt` 는 정상 저장(240 클립, 값 유한, 구조 동일). 실행 중인 실행기 루프는 예전 코드라 GPU 차례 기록이 `runner.log` 에 남지 않는다(다음 재시작부터 남음). 상태는 `C:\Dacon\WM_Runtime\ultra5060\ops\gpu-share.json` 과 `C:\Dacon\WM_Runtime\gpu.granted`.
+- D1 재채점과 v5 사전 점검 (2026-12-25, `docs/VERIFY_D1_V5.md`): D1 의 입력, 점수, 판독이 리드와 같다 (22k E +0.0074, v4 E −0.0051, 둘 다 "아니오"). v5 학습 데이터 126,815 클립에서 누수·중복·행동 어긋남 0건, 원본에서 다시 만든 7클립 일치. 제출 7 의 모델도 v5 게이트를 통과하므로 게이트 통과는 고장이 없다는 뜻일 뿐이다. v5 판정이 끝나면 `tools/verify/verify_stage.py` 작업이 저절로 재채점하고 `C:\Dacon\WM_Shared\verify_scores\v5_gates_{24k,32k}.json` 에 결과를 남긴다.
