@@ -191,7 +191,8 @@ def main() -> None:
     trained = state["args"]
     vae = wt.Vae(snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32)
     env = load_envelope(ENVELOPES["turned" if trained.get("fix_mirrored") else "sub5"]) if args.abs_mode == "auto" else None
-    steer = Steer(rd.load(args.reader, device), args.reader_weight, args.reader_limit, *args.reader_range) if args.reader else None
+    steer = Steer(rd.load(args.reader, device, bool(trained.get("fix_mirrored"))), args.reader_weight, args.reader_limit,
+                  *args.reader_range) if args.reader else None
     std = torch.from_numpy(wdata.load_action_stats()[1]).float()
     paths = sorted((args.eval_root / "images").glob("*.png"))[: args.limit or None]
     todo = [p for p in paths if not (args.out / f"{p.stem}.mp4").exists()]

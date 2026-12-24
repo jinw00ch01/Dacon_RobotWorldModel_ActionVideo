@@ -9,6 +9,7 @@ import torch
 
 from wmgen.c3 import gen
 from wmgen.c3 import reader as rd
+from wmgen.mirrored import MIRRORED
 
 TAU = 0.5  # noise of the measured "action" in the Gaussian example
 
@@ -142,6 +143,29 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(a[:, 0, 0].tolist(), [4.0, 2.0, 0.0])
         self.assertEqual(len(pool.latents), 2)
         self.assertEqual({v for t in held for v in t}, {0.0, 1.0, 2.0, 3.0, 4.0})  # over time every clip gets its turn
+
+    def test_backwards_robots_are_turned_like_in_the_video_model(self):
+        """A reader that learned the commands as written must not judge a model that learned them turned round, or the reverse."""
+        robot = sorted(MIRRORED)[0]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            act = torch.arange(3 * 16 * 6.0).view(3, 16, 6)
+            torch.save({"latents": torch.zeros(3, 4, 5, 8, 16).half(), "actions": act, "names": ["ann/x", robot, "ann/x"]}, d / "a.pt")
+            for keep in (0, 3):
+                raw, fixed = (rd.Shards([d / "a.pt"], keep=keep, fix_mirrored=f) for f in (False, True))
+                order = lambda s: s.actions[s.actions[:, 0, 0].argsort()]
+                self.assertTrue(torch.equal(order(raw), act))
+                want = act.clone()
+                want[1, :, 1:3] = 180 - want[1, :, 1:3]
+                self.assertTrue(torch.equal(order(fixed), want))
+            self.assertTrue(torch.equal(torch.load(d / "a.pt")["actions"], act))  # the file stays as it is
+            model = rd.Reader(c_in=4, width=16, dim=64, blocks=1, layers=1, grid=(2, 4))
+            for name, args in (("old", {}), ("no", {"fix_mirrored": "False"}), ("yes", {"fix_mirrored": "True"})):
+                torch.save({"ema": model.state_dict(), "config": model.config, "args": args}, d / f"{name}.pt")
+            for name, fits in (("old", False), ("no", False), ("yes", True)):
+                rd.load(d / f"{name}.pt", "cpu", fits)
+                with self.assertRaisesRegex(SystemExit, "backwards robots"):
+                    rd.load(d / f"{name}.pt", "cpu", not fits)
 
     def test_moved_clips_repeat_the_edge(self):
         x = torch.arange(20.0).view(1, 1, 1, 4, 5).expand(8, 2, 5, 4, 5)

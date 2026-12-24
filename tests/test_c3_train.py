@@ -1,5 +1,6 @@
 """The Cosmos3 trainer and generator end to end on a tiny random model and two synthetic episodes (CPU)."""
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -15,7 +16,7 @@ from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
 from PIL import Image
 
 from tools.analysis import compare_runs
-from wmgen.c3 import encode, follow, gen, n1, pose, reader, train, weights, zeroshot
+from wmgen.c3 import carry_on, encode, follow, gen, n1, pose, reader, train, weights, zeroshot
 from wmgen import mirrored
 from wmgen.video_io import read_mp4
 
@@ -122,6 +123,73 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual(torch.load(self.root / "x" / "resume.pt", weights_only=False)["seen"], 16)
 
         self.generate(moved / "adapter_0000020.pt")
+
+    def test_carry_on(self):
+        """A run goes on elsewhere with its own settings and comes back; only one machine trains it at a time."""
+        here, shared, there = self.root / "here", self.root / "shared", self.root / "there"
+        self.train(here, 8, "--action-dropout", "0.3", "--milestone", "0")
+        self.assertEqual(carry_on.put(here, shared), (8, 8))
+        with self.assertRaisesRegex(SystemExit, "already holds a state at clip 8"):
+            carry_on.put(here, shared)
+        with self.assertRaisesRegex(SystemExit, "already seen"):
+            carry_on.put(here, shared, 4)
+        self.assertEqual([p.name for p in here.iterdir() if p.is_dir()], [])
+
+        def go(out: Path, samples: int, machine: str, **kw) -> list[int]:
+            with mock.patch.object(carry_on, "MACHINE", machine):
+                argv = carry_on.go(shared, out, ["--samples", str(samples), "--batch", "4", "--accum", "1", "--snapshot", str(self.root / "snap"),
+                                                 "--train-root", str(self.root / "data"), "--workers", "0", "--val-every", "0", "--device", "cpu"], **kw)
+            with mock.patch.object(sys, "argv", ["train", *argv]):
+                train.main()
+            rows = [json.loads(line) for line in (out / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+            return [r["from_clip"] for r in rows if "from_clip" in r] + [rows[-1]["clip"]]
+
+        self.assertEqual(go(there, 16, "colab"), [0, 8, 16])
+        self.assertEqual(torch.load(there / "resume.pt", weights_only=False)["args"]["action_dropout"], 0.3)
+        with self.assertRaisesRegex(SystemExit, "colab trained this run"):
+            go(here, 24, "laptop")
+        self.assertEqual(go(here, 24, "laptop", take_over=True), [0, 8, 16, 24])  # its own state at clip 8 is older
+        self.assertTrue((here / "resume_before.pt").exists())
+
+        # a second branch: the same weights, other clips
+        self.assertEqual(carry_on.put(here, self.root / "branch", 32), (24, 32))
+        shared = self.root / "branch"
+        self.assertEqual(go(self.root / "second", 40, "colab"), [0, 8, 16, 32, 40])
+        a, b = (torch.load(d / "resume.pt", weights_only=False) for d in (here, self.root / "second"))
+        self.assertEqual((a["step"], b["step"], b["fresh_at"]), (6, 8, 6))
+
+    def test_a_reader_of_the_old_file_does_not_stop_the_training(self):
+        path, tries = self.root / "state.pt", []
+        replace = Path.replace
+
+        def busy(tmp, dst):
+            tries.append(dst)
+            if len(tries) < 3:
+                raise PermissionError("in use")
+            return replace(tmp, dst)
+        with mock.patch.object(Path, "replace", busy), mock.patch.object(train.time, "sleep"):
+            train.write(path, {"a": 1})
+        self.assertEqual((len(tries), torch.load(path)), (3, {"a": 1}))
+
+    def test_the_colab_notebook_knows_the_options(self):
+        """A session costs units and an hour of preparation before its first training step."""
+        cells = json.loads((Path(__file__).parents[1] / "colab" / "train_cosmos3_nano.ipynb").read_text(encoding="utf-8"))["cells"]
+        text = "".join("".join(c["source"]) + "\n" for c in cells if c["cell_type"] == "code")
+        for cell in (c for c in cells if c["cell_type"] == "code"):  # shell and magic lines aside, every cell is valid Python
+            compile(re.sub(r"(?m)^( *)!.*$", r"\1pass", "".join(cell["source"])), "cell", "exec")
+        lines = [line for line in text.splitlines() if "wmgen.c3.train" in line or "python -m $PROGRAM" in line]
+        self.assertEqual(len(lines), 2)
+        used = {w.strip("\"'") for line in lines for w in line.split() if w.startswith("--")}
+        self.assertLessEqual({"--shared", "--mirror", "--out", "--samples", "--max-hours"}, used)
+        self.assertLessEqual(used - {"--shared"}, {o for a in train.parser()._actions for o in a.option_strings})
+
+    def test_recipe_flags(self):
+        saved = vars(train.parser().parse_args(["--out", "x", *n1.ARMS["a"], *n1.RELEASED, "--size", "480", "640", "--motion-loss", "0.5"]))
+        again = vars(train.parser().parse_args(["--out", "y", *carry_on.recipe_flags(json.loads(json.dumps(saved, default=str)))]))
+        self.assertEqual({k: again[k] for k in train.RECIPE}, {k: saved[k] for k in train.RECIPE})
+        old = {k: v for k, v in saved.items() if k not in ("fix_mirrored", "action_input", "view")}  # from before these options
+        self.assertEqual(train.changed_settings(old, {**vars(train.parser().parse_args(["--out", "y", *carry_on.recipe_flags(old)])),
+                                                      "batch": saved["batch"], "accum": saved["accum"]}), {})
 
     def test_latent_log_and_joint_actions(self):
         """The latents kept on the side do not change the training; joint training continues a plain adapter."""
