@@ -197,14 +197,18 @@ def own_look(model):
 
 def may_move_both(judge, model=None):
     """-> problems: two arms move exactly if this was accepted, as measured here, with the network that is there now. A model that takes rough
-    videos as an input also needs a look of its own that does not speak against it."""
+    videos as an input also needs a look of its own that does not speak against it, and may not do without that look."""
     def found(name, key):
         path = os.path.join(vs.SCORES, f"{NAME}_{name}.json")
         r = vs.read_json(path) if os.path.exists(path) else {"state": "not there"}
-        return r["state"] == "done" and r["verdict"][key] and r["sha256"] == sha256(JUDGE)
+        return r["verdict"][key] and r["sha256"] == sha256(JUDGE) if r["state"] == "done" else None
 
-    right = found("both", "accepted") and (model is None or found("both_" + own_look(model), "uses_it"))
-    return [] if bool(judge) == right else [f"two arms {'may' if judge else 'never'} move, but what was measured says {'yes' if right else 'no'}"]
+    right = found("both", "accepted")
+    if right and model:
+        right = found("both_" + own_look(model), "uses_it")
+        if right is None:
+            return ["two arms may move, but nobody has measured yet whether that helps this model"]
+    return [] if bool(judge) == bool(right) else [f"two arms {'may' if judge else 'never'} move, but what was measured says {'yes' if right else 'no'}"]
 
 
 def judge_ways(better, against):
@@ -618,7 +622,7 @@ def check_cameras(folder, root, made="raw"):
     cameras = vs.read_json(folder, made, "cameras.json")
     before = vs.read_json(FOUND[root]) if os.path.exists(FOUND.get(root, "")) else {}
     lost = sorted(i for i, c in cameras.items() if c["used"] < RULE["sure_points"])
-    low = [i for i, c in cameras.items() if i not in lost and height(c["camera"]) < 0]
+    low = [i for i, c in cameras.items() if i not in lost and min(height(a["camera"]) for a in (c, c.get("second")) if a) < 0]
     bad = [f"{folder}: {len(low)} cameras look through the desk from below, e.g. {low[:3]}"] if low else []
     known = [i for i in cameras if i in before]
     flips, far = [i for i in known if (before[i]["used"] < RULE["sure_points"]) != (i in lost)], []
@@ -814,8 +818,9 @@ def both(report, args):
     gain = {m: scores["both", m]["T"] - scores["first", m]["T"] for m in vs.IDMS}
     if args.model:
         d = sum(gain.values()) / len(gain)
-        report["verdict"] = {"windows": len(d), "mean": float(d.mean()), "se": float(d.sem()), **{m: float(x.mean()) for m, x in gain.items()}, "uses_it": bool(d.mean() <= 0)}
-        theirs, at = {"windows": lead["windows"], **lead["both - first"], "uses_it": lead["uses it"]}, vs.SAME_SCORE
+        report["verdict"] = {"windows": len(d), "mean": float(d.mean()), "se": float(d.sem()), **{m: float(x.mean()) for m, x in gain.items()},
+                             "rough_only": numbers_left_out(args.model, size["adapter_clips"]), "uses_it": bool(d.mean() <= 0)}
+        theirs, at = {**lead, **lead["both - first"], "uses_it": lead["uses it"]}, vs.SAME_SCORE
     else:
         w = pd.read_csv(TRIED).assign(robot=lambda t: t.user + "/" + t.dataset, episode=lambda t: t.episode_index)
         report["verdict"] = judge_both(gain, w.set_index(np.array([f"arm_{i:06d}" for i in range(len(w))])))

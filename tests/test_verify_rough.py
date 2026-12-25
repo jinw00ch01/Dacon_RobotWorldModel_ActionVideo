@@ -283,7 +283,9 @@ class RulesTest(unittest.TestCase):
             asked = lambda: [len(vr.may_move_both(judge, m)) for judge, m in (("j1", None), ("j1", model), (None, model))]
             self.assertEqual(asked(), [1, 1, 0])
             write("both", verdict={"accepted": True})
-            self.assertEqual(asked(), [0, 1, 0])  # this model has not looked yet
+            self.assertEqual(asked(), [0, 1, 1])  # this model has not looked yet: then nobody knows, with the option or without it
+            write("both_r1_adapter_0064000", state="videos checked")
+            self.assertEqual(asked(), [0, 1, 1])
             for uses, problems in ((False, [0, 1, 0]), (True, [0, 0, 1])):
                 write("both_r1_adapter_0064000", verdict={"uses_it": uses})
                 self.assertEqual(asked(), problems)
@@ -524,11 +526,12 @@ class FlowTest(unittest.TestCase):
             gain = {m: pd.Series(np.linspace(-0.05, 0.01, len(some)) + (uses is False) * 0.04, some) for m in vs.IDMS}
             told = match_check.read(w.set_index("sample_id"), gain)
             if uses is not None:
-                told = {"windows": len(some), "both - first": {"mean": float(gain["idm_v1"].mean()), "se": 0.0, "idm_v1": 0.0}, "uses it": uses}
-                told["both - first"].update(se=float(gain["idm_v1"].sem()), idm_v1=float(gain["idm_v1"].mean()))
+                both = {"mean": float(gain["idm_v1"].mean()), "se": float(gain["idm_v1"].sem()), "idm_v1": float(gain["idm_v1"].mean())}
+                told = {"windows": len(some), "rough_only": True, "both - first": both, "uses it": uses}
             model = str(d / "r1" / "adapter_0064000.pt")
             files = {"clips/windows.csv": w.to_csv(index=False), "both/cameras.json": json.dumps(found), "check.json": json.dumps({**told, **(lead or {})}),
-                     "first/known.json": json.dumps({i: {**found[i], "second": None} for i in some}), "judge.pt": "weights"}
+                     "first/known.json": json.dumps({i: {**found[i], "second": None} for i in some}), "judge.pt": "weights",
+                     "r1/log.jsonl": json.dumps({"clip": 64000, "val": {"act_0.3": 0.2, "rough_0.3": 0.1}})}
             for name, text in {**files, **wrong}.items():
                 (d / (vr.own_look(model) if uses is not None and name == "check.json" else "") / name).parent.mkdir(parents=True, exist_ok=True)
                 (d / (vr.own_look(model) if uses is not None and name == "check.json" else "") / name).write_text(text)
@@ -560,7 +563,7 @@ class FlowTest(unittest.TestCase):
         for uses in (True, False):
             r, asked = self.both(uses=uses)
             self.assertEqual((r["problems"], r["verdict"]["uses_it"], r["verdict"]["windows"], len(asked)), ([], uses, 48, 3))
-        for lead in ({"windows": 47}, {"uses it": False}, {"both - first": {"mean": 1.0}}):
+        for lead in ({"windows": 47}, {"uses it": False}, {"both - first": {"mean": 1.0}}, {"rough_only": False}):
             self.assertEqual(len(self.both(uses=True, lead=lead)[0]["problems"]), 1, lead)
 
     def test_what_the_gate_got_wrong(self):
@@ -911,7 +914,8 @@ class InputTest(unittest.TestCase):
         self.before = {}  # nobody has looked at these pictures before
         self.assertEqual(self.problems(), [])
         self.cameras[self.ids[0]]["camera"] = [-0.1, 0.5, 0.0, 0.0, -0.1, 0.0, 0.9]
-        self.assertIn("1 cameras look through the desk", self.problems()[0])
+        self.cameras[self.ids[1]]["second"] = {**self.cameras[self.ids[0]]}
+        self.assertIn("2 cameras look through the desk", self.problems()[0])
 
     def test_two_arms(self):
         judge = self.d / "judge.pt"

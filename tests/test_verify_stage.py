@@ -356,7 +356,7 @@ class WholeCheckTest(unittest.TestCase):
         flags = {"flags": self.FLAGS + " --judge j1"}
         code, report, _, compared = self.check(**flags, more=["--judge", "j1"], both=(True, True))
         self.assertEqual((code, report["problems"], {judge for *_, judge in compared}, len(compared)), (0, [], {"j1"}, 9))
-        for n, change in ((0, {"both": (True, False)}), (0, {"both": (False, None)}), (1, {"both": (True, True)}), (1, flags),
+        for n, change in ((0, {"both": (True, False)}), (0, {"both": (False, None)}), (1, {"both": (True, True)}), (1, {"both": (True, None)}), (1, flags),
                           (1, {**flags, "more": ["--judge", "j1"], "both": (True, False)}), (2, {**flags, "both": (True, True)})):
             self.assertEqual(len(self.check(**change)[1]["problems"]), n, change)
 
