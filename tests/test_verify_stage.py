@@ -11,6 +11,7 @@ import torch
 from tests.test_v5_gate import scores
 from tools.verify import verify_stage as vs
 from wmgen import v5_gate
+from wmgen.c3 import stage
 from wmgen.mirrored import turn_round
 
 
@@ -96,6 +97,16 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(vs.choose_guidance(t, moved, 0.30), 2)  # 1 moves just right, but its T is too high
         self.assertEqual(vs.choose_guidance({**t, 2: 0.2471}, moved, 0.35), 3)
         self.assertEqual(vs.choose_guidance(t, {**moved, 2: 0.5, 3: 0.25}, 0.375), 2)  # as near: the smaller one
+
+    def test_the_guidance_rule_is_the_one_of_the_sweep(self):
+        rng, seen = np.random.default_rng(1), set()
+        for i in range(500):
+            n = 4 + i % 2
+            t, moved = ({g: float(round(v, d)) for g, v in enumerate(x)} for x, d in ((rng.normal(0.25, 0.004, n), 4), (rng.uniform(0.2, 0.5, n), 2)))
+            ours = vs.choose_guidance(t, moved, 0.4)
+            self.assertEqual(ours, stage.choose(t, moved, 0.4), (t, moved))
+            seen.add(ours)
+        self.assertEqual(seen, set(range(5)))
 
     def sweep(self, t, moved, true, made, choice, off=0.0):
         """check_sweep on made-up scores. made: the guidances with videos; choice: what the gate wrote down; off: the error of its T."""
