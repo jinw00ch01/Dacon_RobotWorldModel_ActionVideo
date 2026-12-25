@@ -9,6 +9,8 @@ likelihood of the commanded motion, and --samples n makes n videos per image and
 --choose names other judges for that choice (wmgen.c3.choose), --keep-all keeps every sample and what the judges said.
 --jump s goes from pure noise to noise level s in one step (wmgen.long_step). --repaint s averages the --samples videos instead of
 choosing one and draws the mean again from noise level s.
+--rough names a folder with a rough video of every clip (wmgen.arm.rough: the arm of the given image carried along by the commands).
+The sampler starts from it at noise level --rough-level, and down to --rough-hold it is put back wherever it differs from the image.
 Without --adapter the untouched release makes the videos, with the actions as --action-input says (wmgen.c3.pose).
 """
 from __future__ import annotations
@@ -35,10 +37,12 @@ from wmgen.c3.train import load_trainable
 from wmgen.conventions import looks_newer, to_older
 from wmgen.mirrored import looks_mirrored, turn_round
 from wmgen.offset_route import ENVELOPES, load_envelope, routed_joints
-from wmgen.video_io import NUM_FRAMES, write_mp4
+from wmgen.video_io import NUM_FRAMES, read_mp4, write_mp4
 from wmscore import data as wdata
 
 LATENT_FRAMES = 1 + (cl.CLIP - 1) // tw.TEMPORAL
+LATENT_PIXELS = 16  # of the video per latent place, in both directions
+ROUGH_CHANGE = 20  # a grey level difference from the given image by which a place of a rough video counts as moved
 MIRRORED_AT = 3.0  # threshold of wmgen.mirrored, chosen before any result (docs/STATUS.md 29)
 
 
@@ -99,16 +103,27 @@ class Steer:
         return push * (self.limit / size.clamp(min=self.limit)).view(-1, 1, 1, 1, 1)
 
 
+def moved_places(rough: torch.Tensor) -> torch.Tensor:
+    """(B, 17, H, W, 3) uint8 rough videos -> (B, 1, T - 1, h, w): 1 for the latent places after the first frame in which the
+    video differs from its first frame."""
+    x = rough.permute(0, 1, 4, 2, 3).float()
+    x = F.avg_pool2d(x.flatten(0, 1), 4).unflatten(0, x.shape[:2])  # single pixels do not count
+    apart = (x[:, 1:] - x[:, :1]).abs().amax(dim=2)  # (B, 16, H / 4, W / 4)
+    apart = F.max_pool3d(apart[:, None], (tw.TEMPORAL, LATENT_PIXELS // 4, LATENT_PIXELS // 4))
+    return (apart > ROUGH_CHANGE).float()
+
+
 @torch.no_grad()
 def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: int, shift: float, guidance: float,
            seed: int, steer: Steer | None = None, want: torch.Tensor | None = None, jump: float = 0.0,
-           first_guidance: float | None = None, begin: torch.Tensor | None = None) -> torch.Tensor:
+           first_guidance: float | None = None, begin: torch.Tensor | None = None, places: torch.Tensor | None = None,
+           hold: float = 0.0) -> torch.Tensor:
     """first (B, C, 1, h, w) clean latents of the given images -> (B, C, T, h, w). Every clip starts from the same noise.
     want (B, 16, 6): the commanded relative actions in z units, for `steer`. jump, first_guidance: see wmgen.long_step. begin: latents of a video to repaint from noise
-    level `jump` instead of starting from pure noise."""
+    level `jump` instead of starting from pure noise; at the `places` it is put back after every step down to noise level `hold`."""
     b, c, _, h, w = first.shape
     noise = torch.randn(c, LATENT_FRAMES - 1, h, w, generator=torch.Generator().manual_seed(seed)).to(first)
-    x = noise.expand(b, -1, -1, -1, -1)
+    x = noise = noise.expand(b, -1, -1, -1, -1)
     scheduler = wt.make_scheduler(steps, shift)
     land = long_step.landing(scheduler, jump)
     if begin is not None:
@@ -127,6 +142,10 @@ def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: 
         if steer is not None:
             v = v + steer.push(lat, sigma, want, v)
         x = long_step.step(scheduler, i, land, v, t, x)
+        s = float(scheduler.sigmas[i + 1])
+        if places is not None and s >= hold > 0:
+            x = places * ((1 - s) * begin[:, :, 1:] + s * noise) + (1 - places) * x
+            scheduler.last_sample = None  # else the sampler's corrector goes back to the state before this
     return torch.cat([first, x], dim=2)
 
 
@@ -134,14 +153,20 @@ def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: 
 def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: torch.Tensor, height: int, width: int,
              steps: int, shift: float, guidance: float, seed: int, steer: Steer | None = None, want: torch.Tensor | None = None,
              samples: int = 1, notes: list | None = None, jump: float = 0.0, first_guidance: float | None = None,
-             repaint: float = 0.0, chooser: ch.Chooser | None = None, keep=None) -> list[np.ndarray]:
+             repaint: float = 0.0, chooser: ch.Chooser | None = None, keep=None, rough: np.ndarray | None = None,
+             rough_level: float = 0.0, rough_hold: float = 0.0) -> list[np.ndarray]:
     """One 16-frame uint8 video per image; frame 0 is the image itself. Of several samples the one stays whose motion the
     reader (or the chooser) finds closest to the commanded one; with `repaint` their mean is drawn again from that noise level
-    instead. notes: receives the reader's error of every sample, one row per image. keep: called with the latents of all samples."""
+    instead. notes: receives the reader's error of every sample, one row per image. keep: called with the latents of all samples.
+    rough (B, 17, height, width, 3): videos from which every sample starts at noise level `rough_level`, see sample."""
     small = torch.from_numpy(np.stack([cl.resize_clip(im[None], height, width) for im in images]))
     first = vae.encode(small)
     want = None if want is None else want.to(vae.device)
-    lats = [sample(model, first, feats.to(vae.device), steps, shift, guidance, seed + k, steer, want, jump, first_guidance)
+    start = {}
+    if rough is not None:
+        rough = torch.from_numpy(rough)
+        jump, start = rough_level, {"begin": vae.encode(rough), "places": moved_places(rough).to(vae.device), "hold": rough_hold}
+    lats = [sample(model, first, feats.to(vae.device), steps, shift, guidance, seed + k, steer, want, jump, first_guidance, **start)
             for k in range(samples)]
     lat = lats[0]
     if repaint:
@@ -187,6 +212,17 @@ def load_adapted(snapshot: Path, adapter: Path | None, device, store: str, size:
     return model.eval(), state, (height, width), action_input
 
 
+def rough_videos(folder: Path, images: list[Path], height: int, width: int) -> np.ndarray:
+    """The rough videos of these images in the model's size, (B, 17, height, width, 3); one of 16 frames gets its last frame twice."""
+    out = []
+    for p in images:
+        v = read_mp4(folder / f"{p.stem}.mp4")
+        if len(v) not in (cl.CLIP - 1, cl.CLIP):
+            raise SystemExit(f"{folder / p.stem}.mp4 has {len(v)} frames")
+        out.append(cl.resize_clip(np.concatenate([v, v[-1:]])[: cl.CLIP], height, width))
+    return np.stack(out)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--snapshot", type=Path, default=None, help="default: the pinned weights in the Hugging Face cache")
@@ -214,6 +250,9 @@ def main() -> None:
     ap.add_argument("--idm", type=Path, default=None, help="our inverse dynamics model for --choose idm and both")
     ap.add_argument("--keep-all", type=Path, default=None, help="folder for every sample: s<k>/videos and what the judges said")
     ap.add_argument("--repaint", type=float, default=0.0, help="average the samples and draw their mean again from this noise level")
+    ap.add_argument("--rough", type=Path, default=None, help="folder with a rough video <id>.mp4 of every clip to start from")
+    ap.add_argument("--rough-level", type=float, default=0.9, help="noise level at which the sampler starts from it")
+    ap.add_argument("--rough-hold", type=float, default=0.0, help="noise level down to which its moved places are put back (0: never)")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -227,6 +266,8 @@ def main() -> None:
         raise SystemExit("--choose is for several --samples without --repaint, and idm and both need --idm")
     if args.keep_all is not None and not args.choose:
         raise SystemExit("--keep-all needs --choose")
+    if args.rough is not None and (args.jump or args.repaint):
+        raise SystemExit("--rough has a start of its own, so not with --jump or --repaint")
     if args.first_guidance is not None and not args.jump:
         raise SystemExit("--first-guidance needs --jump")
     device = torch.device(args.device)
@@ -272,7 +313,8 @@ def main() -> None:
 
         videos = generate(model, vae, images, torch.stack(feats), height, width, args.steps, shift, args.guidance, args.seed,
                           steer, torch.stack(want), args.samples, notes, args.jump, args.first_guidance, args.repaint, chooser,
-                          keep if args.keep_all is not None else None)
+                          keep if args.keep_all is not None else None,
+                          rough_videos(args.rough, chunk, height, width) if args.rough else None, args.rough_level, args.rough_hold)
         for p, frames in zip(chunk, videos):
             write_mp4(frames, args.out / f"{p.stem}.mp4")
         if notes:
@@ -284,6 +326,7 @@ def main() -> None:
              **({"jump": args.jump, "first_guidance": args.first_guidance} if args.jump else {}),
              **({"samples": args.samples, "repaint": args.repaint} if args.repaint else {}),
              **({"samples": args.samples, "choose": args.choose, "idm": str(args.idm)} if args.choose else {}),
+             **({"rough": str(args.rough), "rough_level": args.rough_level, "rough_hold": args.rough_hold} if args.rough else {}),
              **({"turned": counted["backwards"], "mirrored_at": MIRRORED_AT, "pose_hidden": hidden} if action_input.robot else {}),
              "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,
              **({"reader": str(args.reader), "reader_weight": args.reader_weight, "reader_limit": args.reader_limit,
