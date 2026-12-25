@@ -17,7 +17,7 @@ videos as an input (STATUS 48) also the cameras are checked, the network that fo
 actions as numbers too, and its windows are compared with those of submission 5 and of the candidate R0n for the hand-over.
 Writes C:/Dacon/WM_Shared/verify_scores/<gate folder, "/" as "_">.json after each part; exits non-zero on any problem.
 """
-import argparse, glob, hashlib, json, os, subprocess, sys, time
+import argparse, filecmp, glob, hashlib, json, os, subprocess, sys, time
 
 import numpy as np, pandas as pd
 
@@ -28,7 +28,8 @@ SCORES = os.path.join(SH, "verify_scores")
 FULL, SUB64 = os.path.join(SH, "holdout_v1"), os.path.join(SH, "holdout_v1_sub64")
 EVAL = os.path.join(REPO, "open", "data", "eval")
 EARLIER = os.path.join(SH, "submissions", "sub7")  # accepted by the board: reference for the anchor and the CSV format
-BASE = os.path.join(SH, "submissions", "sub5")  # what the candidate has to beat
+BASE = os.path.join(SH, "submissions", "sub5")
+BEST = os.path.join(SH, "submissions", "sub5_newer", "anchor_t20", "videos")  # what the board compares a candidate with
 IDMS = ("idm_v2", "idm_v1")
 TRUE64 = os.path.join(SUB64, "gt_videos")
 D1 = os.path.join(SH, "holdout_v1_sub64_d1")  # SUB64 with shifted commands
@@ -284,34 +285,40 @@ def expected_notes(root, mode, trained, converts, last=None, without=()):
 def check_settings(folder, model, want, root=None, trained=None, made="raw", without=()):
     """-> problems: what gen_stats.json says about the videos in folder against the registered settings, and against the
     reading of the commands in root. trained, without: see expected_notes; trained is None for v5, whose generator converts only
-    when told to. made: the folder in it with that file."""
+    when told to. made: the folder in it with that file. want["judge"], for a model that takes rough videos as an input: the network that says
+    when two arms move, see verify_rough.JUDGES."""
     g = {"newer": [], **read_json(folder, made, "gen_stats.json")}
     if root:
         converts = trained is not None or bool(want.get("convert_newer"))
         want = {**want, **expected_notes(root, want["abs_mode"], trained or {}, converts, g["n"], without)}
     bad = []
     if (trained or {}).get("rough"):  # its generator finds the cameras itself
-        from tools.verify.verify_rough import check_cameras, numbers_left_out
+        from tools.verify.verify_rough import JUDGES, check_cameras, numbers_left_out, sha256, two_arms
 
         bad, lost = check_cameras(folder, root, made)
-        want = {**want, "without_camera": lost, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None}
+        judge = JUDGES.get(want.get("judge"))
+        more, second = two_arms(folder, root, judge, made) if judge else ([], None)
+        bad += more
+        want = {**want, "without_camera": lost, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": judge,
+                "judge_sha256": judge and sha256(judge), "second": second}
     bad += [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
         bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
     return bad
 
 
-def check_run(gate, model, guidance):
+def check_run(gate, model, guidance, judge=None):
     """-> problems of a gate for a model that takes rough videos as an input: the generator must have run with the registered options alone,
-    and with the network that finds the cameras which was accepted. The sets themselves do not say which one it was."""
-    from tools.verify.verify_rough import same_bytes, the_finder
+    and with the network that finds the cameras which was accepted. The sets themselves do not say which one it was. judge: with it two arms
+    may move, which has to be what the tests of that say."""
+    from tools.verify.verify_rough import may_move_both, same_bytes, the_finder
 
     run, made = read_json(gate, "run_args.json"), read_json(gate, "full", "raw", "gen_stats.json")
     want = {"generator": "wmgen.c3.gen", "true_angles": True,
-            "gen_flags": f"--guidance {guidance} --steps 30 --seed 0 --abs-mode auto" + " --rough-only" * bool(made["rough_only"])}
+            "gen_flags": f"--guidance {guidance} --steps 30 --seed 0 --abs-mode auto" + " --rough-only" * bool(made["rough_only"]) + (f" --judge {judge}" if judge else "")}
     bad = [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in want.items() if run.get(k) != v]
     beside, finder = os.path.join(os.path.dirname(model), "finder.pt"), the_finder()
-    return bad + ([] if same_bytes(beside, finder) else [f"{beside} is not the accepted network {finder}"])
+    return bad + may_move_both(judge, model) + ([] if same_bytes(beside, finder) else [f"{beside} is not the accepted network {finder}"])
 
 
 def check_eval(sub, anchor, how_made):
@@ -371,12 +378,14 @@ def main():
     ap.add_argument("--adapter", help="instead of --run and --step: the one checkpoint that is judged")
     ap.add_argument("--sweep", help="folder of the sub64 videos (g0 to g3 or g4) that chose the guidance")
     ap.add_argument("--net-blowups", action="store_true", help="registered for this candidate, as in wmgen.v5_gate")
+    ap.add_argument("--judge", help="for a model that takes rough videos as an input: the network that says when two arms move, as j1")
     ap.add_argument("--expect", nargs="*", default=[], metavar="KEY=JSON", help=f"registered settings other than {SETTINGS}")
     ap.add_argument("--trained", nargs="*", default=[], metavar="KEY=JSON", help="with --adapter: registered settings of its training")
     args = ap.parse_args()
+    os.environ.setdefault("OMP_NUM_THREADS", "3")  # a training may need the other cores
     sys.path.insert(0, REPO)
     tag = os.path.relpath(args.gate, SH).replace(os.sep, "_")
-    want = {**SETTINGS, **settings(args.expect)}
+    want = {**SETTINGS, **settings(args.expect), **({"judge": args.judge} if args.judge else {})}
     if args.adapter:
         model, sources = args.adapter, []
     else:
@@ -428,11 +437,11 @@ def main():
         report["problems"] += check_settings(folder, model, {**want, "abs_mode": abs_mode}, inputs, trained)
         sets[part] = score_part(args.gate, tag, part, sets.get("full"))
     ours = report["ours"] = judge(sets, bases, args.net_blowups, pose)
+    arm = "raw" if ours["anchor"] == "none" else "t20"
     if (trained or {}).get("rough"):
         from tools.verify.verify_rough import beside
 
-        report["problems"] += check_run(args.gate, model, want["guidance"])
-        arm, _ = better_anchor(sets["full"])
+        report["problems"] += check_run(args.gate, model, want["guidance"], args.judge)
         report["beside"] = beside({m: sets["full"][arm, m] for m in IDMS}, f"{tag}_full_{arm}")
     gates = [g for g in ("G1", "G2", "G3") if g in ours]
     report["lead"] = {"anchor": lead["anchor_choice"]["anchor"], **{g: lead.get(g, {}).get("pass") for g in gates}, "PASS": lead["PASS"],
@@ -452,6 +461,8 @@ def main():
     bad, report["eval"] = check_eval(args.submission, ours["anchor"],
                                      lambda folder: check_settings(folder, model, {**want, "abs_mode": "auto"}, EVAL, trained))
     report["problems"] += bad
+    _, *other = filecmp.cmpfiles(arms_of(args.submission)[arm], BEST, os.listdir(BEST), shallow=False)
+    report["eval"]["changed"] = sum(map(len, other))
     save("done")
     return 1 if report["problems"] else 0
 

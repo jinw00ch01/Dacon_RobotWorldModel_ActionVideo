@@ -7,11 +7,12 @@ here from the text, not from wmgen.arm.stage; the scores are our own (tools/veri
   python tools/verify/verify_rough.py finder     is the second training of the network that finds the arm taken? The gate needs the answer
   python tools/verify/verify_rough.py draw       a small network draws the arm of the rough videos: is one of its four ways worth a gate, and
                                                  does the video model get its videos instead of the rough ones?
-  python tools/verify/verify_rough.py match      where two arms are to be seen, may another network say which one the commands are for?
+  python tools/verify/verify_rough.py both [--model <adapter>]   may both arms move where nobody knows which one is commanded? With --model:
+                                                 does that also help this model, which takes rough videos as an input?
   python -m wm_ops job start --kind cpu --timeout 216000 --name verify-r0 -- <py> tools/verify/verify_rough.py gate [--judge j1] [--drawer p1] [--level 0.75 --painter n1]
       Waits for the gate of the candidate and, if it passed, for its CSV. The eval videos are never scored. A candidate that a network has
-      drawn, or whose cameras another network has chosen, also needs --gate and --submission, is compared with the candidate before it, and
-      has a report of its own.
+      drawn, or in which another network has let two arms move, also needs --gate and --submission, is compared with the candidate before
+      it, and has a report of its own.
 
 Each also measures what the registered numbers leave out: standard errors and 95% ranges when whole robots or uploaders are drawn,
 because windows of one scene share the error of its camera, and how far the cameras found in one picture are from those fitted to
@@ -19,7 +20,7 @@ the robots' whole videos, next to the errors that the training of the video mode
 Writes C:/Dacon/WM_Shared/verify_scores/rough_<what>.json (rough_gate_p1_n1_0.9.json for a gate with --drawer p1 --painter n1 --level 0.9);
 exits non-zero on any problem.
 """
-import argparse, glob, hashlib, json, os, re, sys, time
+import argparse, filecmp, glob, hashlib, json, os, re, sys, time
 
 import numpy as np, pandas as pd
 
@@ -43,7 +44,7 @@ NAME, DRAWS = "rough", 20000  # of our files in verify_scores; random draws for 
 CODING = 1.0  # by which a network's video may differ from what it draws here, the mean of 0..255: coding (0.3) and half precision (0.6 to 0.9)
 RULE = {"gain": 0.015, "followed": 0.9, "sure_points": 5, "levels": (0.9, 0.75, 0.6), "better": 0.005, "like": 1.5,
         "sure": 2.5, "unseen_robots": 0.7,  # of a network that draws: standard errors against the candidate before it; see judge_input
-        "far": 100, "surer": 1.0, "right_arm": 0.5, "helped": 4, "other_robots": 0.005, "changed": 4}  # of the judge: chosen, judge_match, judge_changed
+        "others": 0.003}  # of two arms that move: see judge_both
 PAINTERS = {  # who draws rough videos again: the model, its options, and what its own gen_stats.json has to say at noise level s
     "sub5": (os.path.join(vs.SH, "cosmos_ac", "runs", "v2_long", "adapter_016000.pt"),  # as sub5_newer was made
              ["--guidance", "3", "--steps", "30", "--seed", "0", "--abs-mode", "auto", "--convert-newer"], "repaint",
@@ -60,18 +61,22 @@ R0N_SETS = {**{root: os.path.join(R0N, part) for root, part in ((vs.FULL, "full"
 JUDGE = os.path.join(ARM, "match", "judge.pt")  # says which of two arms is bent like the readings (STATUS 48 (퍼)), and its registered training
 JUDGED = {"steps": "6000", "batch": "40", "lr": "0.0003", "cut": "0.7", "most": "300", "seed": "0"}
 JUDGES = {"j1": JUDGE}
+BOTH = os.path.join(ARM, "match", "both")  # where it was tried to move both arms if it prefers the second (STATUS 48 (노)), on these windows,
+TRIED = os.path.join(vs.REPO, "configs", "splits", "holdout_v1_arm_windows.csv")  # and those about which something was known before
+KNOWN = (3, 14, 19, 63, 85, 86, 87, 88, 100, 126, 143, 155, 162, 183, 184, 203, 204, 205, 206, 207, 208, 223, 229)
 DRAWERS = {"p1": os.path.join(ARM, "paint1", "paint.pt")}  # networks that draw the arm of the rough videos (STATUS 48 (커)),
 DRAWN = {"p1": {"first": 0, "clips": 48000, "batch": 3, "frames": 6, "lr": 3e-4, "warmup": 200, "ema": 0.999, "seed": 0, "size": [256, 320],  # and
                 "widths": [32, 64, 128, 256, 384], "features": 0.1, "share": 0.002, "reach": 4, "recolour": 0.5,  # their registered
                 "errors": {"turned": 2.0, "moved": 15.0, "spread": 0.7, "scaled": 0.03, "zero": 1.0}}}  # trainings, on the first clips of
 PLAN = os.path.join(vs.SH, "c3", "runs", "r1", "plan.npz")  # this order
 FOUND = {**dict.fromkeys((vs.FULL, vs.SUB64, vs.NEW64), os.path.join(vs.REPO, "configs", "arm_val_cameras.json")),  # what the finder saw in the same
-         vs.EVAL: os.path.join(SUBMISSION, "raw", "cameras.json")}  # pictures before
+         vs.EVAL: os.path.join(SUBMISSION, "raw", "cameras.json"),  # pictures before
+         os.path.join(BOTH, "changed"): os.path.join(BOTH, "both", "cameras.json")}
 
 
 def parts(way):
     """'p1 n1 0.9' -> ('p1', 'n1', 0.9): who draws the arm of the rough videos, and who draws the videos again from which noise level.
-    None are the rough videos as they are. For who chooses between two arms see `judge_in`."""
+    None are the rough videos as they are. For who says when two arms move see `judge_in`."""
     words = [w for w in (way or "").split() if w not in JUDGES]
     drawer = words.pop(0) if words and words[0] in DRAWERS else None
     painter, level = words or (None, 0)
@@ -79,7 +84,7 @@ def parts(way):
 
 
 def judge_in(way):
-    """'j1 n1 0.9' -> 'j1': the network that chooses between two arms"""
+    """'j1 n1 0.9' -> 'j1': the network that says when two arms move"""
     return next((w for w in (way or "").split() if w in JUDGES), None)
 
 
@@ -162,23 +167,48 @@ def judge_unseen(d):
     return d["n"] == 128 and d["T"]["mean"] <= -RULE["gain"] and everywhere and d["visual"]["mean"] <= 0 and d["followed"] >= RULE["followed"]
 
 
-def judge_changed(gain):
-    """gain: T against the candidate before, one for each of the 128 windows that has another video. Two standard errors are not enough for
-    a few windows, so these have to be as many as the t distribution asks for."""
+def judge_both(gain, w):
+    """docs/STATUS.md 48 (노). gain: {idm: T with both arms minus T with the first alone} of the windows in which two arms move; in the others
+    the videos are the same. w: robot and episode of all windows, by sample_id."""
     from scipy.stats import t as student
 
-    n, few = len(gain), {"windows": sorted(gain.index), "mean": float(gain.mean()) if len(gain) else None}
-    if n < RULE["changed"]:
-        return {**few, "surely_lower": False}
-    se, times = float(gain.std(ddof=1) / np.sqrt(n)), float(student.ppf(0.975, n - 1))
-    return {**few, "se": se, "times": times, "surely_lower": few["mean"] + times * se < 0, "T": gain.round(4).to_dict()}
+    each = pd.DataFrame(gain).reindex(w.index).fillna(0.0)
+    d, beside, known = each.mean(axis=1), w.robot.str.startswith("bensprenger/"), w.index.isin([f"arm_{i:06d}" for i in KNOWN])
+
+    def over(on):
+        total = (d[on] - d[on].mean()).groupby([w.robot[on], w.episode[on]]).sum()  # windows of one episode are alike
+        n, mean = len(total), float(d[on].mean())
+        se = float(np.sqrt(n / (n - 1) * (total**2).sum()) / on.sum())
+        return {"windows": int(on.sum()), "episodes": n, "mean": mean, "se": se, "upper": mean + float(student.ppf(0.95, n - 1)) * se,
+                **{m: float(x[on].mean()) for m, x in each.items()}}
+
+    moved = pd.Series(w.index.isin(next(iter(gain.values())).index), w.index)
+    out = {"two_arms_move_in": int(moved.sum()), "beside_another_arm": over(beside), "others": over(~beside),
+           "without_what_was_known": {"beside_another_arm": over(beside & ~known), "others": over(~beside & ~known)},
+           "by_robot": {k: {"mean": round(float(x.mean()), 5), "two_arms_move_in": int(moved[x.index].sum()), "windows": len(x)} for k, x in d.groupby(w.robot)}}
+    ok = [out["beside_another_arm"]["upper"] < 0, out["others"]["mean"] <= RULE["others"]]
+    return {**out, "conditions": ok, "accepted": all(ok)}
 
 
-def may_run_judged(judge):
-    """-> problems: the network that chooses between two arms has to have met its three conditions, as measured here."""
-    found = vs.read_json(vs.SCORES, f"{NAME}_match.json")
-    bad = [] if found["state"] == "done" and found["verdict"]["taken"] else ["the gate is run though the judge has not met its conditions"]
-    return bad + ([] if found["sha256"] == sha256(JUDGES[judge]) else ["the judge is not the one that was measured"])
+def own_look(model):
+    """'.../r1/adapter_0064000.pt' -> 'r1_adapter_0064000': the folder in BOTH with the videos that this model makes of the changed windows"""
+    return f"{os.path.basename(os.path.dirname(model))}_{os.path.splitext(os.path.basename(model))[0]}"
+
+
+def may_move_both(judge, model=None):
+    """-> problems: two arms move exactly if this was accepted, as measured here, with the network that is there now. A model that takes rough
+    videos as an input also needs a look of its own that does not speak against it, and may not do without that look."""
+    def found(name, key):
+        path = os.path.join(vs.SCORES, f"{NAME}_{name}.json")
+        r = vs.read_json(path) if os.path.exists(path) else {"state": "not there"}
+        return r["verdict"][key] and r["sha256"] == sha256(JUDGE) if r["state"] == "done" else None
+
+    right = found("both", "accepted")
+    if right and model:
+        right = found("both_" + own_look(model), "uses_it")
+        if right is None:
+            return ["two arms may move, but nobody has measured yet whether that helps this model"]
+    return [] if bool(judge) == bool(right) else [f"two arms {'may' if judge else 'never'} move, but what was measured says {'yes' if right else 'no'}"]
 
 
 def judge_ways(better, against):
@@ -316,19 +346,19 @@ def check_drawn(folder, root, way, lost, every=8):
     return [f"{folder}: {len(wrong)} videos are not what the network draws, e.g. {wrong[:3]}"] if wrong else []
 
 
-def check_set(folder, finder, root, way=None, draw=True, cameras_from=None):
+def check_set(folder, finder, root, way=None, draw=True, cameras_from=None, raw="raw"):
     """-> problems of one set of videos: what gen_stats.json says, the clips without a camera, and that the rough videos are what the
     recorded cameras and the clip's own commands give (drawn again here). way: see `parts`. cameras_from: the file with the cameras, if the
-    finder was not to look again."""
+    finder was not to look again. raw: the folder in it with that file. Without a fallback every clip has a rough video."""
     import torch
     from PIL import Image
     from tools.verify.feature_scores import read_video
     from wmgen.arm import rough
     from wmgen.c3.pose import measured
 
-    g, cameras = (vs.read_json(folder, "raw", f) for f in ("gen_stats.json", "cameras.json"))
-    ids, made = clips(root), os.path.join(folder, "raw", "rough" if way else "videos")
-    drawer, painter, level = parts(way)
+    g, cameras = (vs.read_json(folder, raw, f) for f in ("gen_stats.json", "cameras.json"))
+    (drawer, painter, level), judge, fallback = parts(way), judge_in(way), FALLBACK.get(root)
+    ids, made = clips(root), os.path.join(folder, raw, "rough" if drawer or painter else "videos")
     if root == vs.D1:  # the shifts that this set puts on the commands confuse the rule for how they are written; its videos follow its answers
         told, ways = {i: w for w in ("newer", "turned") for i in g[w]}, {}
         read = {i: commands(root, i, told.get(i)) for i in ids}
@@ -337,37 +367,34 @@ def check_set(folder, finder, root, way=None, draw=True, cameras_from=None):
         read = {i: commands(root, i) for i in ids}
         ways = {w: [i for i in ids if read[i][1] == w] for w in ("newer", "turned")}
     lost = [i for i in ids if cameras[i]["used"] < RULE["sure_points"]]
-    judge, kept = judge_in(way), []
-    if judge:  # the clips whose arm stays the same have the very videos of the candidate before
-        before = R0N_SETS[root]
+    more, second = two_arms(folder, root, JUDGES[judge], raw) if judge else ([], None)
+    before, kept = R0N_SETS[root] if judge and painter else None, []
+    if before:  # the clips in which no other arm moves have the very videos of the candidate before
         kept = [i for i in ids if i not in lost and all(map(os.path.exists, two := [os.path.join(f, "raw", "rough", i + ".mp4") for f in (before, folder)])) and same_bytes(*two)]
-    want = {"n": len(ids), **ways, "not_trusted": lost, "sure_points": RULE["sure_points"], "finished": lost,
+    want = {"n": len(ids), **ways, "not_trusted": lost, "sure_points": RULE["sure_points"], "finished": lost if fallback else [],
             **({"flags": PAINTERS[painter][1]} if painter else {}), "repaint": level or None, "drawer_sha256": sha256(DRAWERS[drawer]) if drawer else None,
-            "judge_sha256": sha256(JUDGES[judge]) if judge else None, "second": [i for i in ids if cameras[i]["second"]] if judge else None,
-            "kept": kept if judge else None}
-    files = {"adapter": finder, "fallback": FALLBACK[root], "cameras": cameras_from, "drawer": DRAWERS.get(drawer), "model": PAINTERS[painter][0] if painter else None,
-             "judge": JUDGES.get(judge), "like": os.path.join(before, "raw") if judge else None}
-    bad = [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
+            "judge_sha256": sha256(JUDGES[judge]) if judge else None, "second": second, "kept": kept if before else None}
+    files = {"adapter": finder, "fallback": fallback, "cameras": cameras_from, "drawer": DRAWERS.get(drawer), "model": PAINTERS[painter][0] if painter else None,
+             "judge": JUDGES.get(judge), "like": os.path.join(before, "raw") if before else None}
+    bad = more + [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     bad += [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in files.items() if not (vs.same_file(str(g.get(k)), v) if v and g.get(k) else v == g.get(k))]
-    if folder != os.path.join(LOOK, "full") and (low := [i for i in ids if i not in lost and height(cameras[i]["camera"]) < 0]):
+    arms = {i: [c for c in (cameras[i], cameras[i].get("second")) if c] for i in ids}
+    if folder != os.path.join(LOOK, "full") and (low := [i for i in ids if i not in lost and min(height(c["camera"]) for c in arms[i]) < 0]):
         bad.append(f"{folder}: {len(low)} cameras look through the desk from below, e.g. {low[:3]}")  # as some in `look`, before STATUS 48 (파)
     bad += check_painter(folder, root, way, lost + kept) if painter else []
-    if judge:
-        for videos in filter(os.path.isdir, arms_of(folder).values()):
-            if other := [i for i in kept if not same_bytes(*(os.path.join(f, os.path.relpath(videos, folder), i + ".mp4") for f in (before, folder)))]:
-                bad.append(f"{videos}: {len(other)} clips have the rough video of before, but another one that counts, e.g. {other[:3]}")
-        bad += check_choice(folder, root, judge, finder, read, cameras) if draw else []
-    bad += check_drawn(folder, root, way, lost) if drawer and draw else []
-    for videos in filter(os.path.isdir, arms_of(folder).values()):  # a finished video gets no second anchor
-        if other := [i for i in lost if not same_bytes(os.path.join(videos, i + ".mp4"), os.path.join(FALLBACK[root], i + ".mp4"))]:
+    for videos in filter(os.path.isdir, arms_of(folder).values()):
+        if other := [i for i in kept if not same_bytes(*(os.path.join(f, os.path.relpath(videos, folder), i + ".mp4") for f in (before, folder)))]:
+            bad.append(f"{videos}: {len(other)} clips have the rough video of before, but another one that counts, e.g. {other[:3]}")
+        if other := [i for i in lost if not same_bytes(os.path.join(videos, i + ".mp4"), os.path.join(fallback, i + ".mp4"))]:  # it gets no second anchor
             bad.append(f"{videos}: {len(other)} clips without a camera do not have the fallback's video, e.g. {other[:3]}")
+    bad += check_drawn(folder, root, way, lost) if drawer and draw else []
     wrong = []
-    for i in [i for i in ids if i not in lost] if draw else []:
-        picture = np.asarray(Image.open(os.path.join(root, "images", i + ".png")).convert("RGB"))
-        camera, zero = (torch.tensor(cameras[i][k], dtype=torch.float64) for k in ("camera", "zero"))
-        video, _ = rough.rough_video(picture, measured(torch.from_numpy(read[i][0]))[:16] + zero, camera, picture.shape[:2], source=1)
+    for i in [i for i in ids if i not in lost or not fallback] if draw else []:
+        picture, q, drawn = np.asarray(Image.open(os.path.join(root, "images", i + ".png")).convert("RGB")), measured(torch.from_numpy(read[i][0]))[:16], []
+        for camera, zero in ((torch.tensor(c[k], dtype=torch.float64) for k in ("camera", "zero")) for c in arms[i]):
+            drawn.append(rough.rough_video(picture, q + zero, camera, picture.shape[:2], source=1))
         have = np.stack(read_video(os.path.join(made, i + ".mp4"))).astype(int)
-        far = float((np.abs(have - video.numpy().astype(int)).max(-1) > 24).mean())
+        far = float((np.abs(have - together(*drawn).astype(int)).max(-1) > 24).mean())
         wrong += [i] if far > 2e-4 else []  # the coding of the file moves no pixel that far, two degrees of a joint move 0.1% to 5% of them
     if wrong:
         bad.append(f"{folder}: {len(wrong)} rough videos are not what their cameras and commands give, e.g. {wrong[:3]}")
@@ -394,24 +421,53 @@ def two_answers(looker, picture, q):
     return first, second, looker.judge(picture, q, [first, second])
 
 
-def check_choice(folder, root, judge, finder, read, cameras, every=8):
-    """-> problems: looks again, by the registered rule, at the pictures in which another arm was taken and at every 8th of the others. One in
-    ten may differ, since the generator rounds its numbers in another way on the GPU."""
+LOOKED = {}  # (clip, its first readings) -> two_answers: the sets of a gate show the same windows again
+
+
+def two_arms(folder, root, judge, made="raw", every=8):
+    """-> problems, the clips in which a second arm moves too (docs/STATUS.md 48 (노)): enough points agree with both answers, and the judge
+    prefers the second. Looks again at these pictures, at those in which only the points can have prevented it, since nobody writes down how
+    many agreed with an answer that is not used, and at every 8th of the others. One in ten may differ, since the generator rounds its
+    numbers in another way on the GPU."""
     import torch
     from PIL import Image
     from wmgen.c3.pose import measured
 
-    looker, ids, other = careful(finder, JUDGES[judge]), sorted(cameras), []
-    mine = [i for i in ids if cameras[i]["second"]] + [i for i in ids if not cameras[i]["second"]][::every]
+    g, cameras = (vs.read_json(folder, made, f) for f in ("gen_stats.json", "cameras.json"))
+    if any("scores" not in c for c in cameras.values()):
+        return [f"{folder}: nobody was asked when two arms move"], []
+    told, sure, network = {i: w for w in ("newer", "turned") for i in g.get(w, [])}, RULE["sure_points"], the_finder()
+    more = {i: round(c["scores"][1] - c["scores"][0], 2) for i, c in sorted(cameras.items())}
+    second = [i for i in more if cameras[i]["second"]]
+    wrong = [i for i in second if more[i] < 0 or min(cameras[i]["used"], cameras[i]["second"]["used"]) < sure]
+    bad = [f"{folder}: two arms move in {len(wrong)} clips against the rule, e.g. {wrong[:3]}"] if wrong else []
+    points = [i for i in more if i not in second and more[i] > 0 and cameras[i]["used"] >= sure]
+    mine, other, looker = second + points + [i for i in more if i not in second + points][::every], [], None
     for i in mine:
-        q = measured(torch.from_numpy(read[i][0]))[0]
-        first, second, scores = two_answers(looker, np.asarray(Image.open(os.path.join(root, "images", i + ".png")).convert("RGB")), q)
-        row = pd.DataFrame({"points2": [int(second["used"].sum())], "score1": scores[:1], "score2": scores[1:]})
-        r = second if (use := bool(chosen(row)[0])) else first
-        same = use == cameras[i]["second"] and (cameras[i]["used"] < RULE["sure_points"] or off(q[None], r["camera"], r["zero"], cameras[i])[0] <= 5)
-        other += [] if same else [i]
-    print(f"{folder}: looked again at {len(mine)} pictures, another answer in {other}", flush=True)
-    return [f"{folder}: {len(other)} of {len(mine)} pictures have another answer here, e.g. {other[:3]}"] if len(other) > max(1, 0.1 * len(mine)) else []
+        q = measured(torch.from_numpy(commands(root, i, told.get(i))[0]))[:1]
+        if (key := (i, *q[0].numpy().round(2))) not in LOOKED:
+            looker = looker or careful(network, judge)  # not kept: the scores that come next need the memory
+            LOOKED[key] = two_answers(looker, np.asarray(Image.open(os.path.join(root, "images", i + ".png")).convert("RGB")), q[0])
+        *found, scores = LOOKED[key]
+        use = scores[1] > scores[0] and min(int(r["used"].sum()) for r in found) >= sure
+        theirs = [c for c in (cameras[i], cameras[i]["second"]) if c and c["used"] >= sure]
+        if use != (i in second) or any(off(q, r["camera"], r["zero"], c)[0] > 5 for r, c in zip(found, theirs)):
+            other.append(i)
+    print(f"{folder}: two arms move in {len(second)} of {len(more)} clips; looked again at {len(mine)} pictures, another answer in {other}", flush=True)
+    return bad + ([f"{folder}: {len(other)} of {len(mine)} pictures have another answer here, e.g. {other[:3]}"] if len(other) > max(1, 0.1 * len(mine)) else []), second
+
+
+def together(first, *more):
+    """Rough videos of one picture with their marks, in each of which another arm moves -> the video in which all do. An arm covers what is
+    there, and the place that it has left shows the other arm if that one is there."""
+    from wmgen.arm.rough import FILLED, MOVED, PAINTED
+
+    video, marks = (x.numpy().copy() for x in first)
+    for v, m in ((v.numpy(), m.numpy()) for v, m in more):
+        here, there = (np.isin(x, (MOVED, PAINTED)) for x in (m, marks))
+        use = here | (m == FILLED) & ~there
+        video[use], marks[use] = v[use], m[use]
+    return video
 
 
 def check_finder(path):
@@ -529,69 +585,6 @@ def check_judge(path):
     return bad
 
 
-def chosen(t):
-    """t: a row for each picture. Is the second answer used instead of the first?"""
-    return (t.points2 >= RULE["sure_points"]) & (t.score2 > t.score1 + RULE["surer"])
-
-
-def two_looks(judge, every=40, part=(0, 1), most=100):
-    """The frames that the judge is measured on (STATUS 48 (퍼)): of each holdout robot 100, at even distances among those from episodes that
-    have no window of the gate. -> problems, a table with the answer that the finder gives at once and the one that it gives without that
-    arm in the picture: the median distance in pixels of the arm's points from where the fitted camera sees them, how many points agree
-    with the answer, and what the judge says of it. early: from an episode of the 64 windows for which the second look was thought out."""
-    from pathlib import Path
-
-    import torch
-    from wmgen.arm import learn
-
-    w, table, rows, bad = pd.read_csv(os.path.join(vs.FULL, "windows.csv")), fits(), [], []
-    w, early = w.assign(robot=w.user + "/" + w.dataset), w.sample_id.isin(clips(vs.SUB64))
-    looker = careful(the_finder(), judge)
-    keys = sorted(k for k, v in table.items() if v["episodes"] and v["split"] == "holdout")
-    assert set(keys) == set(w.robot)
-    for key in keys[part[0] :: part[1]]:
-        mine = w[w.robot == key]
-        gone, before = (set(mine[on].episode_index) for on in (~early[mine.index], early[mine.index]))
-        kept = {**table[key], "episodes": [e for e in table[key]["episodes"] if e not in gone]}
-        frames = learn.Frames([Path(ARM) / "holdout"], {key: kept}, [key], most=most)
-        with np.load(os.path.join(ARM, "holdout", key.replace("/", "__") + ".npz")) as z:
-            on = np.flatnonzero(np.isin(z["episode"], kept["episodes"]))
-            on = on[np.linspace(0, len(on) - 1, most).round().astype(int)] if len(on) > most else on
-            episodes, q = z["episode"][on], torch.from_numpy(z["q"][on])
-        if len(frames.jpg) != len(on) or not torch.equal(frames.q, q.float()):
-            bad.append(f"{key}: these are not the frames that the training takes")
-        for i, episode in enumerate(episodes):
-            picture = frames.read(i)[0]
-            first, second, scores = two_answers(looker, picture, frames.q[i])
-            row = {"robot": key, "frame": int(on[i]), "episode": int(episode), "early": bool(episode in before)}
-            for n, (r, s) in enumerate(zip((first, second), scores), 1):
-                row |= {f"px{n}": off(frames.q[i][None].double(), r["camera"], r["zero"], table[key])[0], f"points{n}": int(r["used"].sum()), f"score{n}": s, f"cost{n}": float(r["cost"])}
-            rows.append(row)
-            if i % every == 0:  # the generator does all this in one call
-                whole, use = looker(picture, frames.q[i]), bool(chosen(pd.DataFrame([row]))[0])
-                if whole["second"] != use or np.abs(np.subtract(whole["scores"], scores)).max() > 1e-4 or not torch.allclose(whole["camera"], (second if use else first)["camera"]):
-                    bad.append(f"{key} frame {on[i]}: the generator would take another answer than the registered rule")
-        print(key, len(episodes), "frames", time.strftime("%H:%M:%S"), flush=True)
-    return bad, pd.DataFrame(rows)
-
-
-def judge_match(t, trusted=True):
-    """docs/STATUS.md 48 (퍼): may the network choose between two arms? An answer is far if enough points agree with it and yet it lies more
-    than 100 pixels away; one that too few points agree with is not used at all. trusted=False: every answer counts, whatever agrees."""
-    t = t[t.px1.notna() & t.px2.notna()]
-    use, sure = chosen(t), RULE["sure_points"] if trusted else 0
-    far, near = (lambda n: (t[f"points{n}"] >= sure) & (t[f"px{n}"] > RULE["far"])), (lambda n: (t[f"points{n}"] >= sure) & (t[f"px{n}"] <= RULE["far"]))
-    before, after = far(1), far(2).where(use, far(1))
-    good, right = before & near(2) & use, t.robot.str.startswith("bensprenger/right_arm")
-    out = {"frames": len(t), "second_used": int(use.sum()), "right_arm": [int(before[right].sum()), int(after[right].sum())],
-           "far_to_near": int(good.sum()), "to_far": int((after & ~before).sum()),
-           "other_robots": [float(before[~right].mean()), float(after[~right].mean())],
-           "by_robot": {k: [int(before[g].sum()), int(after[g].sum()), int(use[g].sum()), len(g)] for k, g in t.groupby("robot").groups.items()}}
-    ok = [out["right_arm"][1] <= RULE["right_arm"] * out["right_arm"][0], out["far_to_near"] >= max(1, RULE["helped"] * out["to_far"]),
-          out["other_robots"][1] - out["other_robots"][0] <= RULE["other_robots"] + 1e-9]
-    return {**out, "conditions": ok, "taken": all(ok)}
-
-
 def the_finder():
     """The network that the gate has to use, by our own measurement (`finder`)."""
     if not os.path.exists(SECOND):
@@ -629,7 +622,7 @@ def check_cameras(folder, root, made="raw"):
     cameras = vs.read_json(folder, made, "cameras.json")
     before = vs.read_json(FOUND[root]) if os.path.exists(FOUND.get(root, "")) else {}
     lost = sorted(i for i, c in cameras.items() if c["used"] < RULE["sure_points"])
-    low = [i for i, c in cameras.items() if i not in lost and height(c["camera"]) < 0]
+    low = [i for i, c in cameras.items() if i not in lost and min(height(a["camera"]) for a in (c, c.get("second")) if a) < 0]
     bad = [f"{folder}: {len(low)} cameras look through the desk from below, e.g. {low[:3]}"] if low else []
     known = [i for i in cameras if i in before]
     flips, far = [i for i in known if (before[i]["used"] < RULE["sure_points"]) != (i in lost)], []
@@ -801,26 +794,64 @@ def finder(report, args):
     report["verdict"] = judge_finder(*report["ours"].values())
 
 
-def match(report, args):
-    """Only after the training has ended, as `finder`. A frame takes 7 seconds, and more threads do not help: --part 0/3, 1/3 and 2/3 look at
-    a third of the robots each (1 GiB each), then a call without --part judges."""
-    import torch
-
-    report["problems"] += check_judge(JUDGE)
+def both(report, args):
+    """docs/STATUS.md 48 (노): the rule for two arms on the windows that nothing else has shown, and with --model the look of a model that takes
+    rough videos as an input at those of them in which two arms move."""
+    name = "both_" + own_look(args.model) if args.model else "both"
+    folder, shown = os.path.join(BOTH, own_look(args.model)) if args.model else BOTH, os.path.join(BOTH, "changed")
+    vs.wait(lambda: os.path.exists(os.path.join(folder, "check.json")))
+    time.sleep(5)
+    lead, bad = vs.read_json(folder, "check.json"), report["problems"]
     report["sha256"] = sha256(JUDGE)
-    if args.part:
-        torch.set_num_threads(1)
-        bad, t = two_looks(JUDGE, part=args.part)
-        report["problems"] += bad
-        t.to_csv(os.path.join(vs.SCORES, f"{NAME}_match_frames_{args.part[0]}.csv"), index=False)
-        return
-    parts_ = [vs.read_json(vs.SCORES, f"{NAME}_match_part{k}.json") for k in range(3)]
-    report["problems"] += [p for r in parts_ for p in r["problems"]] + [f"part {k} is {r['state']}" for k, r in enumerate(parts_) if r["state"] != "done"]
-    t = pd.concat([pd.read_csv(os.path.join(vs.SCORES, f"{NAME}_match_frames_{k}.csv")) for k in range(3)], ignore_index=True)
-    if (n := t.groupby("robot").size()).size != 12 or (n != 100).any():
-        report["problems"].append(f"not 100 frames of 12 robots: {n.to_dict()}")
-    report["verdict"] = judge_match(t)
-    report["left_out"] = {"every answer counts": judge_match(t, trusted=False), "without the episodes of the 64 windows": judge_match(t[~t.early])}
+    if args.model:
+        trained, size = vs.trained_with(args.model), {"size": [256, 320], "shift": 5.0, "adapter_clips": int(args.model.rsplit("_", 1)[1][:-3])}
+        for way, judge in (("first", None), ("both", "j1")):
+            want = {**vs.SETTINGS, **size, "guidance": 0.0, "abs_mode": "auto", "judge": judge}
+            bad += vs.check_settings(os.path.join(folder, way), args.model, want, shown, trained)
+        videos = {way: arms_of(os.path.join(folder, way))["t20"] for way in ("first", "both")}
+    else:
+        bad += check_judge(JUDGE) + check_tried() + check_set(BOTH, the_finder(), os.path.join(BOTH, "clips"), "j1", raw="both")
+        bad += check_set(BOTH, the_finder(), shown, cameras_from=os.path.join(BOTH, "first", "known.json"), raw="first")
+        videos = {way: os.path.join(BOTH, way, "videos") for way in ("first", "both")}
+    args.save("videos checked")
+    scores = vs.score(f"{NAME}_{name}", shown, videos)
+    gain = {m: scores["both", m]["T"] - scores["first", m]["T"] for m in vs.IDMS}
+    if args.model:
+        d = sum(gain.values()) / len(gain)
+        report["verdict"] = {"windows": len(d), "mean": float(d.mean()), "se": float(d.sem()), **{m: float(x.mean()) for m, x in gain.items()},
+                             "rough_only": numbers_left_out(args.model, size["adapter_clips"]), "uses_it": bool(d.mean() <= 0)}
+        theirs, at = {**lead, **lead["both - first"], "uses_it": lead["uses it"]}, vs.SAME_SCORE
+    else:
+        w = pd.read_csv(TRIED).assign(robot=lambda t: t.user + "/" + t.dataset, episode=lambda t: t.episode_index)
+        report["verdict"] = judge_both(gain, w.set_index(np.array([f"arm_{i:06d}" for i in range(len(w))])))
+        values = lambda x: {"beside_another_arm": x["T, robots with another arm"], "others": {"mean": x["T, others"]}}
+        theirs = {"two_arms_move_in": lead["two arms move in"], **values(lead), "without_what_was_known": values(lead["without what was known"]), "accepted": lead["accepted"]}
+        at = 0.0005  # both have scored the same videos on the CPU
+    ours, theirs = flat(report["verdict"]), flat(theirs)
+    bad += differs(args.what, {k: v for k, v in ours.items() if k in theirs}, theirs, at)
+
+
+def flat(d, name=""):
+    """{"a": {"b": 1}} -> {"a, b": 1}"""
+    return {k: v for key, x in d.items() for k, v in (flat(x, f"{name}{key}, ") if isinstance(x, dict) else {name + key: x}).items()}
+
+
+def check_tried():
+    """-> problems: the clips have to be those of the registered list, and the changed ones have to be the same files with the cameras of their
+    first arm."""
+    have, want = pd.read_csv(os.path.join(BOTH, "clips", "windows.csv")), pd.read_csv(TRIED)
+    want.insert(0, "sample_id", [f"arm_{i:06d}" for i in range(len(want))])
+    bad = [] if have.equals(want) else ["the windows are not those of the registered list"]
+    found, known = vs.read_json(BOTH, "both", "cameras.json"), vs.read_json(BOTH, "first", "known.json")
+    second = [i for i in sorted(found) if found[i]["second"]]
+    if sorted(found) != list(want.sample_id) or known != {i: {**found[i], "second": None} for i in second}:
+        bad.append("the first arm alone was not moved with the cameras that were found, in the clips in which two arms move")
+    for part in ("images", "actions", "gt_videos"):
+        a, b = (os.path.join(BOTH, f, part) for f in ("changed", "clips"))
+        files = sorted(os.listdir(a))
+        if [os.path.splitext(f)[0] for f in files] != second or filecmp.cmpfiles(a, b, files, shallow=False)[0] != files:
+            bad.append(f"{a} does not hold the files of the clips in which two arms move")
+    return bad
 
 
 def gate(report, args):
@@ -840,7 +871,7 @@ def gate(report, args):
         more, report["learned_from"] = check_drawer(drawer)
         bad += more
     elif judge:
-        bad += may_run_judged(judge)
+        bad += may_move_both(judge)
     else:
         bad += may_run(way, there(LOOK, "look.json"), there(AGAIN, "repaint.json"), there(plain))
     network = the_finder()
@@ -864,20 +895,20 @@ def gate(report, args):
         report["verdict"]["PASS"] = report["verdict"]["PASS"] and surely_lower(d["T"], by=RULE["sure"])
         bad += differs("against R0n", numbers(d), means(theirs)) + differs("against R0n", motions(d), theirs, 0.01)
         bad += [] if vs.same_file(theirs.get("gate", ""), R0N) else [f"the gate has compared the videos with {theirs.get('gate')}"]
-    elif judge:  # few windows have another arm; the others have the very videos of the candidate before
+    elif judge:  # in a few windows two arms move; the others have the very videos of the candidate before
         before, theirs, own = rival(R0N, FIRST), lead.get("against", {}), arms_of(os.path.join(args.gate, "full"))[anchor]
         d = report["minus_r0_n1"] = compare(found, before[0], read, before[1], ids, who)
         changed = [i for i in ids if not same_bytes(os.path.join(own, i + ".mp4"), os.path.join(arms_of(os.path.join(R0N, "full"))[anchor], i + ".mp4"))]
-        few = report["other_arm"] = judge_changed(sum(found[m]["T"].loc[changed] - before[0][m]["T"].loc[changed] for m in vs.IDMS) / len(vs.IDMS))
-        few["by_robot"] = {k: int(n) for k, n in who.robot.loc[changed].value_counts().items()}
-        few["mean_by_idm"] = {m: float((found[m]["T"] - before[0][m]["T"]).loc[changed].mean()) for m in vs.IDMS}
-        report["verdict"]["PASS"] = report["verdict"]["PASS"] and few["surely_lower"]
+        each = pd.DataFrame({m: (found[m]["T"] - before[0][m]["T"]).loc[changed] for m in vs.IDMS})
+        gain, told = each.mean(axis=1), {"windows": [], "worse": None, "T": {}, **lead.get("two_arms", {})}
+        few = report["two_arms"] = {"windows": changed, "sum": float(gain.sum()), "sum_by_idm": each.sum().to_dict(), "T": gain.round(4).to_dict(),
+                                    "by_robot": who.robot.loc[changed].value_counts().to_dict()}
+        report["verdict"]["PASS"] = report["verdict"]["PASS"] and few["sum"] <= 0
         bad += differs("against R0n", numbers(d), means(theirs)) + differs("against R0n", motions(d), theirs, 0.01)
-        told = {"windows": [], "sure": None, "T": {}, **lead.get("other_arm", {})}
-        if sorted(told["windows"]) != changed or told["sure"] != few["surely_lower"]:
-            bad.append(f"windows with another arm: the gate has {len(told['windows'])}, surely lower {told['sure']}; ours {len(changed)}, {few['surely_lower']}")
+        if not set(changed) <= set(told["windows"]) or told["worse"] != (few["sum"] > 0):
+            bad.append(f"two arms move in {len(told['windows'])} windows of the gate, worse: {told['worse']}; ours {len(changed)}, {few['sum'] > 0}")
         elif changed:
-            bad += differs("windows with another arm", {"mean": few["mean"]}, {"mean": float(np.mean(list(told["T"].values())))}, 0.01)
+            bad += differs("windows in which two arms move", {"mean": few["sum"] / len(changed)}, {"mean": sum(told["T"].values()) / len(changed)}, 0.01)
     elif way:
         before = rival(GATE, "gate")
         d = report["minus_rough_as_they_are"] = compare(found, before[0], read, before[1], ids, who)
@@ -929,19 +960,20 @@ def rows_apart(csv, before, other):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=["look", "look2", "repaint", "finder", "match", "draw", "gate"])
-    ap.add_argument("--judge", choices=JUDGES, help="gate: the network that chooses between two arms")
+    ap.add_argument("what", choices=["look", "look2", "repaint", "finder", "both", "draw", "gate"])
+    ap.add_argument("--model", help="both: the adapter of a model that takes rough videos as an input, whose own look is checked")
+    ap.add_argument("--judge", choices=JUDGES, help="gate: the network that says when two arms move")
     ap.add_argument("--drawer", choices=DRAWERS, help="gate: the network that draws the arm of the rough videos")
     ap.add_argument("--level", type=float, default=0.0, help="gate: what `repaint` or `draw` has chosen (0: the videos as they are)")
     ap.add_argument("--painter", choices=PAINTERS, default="sub5", help="gate: and who draws from that level")
     ap.add_argument("--sure-points", type=int, default=RULE["sure_points"], help="if docs/STATUS.md has another number, set after `look`")
-    ap.add_argument("--part", type=lambda s: tuple(map(int, s.split("/"))), help="match: 0/3, 1/3 and 2/3, then once without")
     ap.add_argument("--gate", default=GATE)
     ap.add_argument("--submission", default=SUBMISSION)
     args = ap.parse_args()
+    os.environ.setdefault("OMP_NUM_THREADS", "3")  # a training may need the other cores
     RULE["sure_points"] = args.sure_points
     way = " ".join([w for w in (args.judge, args.drawer) if w] + ([args.painter, str(args.level)] if args.level else [])) or None
-    what = f"{args.what}_{way.replace(' ', '_')}" if way else args.what + (f"_part{args.part[0]}" if args.part else "")
+    what = "_".join([args.what, *(way or "").split(), *([own_look(args.model)] if args.model else [])])
     report = {"what": what, "way": way, "rule": RULE, "state": "waiting", "problems": []}
 
     def save(state):
@@ -951,7 +983,7 @@ def main():
         print(state, "| problems:", report["problems"], flush=True)
 
     args.save = save
-    {"look": look, "look2": look, "repaint": repaint, "finder": finder, "match": match, "draw": draw, "gate": gate}[args.what](report, args)
+    {"look": look, "look2": look, "repaint": repaint, "finder": finder, "both": both, "draw": draw, "gate": gate}[args.what](report, args)
     save("done")
     print(json.dumps({k: v for k, v in report.items() if k not in ("state", "problems")}, indent=1))
     return 1 if report["problems"] else 0
