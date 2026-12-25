@@ -4,7 +4,7 @@ Ultra(이 PC)는 켜 두고 AC 전원에 연결해 둔다. Claude 는 Ultra 에�
 
 ## 1. Colab 에서 큰 모델의 두 번째 학습 N2 (2026-12-25)
 
-Claude 가 Ultra 의 Chrome 에서 GPU 연결부터 학습 시작, 진행 확인까지 직접 누른다. GPU 는 G4 를 먼저, 그다음 A100, L4 를 요청한다 (2026-12-25 08:57 KST, 진우님 결정). 짧게 되풀이하면 계정이 막힐 수 있어서 요청 하나를 오래 열어 두고 기다린다 (`docs/OPERATIONS.md`). 노트북은 `colab/train_cosmos3_nano.ipynb`, 학습 설정은 `docs/STATUS.md` 42번, 지금까지의 시도 결과는 `docs/GPU_RENTAL.md` 4절에 있다.
+Claude 가 Ultra 의 Chrome 에서 GPU 연결부터 학습 시작, 진행 확인까지 직접 누른다. GPU 는 G4 를 먼저, 그다음 A100, L4 를 요청한다 (2026-12-25 08:57 KST, 진우님 결정). 짧게 되풀이하면 계정이 막힐 수 있어서 요청 하나를 오래 열어 두고 기다린다 (`docs/OPERATIONS.md`). 노트북은 `colab/train_cosmos3_nano.ipynb`, 학습 설정은 `docs/STATUS.md` 42번과 46번, 지금까지의 시도 결과는 `docs/GPU_RENTAL.md` 4절에 있다.
 
 **진우님이 할 일**
 
@@ -12,13 +12,13 @@ Claude 가 Ultra 의 Chrome 에서 GPU 연결부터 학습 시작, 진행 확인
 - 구글이 비밀번호나 본인 확인을 요구하면 직접 입력한다. Claude 는 입력하지 않고 스레드에 알린다.
 - 단위는 스레드에서 말하기 전에는 더 사지 않는다.
 
-`open.zip` 은 Drive 의 `dacon_wm` 에 다 올라가 있다 (Colab 에서 9,209,529,683바이트 확인). N2 는 공개 가중치에서 시작하므로 Drive 로 더 옮길 파일이 없다. `open.zip` 은 공유하지 않는다.
+`open.zip` 은 Drive 의 `dacon_wm` 에 다 올라가 있다 (Colab 에서 9,209,529,683바이트 확인). N2 는 첫 학습 N1 이 16,000클립 확인을 통과한 상태에서 이어 배운다 (STATUS 46). 그 상태 파일은 모델 스레드가 Drive 의 `dacon_wm/c3/n2` 에 넣으므로 진우님이 옮길 파일은 없다. `open.zip` 은 공유하지 않는다.
 
 **직접 돌려야 할 때**
 
 1. [노트북](https://colab.research.google.com/github/jinw00ch01/Dacon_RobotWorldModel_ActionVideo/blob/main/colab/train_cosmos3_nano.ipynb)을 연다.
 2. 런타임 > 런타임 유형 변경에서 GPU 를 고르고 저장한 뒤, 오른쪽 위 연결을 한 번 누르고 기다린다. 몇 시간이 걸릴 수 있다. 여러 번 다시 누르지 않는다. T4 로 연결되면 런타임 > 런타임 연결 해제 및 삭제를 누른다.
-3. 설정 칸에 남은 단위와 시간당 단위를 적는다 (런타임 > 리소스 보기). Drive 의 `dacon_wm/c3/n2` 에 저장된 상태가 아직 없을 때만 `START_NEW` 를 켠다.
+3. 설정 칸에 남은 단위와 시간당 단위를 적는다 (런타임 > 리소스 보기). `START_NEW` 는 꺼 둔다. Drive 의 `dacon_wm/c3/n2` 가 비어 있는데 공개 가중치에서 시작하기로 정했을 때만 켠다. 켜 두면 상태가 아직 덜 올라왔을 때 멈추지 않고 처음부터 시작한다.
 4. 런타임 > 모두 실행. Google Drive 접근 허용 창이 뜨면 허용한다.
 5. 세션이 끊기면 `START_NEW` 를 끄고 남은 단위를 새로 적은 뒤 다시 모두 실행한다. 저장된 곳부터 이어진다.
 6. 학습이 끝나거나 멈춰 있으면 런타임 > 런타임 연결 해제 및 삭제. 연결만 해 둬도 단위가 줄어든다.
