@@ -1,4 +1,4 @@
-"""The two tests of rough videos (wmgen.arm.stage) with the GPU steps replaced by small files."""
+"""The tests of rough videos (wmgen.arm.stage) with the GPU steps replaced by small files."""
 import json
 import sys
 import tempfile
@@ -18,10 +18,10 @@ USER = {i: f"u{k % 4}" for k, i in enumerate(IDS)}
 
 class ArmStageTest(unittest.TestCase):
     def run_stage(self, what: str, gain: float, spread: float = 0.01, movement: float = 1.0, levels: tuple = (0, 0, 0, 0, 0, 0),
-                  more: tuple = (), carried_by: tuple = ()) -> tuple[dict, list[str]]:
+                  more: tuple = (), carried_by: tuple = (), before: float | None = None) -> tuple[dict, list[str]]:
         """gain: how much lower the action error of the rough videos is in the windows that decide, in the others it is higher.
         levels: the same for the two models and three noise levels of `repaint`, on top of it. carried_by: uploaders u0 to u3 who alone
-        have the gain, so much larger that the mean is the same."""
+        have the gain, so much larger that the mean is the same. before: the gain of an earlier gate, whose videos have to be beaten."""
         calls, rng = [], np.random.default_rng(0)
         decides = IDS[8:] if what == "gate" else SHOWN
         again = {f"{painter}_{s}": g for (painter, s), g in zip(((p, s) for p in stage.PAINTERS for s in stage.LEVELS), levels)}
@@ -73,11 +73,23 @@ class ArmStageTest(unittest.TestCase):
                     np.savez(dst.with_suffix(".idm_pred.npz"), **{i: moves for i in ids})
                     table(ids, 0 if ref else gain + again.get(dst.parent.name, 0)).to_csv(dst.with_suffix(".csv"), index=False)
 
+            def earlier(folder):  # the files of a gate that has been there before, for all windows
+                for part in ("full_v5", "full_v5raw"):
+                    for idm in stage.IDMS:
+                        moves = np.zeros((16, 6))
+                        moves[1:, 0] = 0.4
+                        (folder / "full" / "raw").mkdir(parents=True, exist_ok=True)
+                        np.savez(folder / f"{part}_{idm}.idm_pred.npz", **{i: moves for i in IDS})
+                        action = [0.5 - before + spread * rng.normal() for _ in IDS]
+                        table(IDS, 0).assign(action=action).to_csv(folder / f"{part}_{idm}.csv", index=False)
+                return ["--against", *[str(folder)] * (2 if what == "draw" else 1)]
+
             def known(idm):
                 x = table(IDS, 0).set_index("sample_id")
                 return x.assign(visual=0.3 * x.dino + 0.3 * x.r3d, T=0.3 * x.dino + 0.3 * x.r3d + 0.4 * x.action)
 
-            argv = ["stage", what, "--finder", str(finder), "--out", str(d / "out"), *(["--submission", str(d / "sub")] if what == "gate" else []), *more]
+            argv = ["stage", what, "--finder", str(finder), "--out", str(d / "out"), *(["--submission", str(d / "sub")] if what == "gate" else []), *more,
+                    *(earlier(d / "earlier") if before is not None else [])]
             levels_made = []
             changes = {"load_action_stats": lambda: (np.zeros(6), np.ones(6)), "run": run, "FULL": d / "full", "SUB64": d / "sub64", "KEPT": d / "kept", "ROUTED": d / "routed", "baseline_full": known,
                        "FALLBACKS": {"full": d / "arm" / "reference" / "videos"}}
@@ -89,14 +101,15 @@ class ArmStageTest(unittest.TestCase):
                 stage.main()
                 first = list(calls)
                 stage.main()
-            self.assertEqual([p.read_text() for p in sorted((d / "arm" / "reference" / "videos").glob("*.mp4"))][2:6], ["kept", "routed", "routed", "kept"])
+            if what != "draw":
+                self.assertEqual([p.read_text() for p in sorted((d / "arm" / "reference" / "videos").glob("*.mp4"))][2:6], ["kept", "routed", "routed", "kept"])
             for folder in d.glob("out/**/anchor_t20/videos"):  # the final video of a clip without a camera gets no second anchor
                 self.assertEqual([p.read_text() for p in sorted(folder.glob("*.mp4"))][:3], ["wmgen.apply_anchor", "final", "wmgen.apply_anchor"])
             result = json.loads((d / "out" / f"{what}.json").read_text())
         self.assertEqual(calls[len(first) :], ["wmgen.v5_run"] if what == "gate" and result["PASS"] else [])  # a second start only reads what is there
-        if what != "repaint":
+        if what in ("look", "gate"):
             self.assertEqual(result["windows"], len(decides))
-            self.assertEqual(set(levels_made), {bool(more)})
+            self.assertEqual(set(levels_made), {"--level" in more})
         return result, first
 
     def test_look(self):
@@ -129,6 +142,26 @@ class ArmStageTest(unittest.TestCase):
         for change in ({"gain": 0.02}, {"gain": 0.10, "spread": 1.0}, {"gain": 0.10, "movement": 0.8}):  # little, not sure, less movement
             r, calls = self.run_stage("gate", **change)
             self.assertEqual((r["PASS"], calls[-1]), (False, "wmscore.score"), change)
+
+    def test_draw(self):
+        """The network's videos as they are and drawn again, against the videos of an earlier gate."""
+        r, calls = self.run_stage("draw", 0.10, levels=(0, 0, 0, 0, 0.06, 0), more=("--drawer", "p1"), before=0.10)
+        self.assertEqual((r["chosen"], sorted(r["ways"])[0], len(calls)), ("n1 0.75", "alone", 7 * 4))
+        self.assertAlmostEqual(r["ways"]["n1 0.75"]["T"]["mean"], -0.024, delta=0.006)
+        self.assertAlmostEqual(r["ways"]["alone"]["T"]["mean"], 0, delta=0.006)
+        self.assertEqual(r["others"], {})  # the same gate twice
+        r, calls = self.run_stage("draw", 0.15, more=("--drawer", "p1", "--painters", "n1"), before=0.10, levels=(0, 0, 0, -0.05, -0.05, -0.05))
+        self.assertEqual((r["chosen"], len(calls)), ("alone", 4 * 4))
+        r, _ = self.run_stage("draw", 0.105, spread=0.001, more=("--drawer", "p1", "--painters", "n1"), before=0.10)
+        self.assertEqual(r["chosen"], None)
+
+    def test_gate_against_an_earlier_one(self):
+        r, calls = self.run_stage("gate", 0.15, more=("--drawer", "p1"), before=0.10)
+        self.assertEqual((r["PASS"], r["flags"][-2:], calls[-1]), (True, ["--drawer", "p1"], "wmgen.v5_run"))
+        self.assertAlmostEqual(r["against"]["T"]["mean"], -0.02, delta=0.006)
+        self.assertAlmostEqual(r["T"]["mean"], -0.06, delta=0.006)
+        r, calls = self.run_stage("gate", 0.10, more=("--drawer", "p1"), before=0.10)  # good, but not better
+        self.assertEqual((r["PASS"], calls[-1]), (False, "wmscore.score"))
 
     def test_a_gain_from_one_uploader_does_not_pass(self):
         r, _ = self.run_stage("gate", 0.10, carried_by=("u0",))

@@ -47,11 +47,12 @@ def disturbed(q: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, rng: np
     return found["camera"], found["zero"]
 
 
-def wrong(q: torch.Tensor, camera: torch.Tensor, rng: np.random.Generator) -> torch.Tensor:
+def wrong(q: torch.Tensor, camera: torch.Tensor, rng: np.random.Generator, turned: float = TURNED, moved: float = MOVED,
+          scaled: float = SCALED) -> torch.Tensor:
     """A camera that sees the arm turned about its middle, at another place and at another distance."""
     middle = body.marks(q).mean(0)
     axis = torch.from_numpy(rng.normal(size=3))
-    turn = body.rotation(axis / axis.norm() * math.radians(TURNED) * rng.normal()) @ body.rotation(camera[1:4])
-    at = body.to_camera(camera, middle) * float(np.exp(rng.normal() * SCALED))
-    at[:2] += torch.from_numpy(rng.normal(size=2)) * MOVED / 640 * at[2] / camera[0].exp()
+    turn = body.rotation(axis / axis.norm() * math.radians(turned) * rng.normal()) @ body.rotation(camera[1:4])
+    at = body.to_camera(camera, middle) * float(np.exp(rng.normal() * scaled))
+    at[:2] += torch.from_numpy(rng.normal(size=2)) * moved / 640 * at[2] / camera[0].exp()
     return torch.cat([camera[:1], finder.rotation_vector(turn), at - turn @ middle])

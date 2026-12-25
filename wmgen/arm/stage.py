@@ -1,16 +1,20 @@
-"""One job for each of the two tests of rough videos (docs/STATUS.md 48), both against submission 5's videos of the same windows.
+"""One job for each test of rough videos (docs/STATUS.md 48), against submission 5's videos of the same windows.
 
 look: the 64 windows of holdout_v1_sub64. Do rough videos follow the commands well enough to be given to the video model?
 repaint: the same windows, with video models drawing the rough videos of `look` again from several noise levels.
-gate: the 192 windows. The 128 that `look` has not shown decide whether rough videos by themselves (or drawn again by --painter from
-      noise level --level) are a candidate. If so, wmgen.v5_run follows with its own gate and, on PASS, the eval videos and the
-      submission kit CSV.
+draw: the same windows, with the network --drawer (wmgen.arm.paint) drawing the arm of the rough videos, and video models drawing
+      that again from several noise levels, all against the videos of the first gate in --against (further ones are only noted).
+gate: the 192 windows. The 128 that `look` has not shown decide whether rough videos by themselves (or drawn by --drawer, or drawn
+      again by --painter from noise level --level) are a candidate; with --against they also have to be better than that gate's videos.
+      If so, wmgen.v5_run follows with its own gate and, on PASS, the eval videos and the submission kit CSV.
 A clip whose camera is not trusted keeps the video of wmgen.arm.gen's fallback. Resumable: finished steps are skipped.
 
 python -m wmgen.arm.stage look --finder C:/Dacon/WM_Shared/arm/finder/finder.pt --out C:/Dacon/WM_Shared/arm/look
 python -m wmgen.arm.stage repaint --finder C:/Dacon/WM_Shared/arm/finder/finder.pt --out C:/Dacon/WM_Shared/arm/look
 python -m wmgen.arm.stage gate --finder C:/Dacon/WM_Shared/arm/finder/finder.pt --out C:/Dacon/WM_Shared/arm_gates/r0 \
-    --submission C:/Dacon/WM_Shared/submissions/arm_r0 [--level 0.75 --painter n1]
+    --submission C:/Dacon/WM_Shared/submissions/arm_r0 [--level 0.75 --painter n1] [--drawer p1 --against C:/Dacon/WM_Shared/arm_gates/r0_n1]
+python -m wmgen.arm.stage draw --finder C:/Dacon/WM_Shared/arm/finder2/finder.pt --drawer p1 --painters n1 \
+    --against C:/Dacon/WM_Shared/arm_gates/r0_n1 C:/Dacon/WM_Shared/arm_gates/r0 --out C:/Dacon/WM_Shared/arm/paint1/look
 """
 from __future__ import annotations
 
@@ -22,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from wmgen.arm.gen import FALLBACKS, PAINTERS
+from wmgen.arm.gen import DRAWERS, FALLBACKS, PAINTERS
 from wmgen.c2_gate import bootstrap_ci, cluster_ci, per_window
 from wmgen.c2_run import IDMS, run
 from wmgen.c3.stage import movement
@@ -35,7 +39,8 @@ GENERATOR, FLAGS = "wmgen.arm.gen", ["--abs-mode", "keep"]
 MIN_GAIN = 0.015  # of T, the mean over both IDMs
 MIN_FOLLOWED = 0.9  # of the reference's share of the commanded motion, see `motion`
 LEVELS = (0.9, 0.75, 0.6)  # of the noise from which rough videos are drawn again
-MIN_BETTER = 0.005  # of T, against the rough videos as they are
+MIN_BETTER = 0.005  # of T, against the rough videos as they are, and for `draw` against the videos of --against
+SURE = 2.5  # standard errors by which T has to be lower than with the videos of --against: the 128 windows have judged others before
 COLUMNS = ["dino", "r3d", "action", "visual", "T"]
 KEPT = FULL / "pred" / "v2long_s16000_g3_anchor_t20" / "videos"
 ROUTED = SH / "holdout_v1_route5" / "pred" / "auto_anchor_t20" / "videos"  # submission 5 makes these windows in another way
@@ -115,6 +120,12 @@ def measure(finder: Path, windows: Path, out: Path, ids: list[str], flags: list[
             **differences(found, {m: baseline_full(m) for m in IDMS}, moved, usual, ids)}
 
 
+def of_gate(folder: Path) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """The scores and `motion` of a gate's 192 windows, with the anchor setting that it has chosen."""
+    name = f"full_v5{anchor_choice(folder)['suffix']}"
+    return tables(folder / name), motion(folder / f"{name}_idm_v2.idm_pred.npz")
+
+
 def windows_of(root: Path) -> list[str]:
     return sorted(pd.read_csv(root / "windows.csv")["sample_id"])
 
@@ -148,21 +159,50 @@ def repaint(args: argparse.Namespace) -> dict:
             "as_candidate": worth and against["T"]["mean"] <= -MIN_GAIN and surely_lower(against["T"])}
 
 
+def draw(args: argparse.Namespace) -> dict:
+    """The drawer's videos as they are, and drawn again by each model from each noise level, all with anchor t20. The best is worth a
+    gate only if T is lower than with the first gate's videos by more than MIN_BETTER and the arm follows the commands as well."""
+    claim(args.out, {"finder": str(args.finder), "drawer": args.drawer, "against": str(args.against[0])})
+    ids, gates, notes = windows_of(SUB64), {str(folder): of_gate(folder) for folder in args.against}, {}
+    cameras = args.against[0] / "full" / "raw" / "cameras.json"
+    for way in ("alone", *(f"{painter} {s}" for painter in args.painters for s in LEVELS)):
+        painter, _, s = way.partition(" ")
+        folder = args.out / way.replace(" ", "_")
+        flags = [*FLAGS, "--drawer", args.drawer, "--cameras", str(cameras), *(["--repaint", s, "--painter", painter] if s else [])]
+        _, anchored = gen_anchor(GENERATOR, args.finder, SUB64, folder, flags)
+        score(anchored, SUB64, folder / "scores")
+        found, moved = tables(folder / "scores"), motion(folder / "scores_idm_v2.idm_pred.npz")
+        for gate, (known, usual) in gates.items():
+            notes.setdefault(gate, {})[way] = differences(found, known, moved, usual, ids)
+        print(json.dumps({way: {gate: notes[gate][way] for gate in gates}}), flush=True)
+    out = notes.pop(str(args.against[0]))
+    best = min(out, key=lambda way: out[way]["T"]["mean"])
+    worth = out[best]["T"]["mean"] < -MIN_BETTER and out[best]["followed"] >= MIN_FOLLOWED
+    return {"against": str(args.against[0]), "ways": out, "best": best, "chosen": best if worth else None, "others": notes}
+
+
 def gate(args: argparse.Namespace) -> dict:
-    flags = [*FLAGS, *(["--repaint", str(args.level), "--painter", args.painter] if args.level else [])]
+    drawer, against = getattr(args, "drawer", None), getattr(args, "against", None)
+    flags = [*FLAGS, *(["--drawer", drawer] if drawer else []),
+             *(["--repaint", str(args.level), "--painter", args.painter] if args.level else [])]
     settings = {"soup": str(args.finder), "gen_flags": " ".join(flags), "generator": GENERATOR, "true_angles": True}  # those of wmgen.v5_run
     claim(args.submission, settings, write=False)
     claim(args.out, settings)
     seen = set(windows_of(SUB64))
-    d = measure(args.finder, FULL, args.out, [i for i in windows_of(FULL) if i not in seen], flags)
+    ids = [i for i in windows_of(FULL) if i not in seen]
+    d = measure(args.finder, FULL, args.out, ids, flags)
     passed = d["T"]["mean"] <= -MIN_GAIN and lower_everywhere(d["T"]) and d["visual"]["mean"] <= 0 and d["followed"] >= MIN_FOLLOWED
+    if against:
+        (found, moved), (known, usual) = of_gate(args.out), of_gate(against)
+        d["against"] = {"gate": str(against), **differences(found, known, moved, usual, ids)}
+        passed = passed and d["against"]["T"]["mean"] + SURE * d["against"]["T"]["se"] < 0
     return {**d, "flags": flags, "PASS": bool(passed)}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="what", required=True)
-    for name in ("look", "repaint", "gate"):
+    for name in ("look", "repaint", "draw", "gate"):
         p = sub.add_parser(name)
         p.add_argument("--finder", type=Path, required=True)
         p.add_argument("--out", type=Path, required=True)
@@ -170,11 +210,14 @@ def main() -> None:
             p.add_argument("--submission", type=Path, required=True)
             p.add_argument("--level", type=float, default=0.0, help="what `repaint` has chosen (0: the rough videos as they are)")
             p.add_argument("--painter", choices=PAINTERS, default="sub5")
-        if name == "repaint":
+        if name in ("repaint", "draw"):
             p.add_argument("--painters", choices=PAINTERS, nargs="+", default=list(PAINTERS))
+        if name in ("draw", "gate"):
+            p.add_argument("--drawer", choices=DRAWERS, required=name == "draw", help="network that draws the arm of the rough videos")
+            p.add_argument("--against", type=Path, nargs="+" if name == "draw" else None, required=name == "draw", help="folder of an earlier gate")
     args = ap.parse_args()
     assert args.finder.exists(), args.finder
-    result = {"look": look, "repaint": repaint, "gate": gate}[args.what](args)
+    result = {"look": look, "repaint": repaint, "draw": draw, "gate": gate}[args.what](args)
     (args.out / f"{args.what}.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
     print(json.dumps(result, indent=1), flush=True)
     if args.what == "gate" and result["PASS"]:
