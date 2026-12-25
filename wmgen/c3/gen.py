@@ -29,7 +29,6 @@ import torch.nn.functional as F
 from PIL import Image
 
 from wmgen import long_step
-from wmgen.arm.look import Looker, record, trusted
 from wmgen.c3 import choose as ch
 from wmgen.c3 import reader as rd
 from wmgen.c3 import clips as cl
@@ -218,25 +217,6 @@ def load_adapted(snapshot: Path, adapter: Path | None, device, store: str, size:
     return model.eval(), state, (height, width), action_input
 
 
-class Cameras:
-    """The camera of every clip for a model with rough videos as an input: found in the clip's image, or read from a file."""
-
-    def __init__(self, finder: Path | None, file: Path | None, device):
-        self.look = Looker(finder, device) if file is None else None
-        self.found = {} if file is None else json.loads(file.read_text(encoding="utf-8"))
-
-    def scene(self, name: str, image: np.ndarray, commands: np.ndarray, size: tuple[int, int]) -> dict:
-        """The clip's scene for wmgen.c3.guide, or nothing if the joint readings and the image do not fit together."""
-        commands = torch.from_numpy(np.asarray(commands)).double()
-        if self.look is not None:
-            self.found[name] = record(self.look(image, measured(commands)[0]))
-        one = self.found.get(name)
-        if one is None or not trusted(one):
-            return guide.nothing(size)
-        camera, zero = (torch.tensor(one[k], dtype=torch.float64) for k in ("camera", "zero"))
-        return guide.scene(image, commands, camera, zero, size)
-
-
 def rough_videos(folder: Path, images: list[Path], height: int, width: int) -> np.ndarray:
     """The rough videos of these images in the model's size, (B, 17, height, width, 3); one of 16 frames gets its last frame twice."""
     out = []
@@ -317,7 +297,7 @@ def main() -> None:
         finder = args.finder or (args.adapter.parent / "finder.pt")
         if args.cameras is None and not finder.exists():
             raise SystemExit(f"this model takes rough videos as an input and needs --finder ({finder} does not exist) or --cameras")
-        seer = Cameras(finder, args.cameras, device)
+        seer = guide.Cameras(finder, args.cameras, device)
     elif args.rough_only:
         raise SystemExit("--rough-only is for a model that takes rough videos as an input")
     paths = sorted((args.eval_root / "images").glob("*.png"))[: args.limit or None]

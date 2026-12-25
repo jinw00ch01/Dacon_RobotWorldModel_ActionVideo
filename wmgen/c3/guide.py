@@ -7,12 +7,14 @@ known has zeros instead, so the same model works with and without a rough video.
 """
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 
 import numpy as np
 import torch
 
-from wmgen.arm import cameras, rough
+from wmgen.arm import cameras, look, rough
 from wmgen.c3 import tower as tw
 from wmgen.c3.clips import CLIP
 from wmgen.c3.pose import Corrections, measured
@@ -57,6 +59,25 @@ class Scenes:
         commands = self.corrected(commands[None], [int(self.robot[clip])])[0]
         camera, zero = cameras.disturbed(measured(commands.double())[0], known["camera"], known["zero"], np.random.default_rng([self.seed, clip]))
         return scene(picture, commands, camera, zero, self.size)
+
+
+class Cameras:
+    """The cameras of clips that a trained model is to continue: each found in the clip's first picture, or read from a file of such."""
+
+    def __init__(self, finder: Path | None, file: Path | None, device):
+        self.look = look.Looker(finder, device) if file is None else None
+        self.found = {} if file is None else json.loads(file.read_text(encoding="utf-8"))
+
+    def scene(self, name: str, image: np.ndarray, commands: np.ndarray, size: tuple[int, int]) -> dict[str, torch.Tensor]:
+        """The clip's scene, or nothing if the joint readings and the image do not fit together."""
+        commands = torch.from_numpy(np.asarray(commands)).double()
+        if self.look is not None and name not in self.found:
+            self.found[name] = look.record(self.look(image, measured(commands)[0]))
+        one = self.found.get(name)
+        if one is None or not look.trusted(one):
+            return nothing(size)
+        camera, zero = (torch.tensor(one[k], dtype=torch.float64) for k in ("camera", "zero"))
+        return scene(image, commands, camera, zero, size)
 
 
 def tokens(latents: torch.Tensor, hints: torch.Tensor) -> torch.Tensor:

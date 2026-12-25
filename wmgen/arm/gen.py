@@ -5,8 +5,8 @@ The camera of every clip is found in its image (wmgen.arm.look), and the arm of 
 
 python -m wmgen.arm.gen --adapter <finder.pt> --eval-root <folder with images/ and actions/> --out <folder for videos>
 --cameras <cameras.json> of an earlier run instead of looking again. Next to the folder for the videos: cameras.json, gen_stats.json.
-With --repaint the rough videos only are the start: submission 5's model draws them again from this noise level, so that the arm
-stays where they have it, but looks like an arm that has turned, and moved things and shadows can appear.
+With --repaint the rough videos only are the start: a video model (--painter) draws them again from this noise level, so that the
+arm stays where they have it, but looks like an arm that has turned, and moved things and shadows can appear.
 """
 from __future__ import annotations
 
@@ -37,7 +37,12 @@ FALLBACKS = {  # name of the eval root -> submission 5's videos of its clips; ev
     "holdout_v1_sub64_d1": SH / "d1_shift" / "pred" / "16k_keep_anchor_t20" / "videos",
     "eval": SH / "submissions" / "sub5_newer" / "anchor_t20" / "videos",
 }
-REPAINT = ["--guidance", "3", "--steps", "30", "--seed", "0", "--abs-mode", "auto", "--convert-newer"]  # as in sub5_newer
+PAINTERS = {  # who draws rough videos again: program, adapter, its options for the folder with them and for the noise level, others
+    "sub5": ("wmgen.gen_cosmos_ac", ADAPTER, "--repaint", "--jump",  # as in sub5_newer
+             ["--guidance", "3", "--steps", "30", "--seed", "0", "--abs-mode", "auto", "--convert-newer"]),
+    "n1": ("wmgen.c3.gen", SH / "c3" / "runs" / "n1w" / "adapter_0016000.pt", "--rough", "--rough-level",
+           ["--guidance", "0", "--steps", "30", "--seed", "0", "--abs-mode", "auto"]),
+}
 
 
 class Maker:
@@ -76,7 +81,8 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--fallback", default=None, help="folder with a video <id>.mp4 of every clip, or none: every clip gets a rough video")
     ap.add_argument("--cameras", type=Path, default=None)
-    ap.add_argument("--repaint", type=float, default=0.0, help="noise level from which the model draws the rough videos again (0: they stay)")
+    ap.add_argument("--repaint", type=float, default=0.0, help="noise level from which a model draws the rough videos again (0: they stay)")
+    ap.add_argument("--painter", choices=PAINTERS, default="sub5", help="which model does that")
     ap.add_argument("--abs-mode", default=None, help="taken from wmgen.v5_run; the geometry always needs the readings as they are")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--device", default="cuda")
@@ -87,8 +93,9 @@ def main() -> None:
     names = sorted(p.stem for p in (args.eval_root / "images").glob("*.png"))
     if fallback is not None and (missing := [n for n in names if not (fallback / f"{n}.mp4").exists()]):
         raise SystemExit(f"{fallback} has no video of {missing[:3]}")
-    made = args.out.parent / "rough" if args.repaint else args.out
-    for folder in (args.out, made):
+    # a model that draws again gets folders of its own: it writes a gen_stats.json too, and --out is full only when all is done
+    made, drawn = (args.out.parent / "rough", args.out.parent / "repainted" / "videos") if args.repaint else (args.out, args.out)
+    for folder in (args.out, made, drawn):
         folder.mkdir(parents=True, exist_ok=True)
     known = json.loads(args.cameras.read_text(encoding="utf-8")) if args.cameras else {}
     setup, start = (None if args.cameras else args.adapter, known, fallback is None, args.eval_root, made, args.device), time.time()
@@ -103,7 +110,7 @@ def main() -> None:
     stats = {"adapter": str(args.adapter), "cameras": str(args.cameras) if args.cameras else None, "fallback": str(fallback) if fallback else None,
              "n": len(names), "newer": newer, "turned": [n for n in names if n not in newer and looks_mirrored(counts[n], MIRRORED_AT)],
              "not_trusted": without, "finished": [] if fallback is None else without, "sure_points": look.SURE_POINTS,
-             **({"repaint": args.repaint, "model": str(ADAPTER), "flags": REPAINT} if args.repaint else {})}
+             **({"repaint": args.repaint, "model": str(PAINTERS[args.painter][1]), "flags": PAINTERS[args.painter][4]} if args.repaint else {})}
 
     def note() -> None:
         stats["sec_per_sample"] = round((time.time() - start) / max(len(names), 1), 2)
@@ -112,10 +119,13 @@ def main() -> None:
     (args.out.parent / "cameras.json").write_text(json.dumps({n: found[n] for n in names}, indent=0), encoding="utf-8")
     note()  # before the last videos: whoever finds a video of every clip also finds which of them are finished
     for n in stats["finished"]:
-        shutil.copyfile(fallback / f"{n}.mp4", args.out / f"{n}.mp4")
-    if args.repaint:  # it leaves the clips alone that have a video in --out
-        run("wmgen.gen_cosmos_ac", "--adapter", str(ADAPTER), "--eval-root", str(args.eval_root), "--out", str(args.out),
-            "--repaint", str(made), "--jump", str(args.repaint), *REPAINT)
+        shutil.copyfile(fallback / f"{n}.mp4", drawn / f"{n}.mp4")
+    if args.repaint:
+        program, adapter, folder, level, flags = PAINTERS[args.painter]
+        run(program, "--adapter", str(adapter), "--eval-root", str(args.eval_root), "--out", str(drawn),  # clips with a video there are left alone
+            folder, str(made), level, str(args.repaint), *flags)
+        for p in sorted(drawn.glob("*.mp4")):
+            shutil.copyfile(p, args.out / p.name)
     note()
     print(json.dumps({k: len(v) if isinstance(v, list) else v for k, v in stats.items()}), flush=True)
 
