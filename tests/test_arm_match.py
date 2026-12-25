@@ -12,8 +12,9 @@ import pandas as pd
 import torch
 import torchvision
 
-from tests.test_arm import REST, camera_above, painted
-from wmgen.arm import body, finder, learn, look, match, match_check
+from tests.test_arm import REST, camera_above, commands, painted
+from wmgen.arm import body, finder, gen, learn, look, match, match_check
+from wmgen.video_io import write_mp4
 
 OTHER = REST + torch.tensor([0, 45.0, 40.0, -50.0, 0, 0])
 
@@ -118,6 +119,63 @@ class ConditionsTest(unittest.TestCase):
         self.assertTrue(50 < match_check.off({"camera": shifted, "zero": zero}, REST, REST, camera) < 100)
         away = camera + torch.tensor([0, 0, 0, 0, 5.0, 0, 0])
         self.assertTrue(np.isnan(match_check.off({"camera": camera, "zero": zero}, REST, REST, away)))
+
+
+class GeneratorTest(unittest.TestCase):
+    def test_clips_with_the_same_arm_keep_the_videos_of_an_earlier_run(self):
+        """Four clips: of `other` the judge takes another arm, `lost` has a camera only with it, and `none` has none at all."""
+        clips = ["lost", "none", "other", "same"]
+
+        class Seer:
+            def __init__(self, path, device, views=None, judge=None):
+                self.judge = judge
+
+            def __call__(self, picture, q):
+                clip = clips[int(picture[0, 0, 0]) // 50]
+                second = self.judge is not None and clip in ("lost", "other")
+                r = {"camera": camera_above(70 if second else 40), "zero": torch.zeros(6), "cost": torch.tensor(1.0),
+                     "used": torch.ones(9) * (clip in ("same", "other") or second)}
+                return r if self.judge is None else {**r, "scores": [0.0, 3.0 * second], "second": second}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data, drawn = Path(tmp), []
+            for sub in ("clips/images", "clips/actions", "kept"):
+                (data / sub).mkdir(parents=True)
+            for k, name in enumerate(clips):
+                picture = cv2.resize(painted(camera_above(), REST), (320, 240))
+                picture[0, 0] = 50 * k
+                cv2.imwrite(str(data / "clips" / "images" / f"{name}.png"), picture[:, :, ::-1])
+                np.save(data / "clips" / "actions" / f"{name}.npy", commands().numpy().astype(np.float32))
+                write_mp4(np.full((16, 240, 320, 3), 7, np.uint8), data / "kept" / f"{name}.mp4")
+            for name in ("finder.pt", "judge.pt"):
+                (data / name).write_text(name)
+
+            def run(program, *a):
+                videos, rough = Path(a[a.index("--out") + 1]), Path(a[a.index("--rough") + 1])
+                drawn.append([n for n in clips if not (videos / f"{n}.mp4").exists()])
+                for n in drawn[-1]:
+                    (videos / f"{n}.mp4").write_text(f"{rough.parents[2].name} {n}")
+
+            def make(gate, *more):
+                argv = ["gen", "--adapter", str(data / "finder.pt"), "--eval-root", str(data / "clips"), "--out", str(data / gate / "full" / "raw" / "videos"),
+                        "--fallback", str(data / "kept"), "--workers", "1", "--device", "cpu", "--repaint", "0.9", "--painter", "n1", *more]
+                with mock.patch.object(look, "Looker", Seer), mock.patch.object(gen, "run", run), mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(gen, "JUDGES", {"j1": data / "judge.pt"}), mock.patch.object(gen, "EARLIER", {"r0_n1": (data / "first", data / "none")}):
+                    gen.main()
+                raw = data / gate / "full" / "raw"
+                return json.loads((raw / "gen_stats.json").read_text()), {n: (raw / "videos" / f"{n}.mp4").read_bytes() for n in clips}
+
+            stats, first = make("first")
+            self.assertEqual((stats["finished"], drawn, "second" in stats), (["lost", "none"], [["other", "same"]], False))
+            stats, then = make("second", "--judge", "j1", "--like", "r0_n1")
+            self.assertEqual((stats["second"], stats["kept"], stats["finished"]), (["lost", "other"], ["same"], ["none"]))
+            self.assertEqual(drawn[1:], [["lost", "other"]])
+            self.assertEqual((then["same"], then["lost"], then["other"]), (b"first same", b"second lost", b"second other"))
+            self.assertEqual(then["none"], first["none"])
+            with mock.patch.object(gen.look, "SURE_POINTS", 4), self.assertRaises(SystemExit):  # made in another way
+                make("third", "--judge", "j1", "--like", "r0_n1")
+            with self.assertRaises(SystemExit):
+                make("fourth", "--judge", "j1", "--cameras", str(data / "first" / "full" / "raw" / "cameras.json"))
 
 
 class TrainingTest(unittest.TestCase):
