@@ -68,16 +68,17 @@ def give_back():
         ctypes.windll.psapi.EmptyWorkingSet(ctypes.c_void_p(-1))
 
 
-def score(prefix, holdout, arms, threads=3):
+def score(prefix, holdout, arms, threads=3, like=None):
     """-> {(arm, idm): per-window table}, computed by parallel score_arms processes. Arms with scores newer than their videos keep
-    them, also those of a run with another number of processes."""
+    them, also those of a run with another number of processes. like: {arm: (prefix, folder) of an earlier candidate}, whose scores count for
+    the clips that have the same file there."""
     from tools.verify.score_arms import finished
 
     final = lambda a, m: os.path.join(SCORES, f"{prefix}_{a}_{m}_cpu.csv")
     todo = {a: d for a, d in arms.items() if not finished([final(a, m) for m in IDMS], d)}
     shards = free_shards()
     cmd = [sys.executable, os.path.join(HERE, "score_arms.py"), "--holdout", holdout, "--prefix", prefix, "--threads", str(threads)]
-    cmd += [f"--arm={a}={d}" for a, d in todo.items()]
+    cmd += [f"--arm={a}={d}" for a, d in todo.items()] + [f"--like={a}={p}_{a}={d}" for a, (p, d) in (like or {}).items() if a in todo]
     procs = [subprocess.Popen([*cmd, "--shard", f"{k}/{shards}"], creationflags=NO_WINDOW) for k in range(shards if todo else 0)]
     give_back()
     if any([p.wait() for p in procs]):
