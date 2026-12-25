@@ -1,7 +1,7 @@
 # 학습용 GPU 경로
 
 > **결정 (2026-12-25, JINWOO): 더 큰 모델은 Colab 유료 단위로 학습한다.** HF Jobs, Modal, Ultra 만 쓰기와 비교해 골랐다.
-> **같은 날 달라진 점:** Colab 에서 A100 이 켜지지 않았고(01:58 KST. 02:30~02:50 에 다시 해 봐도 L4, G4, A100 모두 배정되지 않았다, 4절), Cosmos3-Nano 가 Ultra 8GB 에서 돌아가는 것을 쟀다. 그래서 Nano 의 첫 학습(256x320)은 Ultra 에서 하고 (모델 스레드 판단), Colab 단위는 GPU 가 나올 때 두 번째 GPU 로 쓴다 (3절).
+> **같은 날 달라진 점:** Colab 에서 A100 이 켜지지 않았고(01:58 KST. 그 뒤로 L4, G4, A100 을 여러 번 요청한 결과는 4절에 있다), Cosmos3-Nano 가 Ultra 8GB 에서 돌아가는 것을 쟀다. 그래서 Nano 의 첫 학습(256x320)은 Ultra 에서 하고 (모델 스레드 판단), Colab 단위는 GPU 가 나올 때 두 번째 GPU 로 쓴다 (3절).
 > 결제와 대회 데이터의 Drive 복사는 사람이 직접 한다. 할 일의 순서는 `docs/REMOTE.md` 1절에 있다.
 
 ## 1. 한 번 학습하는 데 드는 시간과 비용
@@ -41,7 +41,7 @@
 | 경로 | 가격 | 고르지 않은 이유나 걸리는 점 |
 |---|---|---|
 | **Colab 단위** | 100단위 $9.99 (약 ₩13,000), 90일 유효 | GPU 가 나온다는 보장이 없다 (4절) |
-| [HF Jobs](https://huggingface.co/docs/hub/jobs-pricing) | RTX PRO 6000 $2.75, A100 80GB $2.50, H200 $5.00 / 시간, 분 단위 과금 | Nano 480x640 6.4만 클립에 약 ₩3만~4.7만. 먼저 충전해야 한다 |
+| [HF Jobs](https://huggingface.co/docs/hub/jobs-pricing) | RTX PRO 6000 $2.75, A100 80GB $2.50, H200 $5.00 / 시간, 분 단위 과금 | Nano 480x640 6.4만 클립에 약 ₩3만~4.7만. 먼저 충전해야 한다. N2 를 여기서 돌리는 실행기 `tools/hf_job.py` 를 만들어 두었다. 모의 실행까지만 했고 결제, 데이터 올리기, 작업 제출은 하지 않았다 (JINWOO 가 정할 일) |
 | [Modal](https://modal.com/pricing) | RTX PRO 6000 $3.39/시간 (CPU·메모리 별도), 매달 $30 무료 | 무료분은 약 8시간이다. Nano 256x320 은 넉넉하고, 480x640 6.4만 클립(8~13시간)에는 모자랄 수 있다. 카드 등록 필요 |
 | RunPod, Vast.ai | RTX PRO 6000 $2.69, 약 $0.98부터 / 시간 ([48곳의 중앙값](https://getdeploying.com/gpus/nvidia-rtx-pro-6000) $2.49) | 가입과 선불 충전이 필요하다 |
 | Google Cloud | 처음 가입하면 [$300 크레딧, 90일](https://docs.cloud.google.com/free) | 체험 계정은 GPU 를 쓸 수 없다. 유료로 바꿔도 사용 이력이 없는 계정은 GPU 할당량이 0 으로 남는다는 [신고](https://discuss.google.dev/t/cloud-run-l4-gpu-quota-stays-0-on-a-paid-account-auto-grant-never-fires-even-in-a-brand-new-project/393926)가 있다 |
@@ -67,7 +67,7 @@ L4 는 Ultra 의 1.2~1.9배 속도로 계산된다. 한 학습을 몇 배 빠르
 | Nano 의 첫 6.4만 클립 | 11~17시간, 준비 약 1시간 | 16~82 | Nano 의 첫 결과가 2~9시간 빨라지고 v5 도 밀리지 않는다 | `open.zip` 9.2GB 복사, 세션 두 번 |
 | 돌고 있는 Nano 를 중간에 넘겨받기 | 남은 1만 클립당 1.7~2.7시간 | 1만 클립당 3~13 | 1만 클립당 Ultra 3.2시간 | 위와 같고, 체크포인트도 사람이 Drive 로 옮긴다 |
 
-- 권고 (2026-12-25 06시 KST 에 바꿈, STATUS 33): **Nano 의 두 번째 갈래 N2 를 L4 에 맡기고, 첫 학습 N1 은 Ultra 에서 그대로 둔다.** 0.15 이하에 닿은 공개 팀은 모두 v5 보다 큰 모델을 썼고, 원본 영상(`open.zip`)은 이미 Drive 에 다 올라가 있다. N2 는 공개 가중치에서 N1 과 같은 설정으로 다른 클립을 배우므로 (2026-12-25 09시 KST 에 바꿈, STATUS 42. 그 전에는 N1 의 중간 상태를 복사해 이어 배우려 했다), 세션이 끊기거나 L4 가 안 나와도 N1 은 영향을 받지 않는다. 노트북은 `colab/train_cosmos3_nano.ipynb`, 옮기는 도구는 `wmgen/c3/carry_on.py`.
+- 권고 (2026-12-25 06시 KST 에 바꿈, STATUS 33): **Nano 의 두 번째 갈래 N2 를 L4 에 맡기고, 첫 학습 N1 은 Ultra 에서 그대로 둔다.** 0.15 이하에 닿은 공개 팀은 모두 v5 보다 큰 모델을 썼고, 원본 영상(`open.zip`)은 이미 Drive 에 다 올라가 있다. N2 는 N1 의 16,000클립 상태를 복사해 같은 설정으로 다른 클립을 이어 배우므로 (2026-12-25 11시 KST 에 바꿈, STATUS 46. 42번에서는 공개 가중치에서 시작하기로 했었다), 세션이 끊기거나 L4 가 안 나와도 N1 은 영향을 받지 않는다. 노트북은 `colab/train_cosmos3_nano.ipynb`, 옮기는 도구는 `wmgen/c3/carry_on.py`.
 - 그 전의 권고는 v5 를 L4 로 보내는 것이었다. N2 를 시작할 수 없으면 v5 로 간다. 아래 v5 항목은 그때 쓴다.
 - 사전 등록(STATUS 25)은 그대로다. 등록한 것은 학습 설정, 한 스텝의 클립 수(8), 판정 기준이고 GPU 종류가 아니다.
 - v5 는 Ultra 의 마지막 체크포인트에서 이어 간다. 옮길 파일은 `adapter_last.pt`, `optimizer_last.pt`, 등록한 잠재 IDM `latent_idm_v1.pt` 다. 셋 중 하나라도 Drive 에 없으면 노트북이 파일 이름을 알리고 멈춘다. 학습 칸의 첫 줄이 `resumed at step ...` 인지도 확인한다.
@@ -77,24 +77,31 @@ L4 는 Ultra 의 1.2~1.9배 속도로 계산된다. 한 학습을 몇 배 빠르
 
 ## 4. Colab 에서 알아 둘 것
 
-**직접 해 본 결과 (2026-12-25 02:30~02:50 KST, 구독 없이 단위만 있는 계정).** 다섯 번 모두 고른 GPU 를 받지 못했다.
+**직접 해 본 결과 (2026-12-25, 구독 없이 단위만 있는 계정).** Claude 가 13번 요청해서 한 번도 고른 GPU 를 받지 못했다. T4 로 연결될 때마다 바로 지웠고, 단위는 109.01 에서 108.94 로 줄었다. 01:58 에 JINWOO 가 직접 해 본 A100 도 켜지지 않았다.
 
-| 고른 GPU | 1차 | 2차 |
-|---|---|---|
-| L4 | 약 6분 뒤 T4 로 연결 (중간에 연결을 한 번 다시 누름) | 2~3분 뒤 서버가 503 을 돌려줌, 연결 안 됨 |
-| G4 | 약 40초 뒤 T4 로 연결 | 5분 동안 연결 안 됨 (그사이 요청이 T4 로 바뀜) |
-| A100 | 약 45초 뒤 T4 로 연결 | 해 보지 않음 |
+| 시각 (KST) | G4 | A100 | L4 |
+|---|---|---|---|
+| 02:30~02:50 첫 번째 | 약 40초 뒤 T4 로 연결 | 약 45초 뒤 T4 로 연결 | 약 6분 뒤 T4 로 연결 (중간에 연결을 한 번 다시 누름) |
+| 02:30~02:50 두 번째 | 5분 동안 연결 안 됨 (그사이 요청이 T4 로 바뀜) | 해 보지 않음 | 2~3분 뒤 서버가 503 을 돌려줌, 연결 안 됨 |
+| 09:18~09:38 | 5분 30초 동안 연결 안 됨 | 5분 동안 연결 안 됨 | 약 6분 뒤 T4 로 연결 |
+| 09:57~10:13 | 5분 동안 연결 안 됨 | 5분 동안 연결 안 됨 | 5분 동안 연결 안 됨 (T4 로 바뀌기 전에 그만둠) |
+| 10:14~10:34 (요청 하나를 열어 둠) | 10~20분 사이에 T4 로 연결 | 해 보지 않음 | 해 보지 않음 |
+| 15:12~15:32 (요청 하나를 열어 둠) | 약 20분 뒤 T4 로 연결 | 해 보지 않음 | 해 보지 않음 |
 
-T4 로 연결될 때 나온 문구는 "선택한 GPU 유형을 사용할 수 없습니다. 현재 T4에 연결되어 있습니다." 다. 화면의 사용률은 CPU 런타임이 시간당 약 0.08단위, T4 가 약 1.32단위였다. L4, G4, A100 은 연결된 적이 없어서 실제 사용률을 모른다. 20분 동안의 결과라서 다른 시간대에 나오는지는 알 수 없다.
+T4 로 연결될 때 나온 문구는 "선택한 GPU 유형을 사용할 수 없습니다. 현재 T4에 연결되어 있습니다." 다. 화면의 사용률은 CPU 런타임이 시간당 약 0.08단위, T4 가 약 1.32단위였다. L4, G4, A100 은 연결된 적이 없어서 실제 사용률을 모른다.
 
 - **단위가 이미 있을 수 있다.** Google AI 구독에는 Colab 단위가 매달 들어 있다: Plus 50, Pro 200, Ultra 1,000 또는 2,000 ([요금제 표](https://one.google.com/intl/zh-TW_tw/about/google-ai-plans/), 2026-09-22 [발표](https://developers.googleblog.com/en/colab-is-now-part-of-your-google-ai-plan/)). 결제 전에 `런타임 > 리소스 보기` 에서 남은 단위를 본다.
-- **GPU 가 안 나올 수 있다.** Colab 은 2026-12-02 에 "어느 요금제도 접속을 보장하지 않는다" 고 [공지](https://github.com/googlecolab/colabtools/issues/6377)했다. 단위가 수백 개 있는 Pro 사용자도 A100 과 G4 를 받지 못하고 L4 나 T4 로 연결된다는 신고가 이어진다 ([12-08](https://github.com/googlecolab/colabtools/issues/6417), [12-14](https://github.com/googlecolab/colabtools/issues/6456)). L4 도 안 된다는 신고가 있다. 시간대를 바꿔서 됐다는 신고는 찾지 못했다.
+- **GPU 가 안 나올 수 있다.** Colab 은 2026-12-02 에 "어느 요금제도 접속을 보장하지 않는다" 고 [공지](https://github.com/googlecolab/colabtools/issues/6377)했다. 단위가 수백 개 있는 Pro 사용자도 A100 과 G4 를 받지 못하고 L4 나 T4 로 연결된다는 신고가 이어진다 ([12-08](https://github.com/googlecolab/colabtools/issues/6417), [12-14](https://github.com/googlecolab/colabtools/issues/6456)). L4 도 안 된다는 신고가 있다. 받은 사람도 있다: G4 를 한 시간 반에서 두 시간 기다려 받았다는 글([12-05](https://github.com/googlecolab/colabtools/issues/6392#issuecomment-7435806747)), 여러 번 끝에 L4 를 받았다는 글([12-09](https://github.com/googlecolab/colabtools/issues/6377#issuecomment-7563269739)), G4 를 받았다는 글([12-19](https://github.com/googlecolab/colabtools/issues/6377#issuecomment-7875571308))이 있다. 셋의 시간대는 서로 다르다. 우리가 요청 하나를 열어 두고 기다린 두 번(오전 10시, 오후 3시)은 모두 20분 안에 T4 로 바뀌었다.
 - A100 을 골랐는데 "The selected GPU type was not available" 이라는 말과 함께 L4 나 T4 로 연결되면 그때부터 그 GPU 의 단위가 쓰인다. 지금 쓰는 학습 노트북(v5, Nano)은 T4 면 오류를 내고 멈추지만 T4 런타임은 켜진 채로 남는다. 쓰지 않을 때는 `런타임 > 런타임 연결 해제 및 삭제` 를 누른다.
 - 화면에서 고를 수 있다는 것은 배정된다는 뜻이 아니다. H100 은 Pro+ 에서만, G4(RTX PRO 6000)는 Pro 에서도 고를 수 있다. 구독 없이 단위만 있는 계정에서도 G4, A100, L4, T4 는 고를 수 있고 H100 은 고를 수 없다.
 - 세션은 보통 12시간, Pro+ 는 24시간까지다 ([FAQ](https://research.google.com/colaboratory/faq.html)). 한 번에 끝나지 않으니 노트북은 Drive 의 체크포인트에서 이어져야 한다.
-- 시간당 단위는 Google 이 공개하지 않고, 사용자들이 모은 값도 글마다 다르다. [한 글](https://flaviocopes.com/google-ai-ultra-gpus/)은 T4 1.5~2, L4 3~4.8, G4 9~11, A100 10.5~15 이고, [다른 글](https://aiagentskit.com/blog/google-colab-free-vs-paid-google-ai-plans/)(12-19 갱신)은 T4 1.1~1.8, L4 1.5~4.8, A100 5.3~13.1 이다. 이 문서의 단위는 두 글을 합친 범위로 셈했다. 실제 값은 연결한 뒤 `리소스 보기` 에 나온다.
+- 시간당 단위는 Google 이 공개하지 않고, 사용자들이 모은 값도 글마다 다르다. [한 글](https://flaviocopes.com/google-ai-ultra-gpus/)은 T4 1.5~2, L4 3~4.8, G4 9~11, A100 10.5~15 이고, [다른 글](https://aiagentskit.com/blog/google-colab-free-vs-paid-google-ai-plans/)(12-19 갱신)은 T4 1.1~1.8, L4 1.5~4.8, A100 5.3~13.1 이다. 이 문서의 단위는 두 글을 합친 범위로 셈했다. 실제 값은 연결한 뒤 `리소스 보기` 에 나온다. 최근 신고에 적힌 값은 G4 12.35 ([12-19](https://github.com/googlecolab/colabtools/issues/6377#issuecomment-7875571308)), L4 2.73 ([12-03](https://github.com/googlecolab/colabtools/issues/6377#issuecomment-7364831505)) 이다.
 - T4 16GB 는 bf16 연산을 하드웨어로 지원하지 않고 Ultra 보다 빠르지 않을 것으로 보여 학습에 쓰지 않는다.
-- Claude 가 Ultra 의 Chrome 에 열린 노트북을 다루는 방법(colab-mcp)은 `docs/OPERATIONS.md` 에 있다.
+- **노트북의 준비 칸은 CPU 런타임에서 미리 돌려 봤다** (2026-12-25 09:42~09:56 KST, `colab/train_cosmos3_nano.ipynb`, 커밋 5fb91f7). GPU 를 기다리는 동안 단위를 거의 쓰지 않고(시간당 약 0.08) 노트북의 오류를 먼저 찾을 수 있다. 설정 칸은 GPU 가 없으면 멈추므로 같은 값을 적은 칸을 따로 넣었다.
+  - Drive 연결 53초, 코드와 패키지 설치 약 40초, `open.zip` 복사와 `data/train` 풀기 약 5분, 클립 순서 만들기 36초. 가중치는 VAE 와 토크나이저 10개 파일만 받아 봤고 토큰 없이 됐다.
+  - 클립 순서(`episode`, `start`, `dataset`, 영상 목록)와 프롬프트 토큰 125개의 md5 가 Ultra 의 N1 과 같다. 그래서 64,000번부터 배우면 N1 과 겹치지 않는다.
+  - Colab 의 PyTorch 는 2.14.1 이다 (Ultra 는 2.8.0). `tests.test_c3_train`, `test_c3_tower`, `test_c3_byhand` 의 29개가 통과했다. GPU 에서의 메모리와 속도는 재지 못했다.
+- Claude 가 Ultra 의 Chrome 에 열린 노트북을 다루는 방법(colab-mcp, Chrome 도구)은 `docs/OPERATIONS.md` 에 있다. **GPU 요청을 짧게 되풀이하면 계정이 막힐 수 있다**는 신고도 거기에 적었다.
 
 ## 5. 대회 규칙과 데이터
 
