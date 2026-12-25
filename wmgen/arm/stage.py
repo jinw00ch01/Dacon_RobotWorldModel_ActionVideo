@@ -182,7 +182,8 @@ def draw(args: argparse.Namespace) -> dict:
 
 
 def gate(args: argparse.Namespace) -> dict:
-    flags = [*FLAGS, *(["--drawer", args.drawer] if args.drawer else []),
+    drawer, against = getattr(args, "drawer", None), getattr(args, "against", None)
+    flags = [*FLAGS, *(["--drawer", drawer] if drawer else []),
              *(["--repaint", str(args.level), "--painter", args.painter] if args.level else [])]
     settings = {"soup": str(args.finder), "gen_flags": " ".join(flags), "generator": GENERATOR, "true_angles": True}  # those of wmgen.v5_run
     claim(args.submission, settings, write=False)
@@ -191,9 +192,9 @@ def gate(args: argparse.Namespace) -> dict:
     ids = [i for i in windows_of(FULL) if i not in seen]
     d = measure(args.finder, FULL, args.out, ids, flags)
     passed = d["T"]["mean"] <= -MIN_GAIN and lower_everywhere(d["T"]) and d["visual"]["mean"] <= 0 and d["followed"] >= MIN_FOLLOWED
-    if args.against:
-        (found, moved), (known, usual) = of_gate(args.out), of_gate(args.against)
-        d["against"] = {"gate": str(args.against), **differences(found, known, moved, usual, ids)}
+    if against:
+        (found, moved), (known, usual) = of_gate(args.out), of_gate(against)
+        d["against"] = {"gate": str(against), **differences(found, known, moved, usual, ids)}
         passed = passed and d["against"]["T"]["mean"] + SURE * d["against"]["T"]["se"] < 0
     return {**d, "flags": flags, "PASS": bool(passed)}
 
