@@ -146,6 +146,7 @@ class WmOpsTests(unittest.TestCase):
             while not stop.is_set():
                 gpu_share.tick(self.cfg)
                 time.sleep(0.05)
+            gpu_share.tick(self.cfg)  # a grant written just as the turn ended goes with the runner's next look
         thread = threading.Thread(target=runner)
         thread.start()
         try:
