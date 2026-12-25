@@ -55,10 +55,9 @@ def table(path):
 
 
 def free_shards():
-    """1 to 3 scoring processes of about 2.7 GB each, leaving 4 GB: a GPU job usually shares the PC."""
-    import psutil
-
-    return max(1, min(3, int((psutil.virtual_memory().available / 2**30 - 4) // 2.7)))
+    """How many scoring processes of about 2.3 GB run at once: one, since the video model of a GPU job takes 13.5 of the PC's 32 GB and may
+    begin at any time (three of them once left it 0.1 GB). WM_SHARDS: more of them, for a PC that is free."""
+    return int(os.environ.get("WM_SHARDS", 1))
 
 
 def score(prefix, holdout, arms, threads=3):

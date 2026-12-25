@@ -19,6 +19,7 @@ from tools.verify import verify_rough as vr
 from tools.verify import verify_stage as vs
 from wmgen.arm import finder, learn, rough, stage
 from wmgen.c3.pose import measured
+from wmgen.conventions import to_older
 from wmgen.video_io import write_mp4
 
 IDS = [f"hold_{i:06d}" for i in range(192)]
@@ -414,6 +415,16 @@ class VideosTest(unittest.TestCase):
             self.assertEqual(len(self.problems(**{**top, "way": f"{painter} 0.6"})), 2)  # in both records
         (raw / "videos" / "hold_000001.mp4").write_text("something else")
         self.assertIn("not those that the model has drawn", self.problems(**top)[0])
+
+
+class CommandsTest(unittest.TestCase):
+    def test_to_the_last_digit_as_the_generator_reads_them(self):
+        a = np.random.default_rng(0).uniform(-120, 120, (16, 6)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "actions").mkdir()
+            np.save(Path(root) / "actions" / "x.npy", a)
+            with mock.patch.object(vs, "written_newer", return_value=True):
+                np.testing.assert_array_equal(vr.commands(root, "x")[0], to_older(a))
 
 
 class InputTest(unittest.TestCase):
