@@ -111,7 +111,7 @@ class RuleTest(unittest.TestCase):
     def test_training_does_not_know_about_it(self):
         """The robots that this is for were found among the inference inputs, so nothing that trains may use it (rule 3)."""
         code = ("import sys, wmgen.c3.train, wmgen.c3.n1, wmgen.c3.encode, wmgen.c3.reader, wmgen.train_cosmos_ac, wmgen.latent_idm, "
-                "wmgen.latent_cache, wmgen.arm.fit, wmgen.arm.frames, wmgen.arm.learn, wmgen.arm.label, wmgen.arm.paint, wmscore.idm; print('wmgen.conventions' in sys.modules)")
+                "wmgen.latent_cache, wmgen.arm.fit, wmgen.arm.frames, wmgen.arm.learn, wmgen.arm.label, wmgen.arm.match, wmgen.arm.paint, wmscore.idm; print('wmgen.conventions' in sys.modules)")
         out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # the flag exists on Windows only
         self.assertEqual(out.stdout.strip(), "False", out.stderr[-500:])
