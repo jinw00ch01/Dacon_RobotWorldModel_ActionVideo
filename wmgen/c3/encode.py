@@ -2,7 +2,7 @@
 them, and several runs can share them (--read-latents of wmgen.c3.train). Clips that are in the folder already are left
 out, so a stopped job is simply started again.
 
-python -m wmgen.c3.encode --plan C:/Dacon/WM_Shared/c3/runs/n1/plan.npz --clips 16000 32000 --out C:/Dacon/WM_Shared/c3/latents_256x320
+python -m wmgen.c3.encode --plan C:/Dacon/WM_Shared/c3/runs/n1w/plan.npz --clips 16000 32000 --out C:/Dacon/WM_Shared/c3/latents_256x320
 python -m wmgen.c3.encode --windows configs/splits/holdout_v1_val_windows.csv --out C:/Dacon/WM_Shared/c3/latents_holdout_256x320.pt
 """
 from __future__ import annotations

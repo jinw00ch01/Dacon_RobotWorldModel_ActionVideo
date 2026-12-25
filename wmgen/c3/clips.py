@@ -23,6 +23,7 @@ from torch.utils.data import Dataset
 from wmgen.latent_cache import CLIP, episodes_from_meta
 from wmscore import data as wdata
 
+FROZEN_PATH = Path(__file__).resolve().parents[2] / "configs" / "frozen_videos.json"
 STEPS = CLIP - 1
 MOTION_FLOOR = 0.1
 
@@ -76,6 +77,11 @@ def build_plan(train_root: Path, total: int, seed: int = 0, stride: int = 1, spl
     return {"video": eps.video.to_numpy(str), "parquet": eps.parquet.to_numpy(str), "episode": ep_of[order].astype(np.int32),
             "start": start_of[order].astype(np.int32), "dataset": codes[ep_of][order].astype(np.int32), "names": names.astype(str),
             "windows": np.int64(len(ep_of)), "seed": np.int64(seed), "stride": np.int64(stride)}
+
+
+def frozen_clips(plan: dict) -> np.ndarray:
+    """For every clip of the order: does its video stand still although the commands move (configs/frozen_videos.json)?"""
+    return np.isin(plan["video"], json.loads(FROZEN_PATH.read_text(encoding="utf-8"))["videos"])[plan["episode"]]
 
 
 def resize_clip(frames: np.ndarray, height: int, width: int) -> np.ndarray:

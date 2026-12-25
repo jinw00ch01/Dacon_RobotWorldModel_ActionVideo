@@ -7,7 +7,7 @@ data alone, from the arm's shape (wmgen.c3.pose):
 - the folded resting pose reads lift 190, elbow 166 on ordinary robots and lift -10, elbow 1 on these;
 - the tip position explains 23 to 74% of the arm's path in the pictures as recorded and 51 to 96% with 180 - x, better for
   each of the nine, and only then does pan turn the usual way.
-Wrist flex reads as usual. Whether wrist roll does could not be told. No holdout robot is one of them.
+Wrist flex reads as usual. Seven of them count wrist roll in their own way too (wmgen.wrist). No holdout robot is one of them.
 
 Training uses the list (MIRRORED). For a window from an unknown robot looks_mirrored decides from its own 16 commands. It is a
 logistic regression on 18 numbers that all change sign when the two joints are turned round: 14 for the pose, 4 for how the
@@ -149,11 +149,13 @@ def build() -> dict:
     return rule
 
 
-def build_envelope() -> dict:
-    """wmgen.offset_route.build with the nine datasets' means turned round first."""
+def build_envelope(wrist: bool = False) -> dict:
+    """wmgen.offset_route.build with the nine datasets' means turned round first; wrist: and with the robots of wmgen.wrist
+    corrected."""
     import pandas as pd
 
     from wmgen import offset_route as route
+    from wmgen.wrist import FLIPPED, in_a_mirror, load_table, straightened
     from wmscore.data import load_action_stats, load_split
 
     split = load_split("holdout_v1")
@@ -165,6 +167,14 @@ def build_envelope() -> dict:
     means = np.array([[float(x) for x in s.split()] for s in ds.act_mean])
     turned = ds.key.isin(MIRRORED).to_numpy()
     means[turned] = turn_round(means[turned])
+    table = load_table() if wrist else {}
+    flipped = FLIPPED if wrist else ()
+    assert {*table, *flipped} <= set(ds.key), "a robot of wmgen.wrist is not a training dataset"
+    for i, key in enumerate(ds.key):
+        if key in table:
+            means[i] = straightened(means[i], *table[key])
+        if key in flipped:
+            means[i] = in_a_mirror(means[i])
     z = (means - mean) / std
     env = {"lo": z.min(0).round(4).tolist(), "hi": z.max(0).round(4).tolist()}
     files = sorted((route.HOLDOUT / "actions").glob("*.npy"))
@@ -174,11 +184,11 @@ def build_envelope() -> dict:
         routed = ((z_clip < np.array(env["lo"]) - delta) | (z_clip > np.array(env["hi"]) + delta)).any(1)
         if routed.mean() <= route.MAX_HOLDOUT_FRACTION:
             break
-    env.update({"delta": delta, "n_train_datasets": len(ds), "turned_round": sorted(MIRRORED),
+    env.update({"delta": delta, "n_train_datasets": len(ds), "turned_round": sorted(MIRRORED), **({"wrist_corrected": sorted(table), "mirror_images": list(flipped)} if wrist else {}),
                 "holdout_routed": [p.stem for p, r in zip(files, routed) if r], "holdout_windows": len(files),
                 "holdout_flagged": [p.stem for p, c in zip(files, clips) if looks_mirrored(c)],
                 "max_holdout_fraction": route.MAX_HOLDOUT_FRACTION})
-    ENVELOPE_PATH.write_text(json.dumps(env, indent=1), encoding="utf-8")
+    (route.ENVELOPE_WRIST_PATH if wrist else ENVELOPE_PATH).write_text(json.dumps(env, indent=1), encoding="utf-8")
     return env
 
 

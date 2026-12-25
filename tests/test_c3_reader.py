@@ -7,7 +7,7 @@ from unittest import mock
 import numpy as np
 import torch
 
-from wmgen.c3 import gen
+from wmgen.c3 import gen, pose
 from wmgen.c3 import reader as rd
 from wmgen.mirrored import MIRRORED
 
@@ -152,20 +152,26 @@ class ReaderTest(unittest.TestCase):
             act = torch.arange(3 * 16 * 6.0).view(3, 16, 6)
             torch.save({"latents": torch.zeros(3, 4, 5, 8, 16).half(), "actions": act, "names": ["ann/x", robot, "ann/x"]}, d / "a.pt")
             for keep in (0, 3):
-                raw, fixed = (rd.Shards([d / "a.pt"], keep=keep, fix_mirrored=f) for f in (False, True))
+                with mock.patch.object(pose, "load_table", lambda: {robot: (-1, 30.0)}):
+                    raw, fixed, both = (rd.Shards([d / "a.pt"], keep=keep, fixes=f) for f in ((False, False), (True, False), (True, True)))
                 order = lambda s: s.actions[s.actions[:, 0, 0].argsort()]
                 self.assertTrue(torch.equal(order(raw), act))
                 want = act.clone()
                 want[1, :, 1:3] = 180 - want[1, :, 1:3]
                 self.assertTrue(torch.equal(order(fixed), want))
+                want[1, :, 4] = 30 - want[1, :, 4]
+                self.assertTrue(torch.equal(order(both), want))
             self.assertTrue(torch.equal(torch.load(d / "a.pt")["actions"], act))  # the file stays as it is
             model = rd.Reader(c_in=4, width=16, dim=64, blocks=1, layers=1, grid=(2, 4))
-            for name, args in (("old", {}), ("no", {"fix_mirrored": "False"}), ("yes", {"fix_mirrored": "True"})):
+            for name, args in (("old", {}), ("no", {"fix_mirrored": "False"}), ("yes", {"fix_mirrored": "True"}),
+                               ("both", {"fix_mirrored": "True", "fix_wrist": "True"})):
                 torch.save({"ema": model.state_dict(), "config": model.config, "args": args}, d / f"{name}.pt")
-            for name, fits in (("old", False), ("no", False), ("yes", True)):
-                rd.load(d / f"{name}.pt", "cpu", fits)
-                with self.assertRaisesRegex(SystemExit, "backwards robots"):
-                    rd.load(d / f"{name}.pt", "cpu", not fits)
+            models = [{}, {"fix_mirrored": True}, {"fix_mirrored": True, "fix_wrist": True}]  # settings of the video model
+            for name, fits in (("old", 0), ("no", 0), ("yes", 1), ("both", 2)):
+                rd.load(d / f"{name}.pt", "cpu", models[fits])
+                for other in (m for i, m in enumerate(models) if i != fits):
+                    with self.assertRaisesRegex(SystemExit, "read the commands of some training robots differently"):
+                        rd.load(d / f"{name}.pt", "cpu", other)
 
     def test_moved_clips_repeat_the_edge(self):
         x = torch.arange(20.0).view(1, 1, 1, 4, 5).expand(8, 2, 5, 4, 5)

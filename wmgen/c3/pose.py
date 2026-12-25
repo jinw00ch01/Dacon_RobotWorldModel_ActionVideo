@@ -18,7 +18,8 @@ import numpy as np
 import torch
 
 from wmgen.actions import FEATURES_PER_STEP, action_features
-from wmgen.mirrored import MIRRORED
+from wmgen.mirrored import MIRRORED, TURNED
+from wmgen.wrist import FLIPPED, PAN, ROLL, load_table
 from wmscore.data import load_action_stats
 
 STEPS = 16
@@ -55,6 +56,28 @@ QUANTILES = {
 def turned_robots(plan: dict) -> torch.Tensor:
     """For every clip of a training plan: is it from a robot that counts lift and elbow backwards (wmgen.mirrored)?"""
     return torch.from_numpy(np.isin(plan["names"], sorted(MIRRORED))[plan["dataset"]])
+
+
+class Corrections:
+    """The commands of training robots that count a joint in their own way, rewritten to the way of all others: recorded value
+    -> sign * value + zero, for every robot and joint. mirrored: lift and elbow (wmgen.mirrored); wrist: wrist roll, and
+    pan and wrist roll of a robot filmed in a mirror (wmgen.wrist)."""
+
+    def __init__(self, names, mirrored: bool = False, wrist: bool = False):
+        table = load_table() if wrist else {}
+        self.sign, self.zero = torch.ones(len(names), 1, 6), torch.zeros(len(names), 1, 6)
+        for i, name in enumerate(map(str, names)):
+            if mirrored and name in MIRRORED:
+                self.sign[i, :, TURNED], self.zero[i, :, TURNED] = -1, 180
+            if name in table:
+                self.sign[i, :, ROLL], self.zero[i, :, ROLL] = table[name]
+            if wrist and name in FLIPPED:
+                self.sign[i, :, [PAN, ROLL]] *= -1
+
+    def __call__(self, commands: torch.Tensor, robots) -> torch.Tensor:
+        """(B, 16, 6) commands as recorded; robots: for each of the B clips the place of its robot in `names`."""
+        robots = torch.as_tensor(np.asarray(robots), dtype=torch.long)
+        return commands * self.sign[robots] + self.zero[robots]
 
 
 def follow_matrix() -> np.ndarray:

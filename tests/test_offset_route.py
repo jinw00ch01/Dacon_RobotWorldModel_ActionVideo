@@ -11,6 +11,7 @@ import torch
 
 from wmgen.actions import action_features
 from wmgen.c2_gate import cluster_ci, gate
+from wmgen import wrist
 from wmgen.offset_route import routed_joints
 from wmscore.data import load_action_stats
 
@@ -69,6 +70,14 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual((old["hi"], old["delta"], old["n_train_datasets"]), (new["hi"], new["delta"], new["n_train_datasets"]))
         self.assertEqual([j for j in range(6) if old["lo"][j] != new["lo"][j]], [1, 2])
         self.assertTrue(new["lo"][1] > old["lo"][1] and new["lo"][2] > old["lo"][2])
+        self.assertLessEqual(len(new["holdout_routed"]) / new["holdout_windows"], 0.05)
+
+    def test_range_with_the_wrist_corrected_too(self):
+        old, new = (json.loads((REPO / "configs" / f"offset_envelope{n}.json").read_text()) for n in ("_turned", "_wrist"))
+        self.assertEqual(old["turned_round"], new["turned_round"])
+        self.assertEqual(new["wrist_corrected"], sorted(wrist.load_table()))
+        for end in ("lo", "hi"):
+            self.assertLessEqual({j for j in range(6) if old[end][j] != new[end][j]}, {wrist.ROLL})
         self.assertLessEqual(len(new["holdout_routed"]) / new["holdout_windows"], 0.05)
 
 

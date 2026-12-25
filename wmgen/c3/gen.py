@@ -1,6 +1,6 @@
 """Videos from a trained Cosmos3 adapter, written in the layout of wmgen.gen_cosmos_ac (holdout or eval folders).
 
-python -m wmgen.c3.gen --adapter C:/Dacon/WM_Shared/c3/runs/n1/adapter_0064000.pt --eval-root C:/Dacon/WM_Shared/holdout_v1 \
+python -m wmgen.c3.gen --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0064000.pt --eval-root C:/Dacon/WM_Shared/holdout_v1 \
     --out C:/Dacon/WM_Shared/c3/holdout/n1_g3/videos --guidance 3 --abs-mode auto
 
 --guidance g samples with v + g (v - v_null), where v_null sees zero action features (0: off), as in wmgen.gen_cosmos_ac.
@@ -37,6 +37,13 @@ LATENT_FRAMES = 1 + (cl.CLIP - 1) // tw.TEMPORAL
 MIRRORED_AT = 3.0  # threshold of wmgen.mirrored, chosen before any result (docs/STATUS.md 29)
 
 
+def range_of(trained: dict) -> str:
+    """Which envelope of wmgen.offset_route holds the joint readings that a model was trained on."""
+    if trained.get("fix_wrist") and not trained.get("fix_mirrored"):
+        raise SystemExit("there is no envelope for --fix-wrist without --fix-mirrored")
+    return "wrist" if trained.get("fix_wrist") else "turned" if trained.get("fix_mirrored") else "sub5"
+
+
 def read_commands(actions: np.ndarray, mode: str, action_input: ActionInput, trained: dict,
                   env: dict | None = None) -> tuple[np.ndarray, np.ndarray | None, bool, str]:
     """(16, 6) commands of a clip -> commands, joints to read relative to their start, hide the release's ten numbers?, how the
@@ -47,7 +54,8 @@ def read_commands(actions: np.ndarray, mode: str, action_input: ActionInput, tra
        training robots use; wmgen.conventions recognizes one by its commands.
     2. A model whose training robots all count the same way (--fix-mirrored) gets the commands of a robot that counts lift and
        elbow backwards turned; wmgen.mirrored recognizes one by its commands.
-    3. auto: joints outside the range of the training robots are read relative to their start; rel: all joints.
+    3. auto: joints outside the range of the training robots (as the model has read them) are read relative to their start; rel:
+       all joints.
     4. A model that has learned to do without the ten numbers (--pose-dropout) does not get them if a joint that they need is
        read relative.
     keep judges nothing: the commands stay as they are, and since the zero points may then be wrong, such a model does not get
@@ -190,8 +198,8 @@ def main() -> None:
     shift = args.shift if args.shift is not None else float(state["args"]["shift"])
     trained = state["args"]
     vae = wt.Vae(snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32)
-    env = load_envelope(ENVELOPES["turned" if trained.get("fix_mirrored") else "sub5"]) if args.abs_mode == "auto" else None
-    steer = Steer(rd.load(args.reader, device, bool(trained.get("fix_mirrored"))), args.reader_weight, args.reader_limit,
+    env = load_envelope(ENVELOPES[range_of(trained)]) if args.abs_mode == "auto" else None
+    steer = Steer(rd.load(args.reader, device, trained), args.reader_weight, args.reader_limit,
                   *args.reader_range) if args.reader else None
     std = torch.from_numpy(wdata.load_action_stats()[1]).float()
     paths = sorted((args.eval_root / "images").glob("*.png"))[: args.limit or None]

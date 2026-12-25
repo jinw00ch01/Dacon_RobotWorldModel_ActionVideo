@@ -26,10 +26,9 @@ import torch
 from wmgen.c3 import clips as cl
 from wmgen.c3 import weights as wt
 from wmgen.c3.gen import load_adapted
-from wmgen.c3.pose import turned_robots
+from wmgen.c3.pose import Corrections, turned_robots
 from wmgen.c3.reader import relative_z
 from wmgen.c3.zeroshot import errors
-from wmgen.mirrored import turn_round
 from wmscore import data as wdata
 
 MOTIONS = ("own", "none", "reversed")
@@ -129,8 +128,8 @@ def main() -> None:
         raise SystemExit(f"{kept} was made for another picture size, number of trained clips or list of windows")
     ids, x0, commands = data["clip"], data["x0"], data["commands"]
     backwards = turned_robots(plan)[torch.tensor(ids)]
-    if state["args"].get("fix_mirrored"):  # every run reads the commands as it was trained
-        commands = torch.where(backwards[:, None, None], turn_round(commands), commands)
+    fixes = (bool(state["args"].get(k)) for k in ("fix_mirrored", "fix_wrist"))  # every run reads the commands as it was trained
+    commands = Corrections(plan["names"], *fixes)(commands, plan["dataset"][ids])
     noise = torch.randn(x0.shape, generator=torch.Generator().manual_seed(78))
     rows = []
     for motion in MOTIONS:

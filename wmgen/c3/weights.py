@@ -140,6 +140,9 @@ class Vae:
         self.vae.requires_grad_(False)
         if parts == "encode":
             self.vae.decoder = None
+            for m in self.vae.modules():  # a tenth faster on the GPU, and as close to float32 latents as the usual layout
+                if isinstance(m, torch.nn.Conv3d):
+                    m.to(memory_format=torch.channels_last_3d)
         self.vae.to(device)
         self.device, self.dtype = device, dtype
         self.mean = torch.tensor(self.vae.config.latents_mean, device=device).view(1, -1, 1, 1, 1)
