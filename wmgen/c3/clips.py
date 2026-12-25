@@ -91,11 +91,11 @@ def resize_clip(frames: np.ndarray, height: int, width: int) -> np.ndarray:
 
 
 class PlannedClips(Dataset):
-    """Item i of the plan: uint8 frames (17, H, W, 3), raw actions (16, 6), i. The frames of `without_video` clips, whose
-    latents exist already, are not read: they come back empty."""
+    """Item i of the plan: uint8 frames (17, H, W, 3), raw actions (16, 6), i, and with `scenes` (wmgen.c3.guide.Scenes) the clip's
+    scene. The frames of `without_video` clips, whose latents exist already, come back empty."""
 
-    def __init__(self, plan: dict, train_root: Path, height: int, width: int):
-        self.plan, self.root, self.height, self.width = plan, Path(train_root).resolve(), height, width
+    def __init__(self, plan: dict, train_root: Path, height: int, width: int, scenes=None):
+        self.plan, self.root, self.height, self.width, self.scenes = plan, Path(train_root).resolve(), height, width, scenes
         self.without_video: set[int] = set()
 
     def __len__(self) -> int:
@@ -105,10 +105,14 @@ class PlannedClips(Dataset):
         cv2.setNumThreads(0)
         e, s = int(self.plan["episode"][i]), int(self.plan["start"][i])
         actions = torch.from_numpy(wdata.read_actions(self.root / str(self.plan["parquet"][e]))[s : s + STEPS].astype(np.float32))
-        if i in self.without_video:
+        done = i in self.without_video
+        if done and self.scenes is None:
             return torch.empty(0, dtype=torch.uint8), actions, i
-        frames = wdata.decode_frames(self.root / str(self.plan["video"][e]), range(s, s + CLIP))
-        return torch.from_numpy(resize_clip(frames, self.height, self.width)), actions, i
+        frames = wdata.decode_frames(self.root / str(self.plan["video"][e]), range(s, s + (1 if done else CLIP)))
+        small = torch.empty(0, dtype=torch.uint8) if done else torch.from_numpy(resize_clip(frames, self.height, self.width))
+        if self.scenes is None:
+            return small, actions, i
+        return small, actions, i, self.scenes(i, frames[0], actions)
 
 
 def main() -> None:

@@ -103,7 +103,7 @@ def pick_store(device) -> str:
 
 def load_model(snapshot: Path, height: int, width: int, device, store: str = "resident", lora: tw.LoraSet | None = None,
                action_input: ActionInput = ActionInput(), train_small: bool = False, slots: int = 3, cache_dir: Path | None = None,
-               joint: bool = False, view: str = VIEW) -> tw.GenModel:
+               joint: bool = False, view: str = VIEW, rough_numbers: int = 0) -> tw.GenModel:
     """store: resident (all layer weights on the device), stream (from RAM), or auto by the size of the GPU."""
     snapshot = Path(snapshot)
     cfg = tw.C3Config.from_json(snapshot / "transformer" / "config.json")
@@ -127,7 +127,7 @@ def load_model(snapshot: Path, height: int, width: int, device, store: str = "re
         weights = tw.StreamStore(cfg, flats, device, slots=slots)
     small = {n: read(n).clone() for n in tw.small_names(cfg)}  # these are trained, the mapped file is read-only
     return tw.GenModel(cfg, weights, small, text, n_text, action_input.width, lora, train_small=train_small,
-                       action_init=action_input.start(read), joint=joint).to(device)
+                       action_init=action_input.start(read), joint=joint, rough_numbers=rough_numbers).to(device)
 
 
 class Vae:
