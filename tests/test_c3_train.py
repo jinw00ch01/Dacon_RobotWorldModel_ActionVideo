@@ -20,9 +20,10 @@ from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
 from PIL import Image
 
 from tools.analysis import compare_runs
-from wmgen.c3 import average, carry_on, encode, follow, gen, n1, pose, reader, train, weights, zeroshot
+from wmgen.c3 import average, carry_on, choose, encode, follow, gen, n1, pose, reader, train, weights, zeroshot
 from wmgen import mirrored
 from wmgen.video_io import read_mp4
+from wmscore.idm import InverseDynamics
 
 H, W, FRAMES = 64, 96, 30
 
@@ -675,6 +676,23 @@ class TrainAndGenerateTest(unittest.TestCase):
             self.train(out, 16, "--accum", "1")
         self.train(out, 12, "--batch", "4", "--accum", "1")  # another GPU: the same clips per optimizer step
         self.assertEqual(self.train(out, 16, "--ema", "0.9", "--change-settings")[-1]["clip"], 16)
+
+    def test_choosing_among_samples(self):
+        self.train(self.root / "run", 8)
+        torch.save({"model": InverseDynamics(pretrained=False).state_dict()}, self.root / "idm.pt")
+        every = self.root / "every"
+        self.generate(self.root / "run" / "adapter_0000008.pt", 8, "--samples", "3", "--choose", "both", "--idm", str(self.root / "idm.pt"),
+                      "--keep-all", str(every))
+        rows = {r["id"]: r["errors"] for r in map(json.loads, (self.root / "b" / "both_errors.jsonl").read_text().splitlines())}
+        for i in range(3):
+            said = torch.load(every / f"sample_{i}.pt", weights_only=True)
+            self.assertEqual((said["latents"].shape[:3], said["errors"].shape, said["idm"].shape), ((3, 48, 5), (3, len(choose.LEVELS), 2), (3,)))
+            ranks = [sum(v[j] < v[k] for j in range(3) for v in (-said["evidence"], said["idm"])) for k in range(3)]
+            self.assertEqual([int(e) for e in rows[f"sample_{i}"]], ranks)
+            best = min(range(3), key=lambda k: (ranks[k], -said["evidence"][k]))
+            self.assertTrue(np.array_equal(read_mp4(every / f"s{best}" / "videos" / f"sample_{i}.mp4"),
+                                           read_mp4(self.root / "b" / "videos" / f"sample_{i}.mp4")))
+        self.assertEqual(json.loads((self.root / "b" / "gen_stats.json").read_text())["choose"], "both")
 
     def generate(self, adapter: Path | None, clips: int = 20, *extra: str):
         root = self.root / "holdout"

@@ -7,7 +7,7 @@ from unittest import mock
 import numpy as np
 import torch
 
-from wmgen.c3 import gen, pose
+from wmgen.c3 import choose, gen, pose
 from wmgen.c3 import reader as rd
 from wmgen.c3 import weights as wt
 from wmgen.mirrored import MIRRORED
@@ -128,6 +128,33 @@ class SteerTest(unittest.TestCase):
                                   torch.zeros(2, 16, 6), 3, notes)
         self.assertEqual([int(v[1, 0, 0, 0]) for v in videos], [128, 64])  # image 0 keeps seed 1 (latent 0), image 1 seed 0 (-0.5)
         self.assertEqual([[round(e, 1) for e in row] for row in notes], [[0.3, 0.2, 0.5], [0.1, 0.4, 0.2]])
+
+
+class ChooseTest(unittest.TestCase):
+    class Normal:
+        """Knows that every number of a video is normal: around 1 with variance 1/4 if commanded, else around 0 with 5/4."""
+
+        def velocity(self, lat, sigma, feats):
+            told = feats.flatten(1).amax(1).view(-1, 1, 1, 1, 1)
+            s, x, var = sigma.view(-1, 1, 1, 1, 1), lat[:, :, 1:], 1.25 - told
+            clean = told + (1 - s) * var / ((1 - s) ** 2 * var + s ** 2) * (x - (1 - s) * told)
+            return (x - clean) / s
+
+    def test_the_evidence_is_the_likelihood_ratio(self):
+        lats = torch.randn(3, 2, 48, 5, 4, 4, generator=torch.Generator().manual_seed(0)) / 2 + torch.tensor([0.0, 0.5, 1.0]).view(3, 1, 1, 1, 1, 1)
+        x = lats[:, :, :, 1:]
+        ratio = (float(np.log(5)) / 2 - 2 * (x - 1) ** 2 + x ** 2 / 2.5).sum(dim=(2, 3, 4, 5))  # log N(x; 1, 1/4) - log N(x; 0, 5/4)
+        levels = tuple(np.linspace(0.995, 0.005, 100).tolist())
+        found = choose.evidence(choose.velocity_errors(self.Normal(), lats, torch.ones(2, 16, 18), levels), levels)
+        self.assertTrue(torch.allclose(found, ratio, atol=0.06 * x[0, 0].numel()), (found, ratio))
+        chooser = choose.Chooser("evidence", self.Normal())
+        self.assertEqual(chooser(lats, torch.ones(2, 16, 18), None, None).argmin(dim=0).tolist(), [2, 2])
+        self.assertEqual(tuple(chooser.last["errors"].shape), (3, 2, len(choose.LEVELS), 2))
+
+    def test_both_judges_count_the_same(self):
+        said = {"evidence": torch.tensor([[9.0, 1.0], [8.0, 2.0], [1.0, 3.0]]), "idm": torch.tensor([[0.3, 0.1], [0.1, 0.3], [0.2, 0.2]])}
+        value = {how: choose.combined(said, how).argmin(dim=0).tolist() for how in choose.HOW}
+        self.assertEqual(value, {"evidence": [0, 2], "idm": [1, 0], "both": [1, 2]})  # clip 1: ranks 2 + 0, 1 + 2, 0 + 1
 
 
 def blobs(n: int, gen_: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
