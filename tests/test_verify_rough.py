@@ -131,6 +131,17 @@ class RulesTest(unittest.TestCase):
                      ("n1 0.9", yes, {"chosen": "n1 0.6", **yes}), ("sub5 0.6", yes, {"chosen": "n1 0.6", **yes}), ("n1 0.6", yes, {"chosen": "n1 0.6", **no})):
             self.assertEqual(len(vr.may_run(*case)), 1, case)
 
+    def test_the_second_candidate(self):
+        """The rough videos drawn again by N1 from noise level 0.9 (STATUS 48 (어)), which `repaint` had not chosen."""
+        yes, none = {"as_input": True, "as_candidate": True}, {"chosen": None, "as_candidate": False}
+        verdict = lambda g1, g2: {"G1": {"pass": g1}, "G2": {"pass": g2}, "PASS": False}
+        self.assertEqual(vr.may_run(vr.FURTHER, yes, none, verdict(True, True)), [])
+        self.assertEqual([len(vr.may_run(vr.FURTHER, yes, none, verdict(*x))) for x in ((True, False), (False, True), (False, False))], [1, 1, 2])
+        self.assertEqual([len(vr.may_run(way, yes, none, verdict(True, True))) for way in ("n1 0.75", "sub5 0.9")], [1, 1])  # not these
+        self.assertGreater(len(vr.may_run(vr.FURTHER, yes, none, None)), 0)  # the rough videos as they are have no verdict yet
+        two = lambda mean, se: vr.judge_two({"T": {"mean": mean, "windows": {"se": se}}})
+        self.assertEqual([two(-0.02, 0.001), two(0.0, 0.0), two(0.009, 0.005), two(0.011, 0.005)], ["drawn again"] * 3 + ["as they are"])
+
     def test_motion_without_a_command_is_not_a_share_of_it(self):
         rng, ids = np.random.default_rng(5), IDS[:8]
         half = {i: 0.5 * commanded([i])[0] for i in ids}
@@ -201,14 +212,21 @@ class RulesTest(unittest.TestCase):
 class FlowTest(unittest.TestCase):
     """`look`, `repaint` and `gate` from the lead's files to our report, with the scores and the checks of the videos replaced."""
 
-    def run_check(self, what, gain=0.1, lead=None, verdict=None, same=("hold_000005",), first=True, way=None):
+    def run_check(self, what, gain=0.1, lead=None, verdict=None, same=("hold_000005",), first=True, way=None, chosen="way", plain=None, worse=0.0):
         rng, d = np.random.default_rng(3), tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         d = Path(d.name)
         base = {m: table(rng) for m in vs.IDMS}
         rough = {m: base[m].assign(action=base[m].action - gain, T=base[m]["T"] - 0.4 * gain) for m in vs.IDMS}
         some = {vs.FULL: IDS, vs.EVAL: IDS[:6]}
-        score = lambda prefix, holdout, arms: {(a, m): rough[m].loc[some.get(holdout, IDS[:64])] for a in arms for m in vs.IDMS}
+        asked = []
+
+        def score(prefix, holdout, arms):
+            """The rough videos as they are (in the gate of videos drawn from them) have a T that is lower by `worse`."""
+            asked.append((prefix, *arms))
+            t = {m: rough[m].assign(T=rough[m]["T"] - worse) if way and prefix == "rough_gate_full" else rough[m] for m in vs.IDMS}
+            return {(a, m): t[m].loc[some.get(holdout, IDS[:64])] for a in arms for m in vs.IDMS}
+
         usual = reads(pd.Series(np.full(192, 0.3), IDS))
         ids = IDS[64:] if what == "gate" else IDS[:64]
         ours = vr.compare(rough, base, usual, usual, ids, WHO)
@@ -226,7 +244,11 @@ class FlowTest(unittest.TestCase):
         for folder in {d / "look", d / "look2", out / "full" / "raw", d / "sub" / "raw" / "videos", d / "sub" / "anchor_t20" / "videos", d / "kept"}:
             folder.mkdir(parents=True, exist_ok=True)
         (d / "look" / "look.json").write_text(json.dumps({"as_input": True, "as_candidate": first}))
-        (d / "look2" / "repaint.json").write_text(json.dumps({"chosen": way, "as_candidate": way is not None}))
+        chosen = way if chosen == "way" else chosen
+        (d / "look2" / "repaint.json").write_text(json.dumps({"chosen": chosen, "as_candidate": chosen is not None}))
+        if plain:
+            (d / "plain").mkdir()
+            (d / "plain" / "verdict.json").write_text(json.dumps(plain))
         (out / f"{'look' if what == 'look2' else what}.json").write_text(json.dumps(told))
         cameras = {i: {"camera": [0.0] * 7, "zero": [0.0] * 6, "used": 9} for i in IDS[:64]}
         (out / "full" / "raw" / "cameras.json").write_text(json.dumps(cameras))
@@ -245,14 +267,15 @@ class FlowTest(unittest.TestCase):
         argv = ["verify_rough.py", what, *(["--gate", str(out), "--submission", str(d / "sub")] if what == "gate" else []),
                 *(["--painter", *way.replace(" ", " --level ").split()] if way else []), "--sure-points", "6"]
         with mock.patch.multiple(vs, SCORES=str(d), score=score, baselines=lambda: bases, check_eval=lambda sub, anchor, how: (how(sub), {})), \
-                mock.patch.multiple(vr, LOOK=str(d / "look"), AGAIN=str(d / "look2"), SECOND=str(d / "no.pt"), check_set=lambda *a, **k: [], check_finder=lambda p: [], check_reference=lambda: [], windows=lambda: WHO,
+                mock.patch.multiple(vr, LOOK=str(d / "look"), AGAIN=str(d / "look2"), GATE=str(d / "plain"), SECOND=str(d / "no.pt"), check_set=lambda *a, **k: [], check_finder=lambda p: [], check_reference=lambda: [], windows=lambda: WHO,
                                     clips=lambda root: some.get(root, IDS[:64]), reference=lambda: (base, usual), readings=lambda *names: usual,
                                     camera_errors=lambda *a: errors), \
                 mock.patch.dict(vr.FALLBACK, {vs.EVAL: str(d / "kept")}), mock.patch.dict(vr.RULE), mock.patch("time.sleep"), \
                 mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(io.StringIO()):
             code = vr.main()
-        report = json.loads((d / f"rough_{what}.json").read_text())
+        report = json.loads((d / f"rough_{what}{'_' + way.replace(' ', '_') if way else ''}.json").read_text())
+        self.asked = asked
         self.assertEqual((code, report["rule"]["sure_points"], report["way"]), (int(bool(report["problems"])), 6, way))
         return report
 
@@ -272,8 +295,21 @@ class FlowTest(unittest.TestCase):
         for way in (None, "n1 0.6"):
             r = self.run_check("gate", way=way)
             self.assertEqual((r["problems"], r["verdict"]["PASS"], r["gate"]["PASS"], r["eval"]["without_camera"]), ([], True, True, ["hold_000005"]))
+            self.assertEqual(("minus_rough_as_they_are" in r, r["verdict"].get("if_both_pass")), (way is not None, "drawn again" if way else None))
         r = self.run_check("gate", gain=0.01)
         self.assertEqual((r["problems"], r["verdict"]["PASS"], "gate" in r), ([], False, False))
+
+    def test_gate_of_the_second_candidate(self):
+        """Its files have names of their own, and it is compared with the rough videos as they are."""
+        passed = {"G1": {"pass": True}, "G2": {"pass": True}, "PASS": True}
+        for worse, rather in ((0.0, "drawn again"), (0.02, "as they are")):
+            r = self.run_check("gate", way="n1 0.9", chosen=None, plain=passed, worse=worse)
+            self.assertEqual((r["problems"], r["what"], r["verdict"]["PASS"], r["verdict"]["if_both_pass"]), ([], "gate_n1_0.9", True, rather))
+            self.assertAlmostEqual(r["minus_rough_as_they_are"]["T"]["mean"], worse, places=4)
+        self.assertEqual(self.asked, [("rough_gate_n1_0.9_full", "t20", "raw"), ("rough_gate_full", "t20", "raw"),
+                                      *((f"rough_gate_n1_0.9_{part}", "t20") for part in ("newer", "shift", "rel"))])
+        self.assertIn("not passed G2", self.run_check("gate", way="n1 0.9", chosen=None, plain={**passed, "G2": {"pass": False}})["problems"][0])
+        self.assertIn("`repaint` has chosen None", self.run_check("gate", way="n1 0.9", chosen=None)["problems"][0])
 
     def test_what_the_gate_got_wrong(self):
         self.assertIn("PASS is True", self.run_check("gate", gain=0.01, lead={"PASS": True}, verdict={"PASS": False})["problems"][0])

@@ -6,12 +6,14 @@ here from the text, not from wmgen.arm.stage; the scores are our own (tools/veri
   python tools/verify/verify_rough.py repaint    from its cameras two video models draw the windows again, from three noise levels
   python tools/verify/verify_rough.py finder     is the second training of the network that finds the arm taken? The gate needs the answer
   python -m wm_ops job start --kind cpu --timeout 216000 --name verify-r0 -- <py> tools/verify/verify_rough.py gate [--level 0.75 --painter n1]
-      Waits for the gate of the candidate and, if it passed, for its CSV. The eval videos are never scored.
+      Waits for the gate of the candidate and, if it passed, for its CSV. The eval videos are never scored. A candidate that a model has
+      drawn again also needs --gate and --submission, is compared with the rough videos as they are, and has a report of its own.
 
 Each also measures what the registered numbers leave out: standard errors and 95% ranges when whole robots or uploaders are drawn,
 because windows of one scene share the error of its camera, and how far the cameras found in one picture are from those fitted to
 the robots' whole videos, next to the errors that the training of the video model simulates (wmgen.arm.cameras.disturbed).
-Writes C:/Dacon/WM_Shared/verify_scores/rough_<what>.json; exits non-zero on any problem.
+Writes C:/Dacon/WM_Shared/verify_scores/rough_<what>.json (rough_gate_n1_0.9.json for a gate with --painter n1 --level 0.9); exits non-zero
+on any problem.
 """
 import argparse, glob, json, os, sys, time
 
@@ -43,6 +45,7 @@ PAINTERS = {  # who draws rough videos again: the model, its options, and what i
            ["--guidance", "0", "--steps", "30", "--seed", "0", "--abs-mode", "auto"], "rough",
            lambda s: {"steps": 30, "guidance": 0.0, "seed": 0, "size": [256, 320], "shift": 5.0, "adapter_clips": 16000, "rough_level": s, "rough_hold": 0.0})}
 WAYS = [f"{painter} {s}" for painter in PAINTERS for s in RULE["levels"]]
+FURTHER = "n1 0.9"  # a second candidate next to the rough videos as they are, which `repaint` did not choose (STATUS 48 (어))
 FOUND = {**dict.fromkeys((vs.FULL, vs.SUB64, vs.NEW64), os.path.join(vs.REPO, "configs", "arm_val_cameras.json")),  # what the finder saw in the same
          vs.EVAL: os.path.join(SUBMISSION, "raw", "cameras.json")}  # pictures before
 
@@ -133,9 +136,12 @@ def judge_ways(better, against):
     return {"best": best, "chosen": best if worth else None, "as_candidate": worth and against["T"]["mean"] <= -RULE["gain"] and surely_lower(against["T"])}
 
 
-def may_run(way, first, again):
+def may_run(way, first, again, plain=None):
     """-> problems: the gate is run once, on what the 64 windows have chosen. way: None for the rough videos as they are. first, again:
-    results of `look` and `repaint`, or None"""
+    results of `look` and `repaint`, or None. FURTHER has a gate too, but only if the rough videos as they are have passed G1 and G2 of
+    theirs; plain: its verdict, or None"""
+    if way == FURTHER and plain:
+        return [f"the gate is run for {way}, but the rough videos as they are have not passed {g}" for g in ("G1", "G2") if not plain[g]["pass"]]
     if again is None and first["as_input"]:
         return ["the gate is run before the rough videos were drawn again"]
     chosen = again["chosen"] if again else None
@@ -143,6 +149,12 @@ def may_run(way, first, again):
     if not (again if chosen else first)["as_candidate"]:
         bad.append("the gate is run though the 64 windows did not allow it")
     return bad
+
+
+def judge_two(d):
+    """d: the videos drawn again against the rough ones as they are, on the 128 windows. If both candidates pass, the rough ones go to the board
+    only if their T is lower by more than two standard errors."""
+    return "drawn again" if d["T"]["mean"] <= 2 * d["T"]["windows"]["se"] else "as they are"
 
 
 def better_anchor(scores):
@@ -471,26 +483,32 @@ def gate(report, args):
     vs.wait(done)
     time.sleep(5)
     lead, who, bad, way = vs.read_json(args.gate, "gate.json"), windows(), report["problems"], report["way"]
+    name, plain = f"{NAME}_{report['what']}", os.path.join(GATE, "verdict.json")
     flags = "--abs-mode keep" + (f" --repaint {args.level} --painter {args.painter}" if way else "")
     want = {"generator": "wmgen.arm.gen", "gen_flags": flags, "true_angles": True}
     run = vs.read_json(args.gate, "run_args.json")
     bad += [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in want.items() if run.get(k) != v]
     again = os.path.join(AGAIN, "repaint.json")
-    bad += may_run(way, vs.read_json(LOOK, "look.json"), vs.read_json(again) if os.path.exists(again) else None)
+    bad += may_run(way, *(vs.read_json(f) if os.path.exists(f) else None for f in (os.path.join(LOOK, "look.json"), again, plain)))
     network = the_finder()
     report["finder"] = network
     bad += check_finder(network) + check_reference() + check_set(os.path.join(args.gate, "full"), network, vs.FULL, way)
     base, usual = reference()
-    sets = {"full": vs.score(f"{NAME}_gate_full", vs.FULL, arms_of(os.path.join(args.gate, "full")))}
+    sets = {"full": vs.score(f"{name}_full", vs.FULL, arms_of(os.path.join(args.gate, "full")))}
     anchor, _ = better_anchor(sets["full"])
     shown = set(clips(vs.SUB64))
     ids = [i for i in clips(vs.FULL) if i not in shown]
-    found, read = {m: sets["full"][anchor, m] for m in vs.IDMS}, readings(f"{NAME}_gate_full_{anchor}")
+    found, read = {m: sets["full"][anchor, m] for m in vs.IDMS}, readings(f"{name}_full_{anchor}")
     d = report["ours"] = compare(found, base, read, usual, ids, who)
     # the finder was trained again because it failed on these two robots, so the others say more about robots that nobody has seen
     report["without_two_arms"] = compare(found, base, read, usual, [i for i in ids if who.robot[i] not in TWO_ARMS], who)
     report["verdict"] = {"anchor": "none" if anchor == "raw" else "t20", "PASS": judge_unseen(d)}
     bad += differs("128 windows", report["verdict"], lead) + differs("128 windows", numbers(d), means(lead)) + differs("128 windows", motions(d), lead, 0.01)
+    if way:
+        rough = vs.score(f"{NAME}_gate_full", vs.FULL, arms_of(os.path.join(GATE, "full")))  # does nothing if their gate was checked
+        usual_anchor, _ = better_anchor(rough)
+        d = report["minus_rough_as_they_are"] = compare(found, {m: rough[usual_anchor, m] for m in vs.IDMS}, read, readings(f"{NAME}_gate_full_{usual_anchor}"), ids, who)
+        report["verdict"]["if_both_pass"] = judge_two(d)
     if not lead["PASS"]:
         return
     args.save("the 128 windows are checked, now the rest of the gate")
@@ -498,7 +516,7 @@ def gate(report, args):
         inputs, targets, _ = vs.POSE_PARTS[part]
         folder = os.path.join(args.gate, part)
         bad += check_set(folder, network, inputs, way)
-        sets[part] = vs.score(f"{NAME}_gate_{part}", targets, arms_of(folder))
+        sets[part] = vs.score(f"{name}_{part}", targets, {anchor: arms_of(folder)[anchor]})
     ours, verdict = vs.judge(sets, vs.baselines(), net_blowups=True, pose=True), vs.read_json(args.gate, "verdict.json")
     report["gate"] = ours
     theirs = {"anchor": verdict["anchor_choice"]["anchor"], **{g: verdict[g]["pass"] for g in ("G1", "G2")}, "PASS": verdict["PASS"]}
@@ -531,11 +549,13 @@ def main():
     ap.add_argument("--submission", default=SUBMISSION)
     args = ap.parse_args()
     RULE["sure_points"] = args.sure_points
-    report = {"what": args.what, "way": f"{args.painter} {args.level}" if args.level else None, "rule": RULE, "state": "waiting", "problems": []}
+    way = f"{args.painter} {args.level}" if args.level else None
+    what = f"{args.what}_{way.replace(' ', '_')}" if way else args.what
+    report = {"what": what, "way": way, "rule": RULE, "state": "waiting", "problems": []}
 
     def save(state):
         report["state"] = state
-        with open(os.path.join(vs.SCORES, f"{NAME}_{args.what}.json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(vs.SCORES, f"{NAME}_{what}.json"), "w", encoding="utf-8") as f:
             json.dump(report, f, indent=1)
         print(state, "| problems:", report["problems"], flush=True)
 

@@ -81,7 +81,7 @@ NN. (리드, 날짜 시각 KST, GPU 시험 전 사전 등록) 제출 N 후보 = 
 ```
 & $py -m wm_ops job start --kind cpu --timeout 216000 --name verify-r0 -- $py tools/verify/verify_rough.py gate [--level <repaint 가 고른 수준> --painter <고른 모델: sub5 또는 n1>]
 ```
-결과는 `C:\Dacon\WM_Shared\verify_scores\rough_<look, repaint, gate>.json` 에 남는다.
+결과는 `C:\Dacon\WM_Shared\verify_scores\rough_<look, repaint, gate>.json` 에 남는다. 모델이 다시 그린 후보(STATUS 48 (어)의 R0n)는 `--gate` 와 `--submission` 으로 그 폴더도 준다. 결과는 `rough_gate_n1_0.9.json` 처럼 따로 남고, 거친 영상 그대로의 후보와 128창에서 창마다 견준 값과 둘 다 통과했을 때 낼 쪽(`if_both_pass`)도 적힌다.
 
 **추론 규칙 후보**는 아래를 차례로 한다.
 
