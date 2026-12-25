@@ -218,16 +218,17 @@ class FlowTest(unittest.TestCase):
         errors = pd.DataFrame([(i, "r", k, 1.0, 1.0) for i in IDS[:3] for k in ("trusted", "simulated")], columns=["clip", "robot", "kind", "place", "motion"])
         bases = {"full": base, **{p: {m: base[m].loc[IDS[:64]] for m in vs.IDMS} for p in ("shift", "rel")}}
         argv = ["verify_rough.py", what, *(["--gate", str(out), "--submission", str(d / "sub")] if what == "gate" else []),
-                *(["--painter", *way.replace(" ", " --level ").split()] if way else [])]
+                *(["--painter", *way.replace(" ", " --level ").split()] if way else []), "--sure-points", "6"]
         with mock.patch.multiple(vs, SCORES=str(d), score=score, baselines=lambda: bases, check_eval=lambda sub, anchor, how: (how(sub), {})), \
                 mock.patch.multiple(vr, LOOK=str(out), check_set=lambda *a, **k: [], check_finder=lambda p: [], check_reference=lambda: [], windows=lambda: WHO,
                                     clips=lambda root: some.get(root, IDS[:64]), reference=lambda: (base, usual), readings=lambda *names: usual,
                                     camera_errors=lambda *a: errors), \
-                mock.patch.dict(vr.FALLBACK, {vs.EVAL: str(d / "kept")}), mock.patch("time.sleep"), mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(vr.FALLBACK, {vs.EVAL: str(d / "kept")}), mock.patch.dict(vr.RULE), mock.patch("time.sleep"), \
+                mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(io.StringIO()):
             code = vr.main()
         report = json.loads((d / f"rough_{what}.json").read_text())
-        self.assertEqual(code, int(bool(report["problems"])))
+        self.assertEqual((code, report["rule"]["sure_points"], report["way"]), (int(bool(report["problems"])), 6, way))
         return report
 
     def test_look(self):

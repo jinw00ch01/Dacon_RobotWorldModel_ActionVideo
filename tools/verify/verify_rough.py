@@ -358,8 +358,7 @@ def gate(report, args):
     args.save("waiting for the gate")
     vs.wait(done)
     time.sleep(5)
-    lead, who, bad = vs.read_json(args.gate, "gate.json"), windows(), report["problems"]
-    way = f"{args.painter} {args.level}" if args.level else None
+    lead, who, bad, way = vs.read_json(args.gate, "gate.json"), windows(), report["problems"], report["way"]
     flags = "--abs-mode keep" + (f" --repaint {args.level} --painter {args.painter}" if way else "")
     want = {"generator": "wmgen.arm.gen", "gen_flags": flags, "true_angles": True}
     run = vs.read_json(args.gate, "run_args.json")
@@ -415,7 +414,7 @@ def main():
     ap.add_argument("--submission", default=SUBMISSION)
     args = ap.parse_args()
     RULE["sure_points"] = args.sure_points
-    report = {"what": args.what, "state": "waiting", "problems": []}
+    report = {"what": args.what, "way": f"{args.painter} {args.level}" if args.level else None, "rule": RULE, "state": "waiting", "problems": []}
 
     def save(state):
         report["state"] = state
