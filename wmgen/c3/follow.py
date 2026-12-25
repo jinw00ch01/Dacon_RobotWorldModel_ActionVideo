@@ -66,13 +66,13 @@ def commands_for(motion: str, commands: torch.Tensor) -> torch.Tensor:
     return torch.cat([turned[..., :5], commands[..., 5:]], dim=-1)
 
 
-def rough_inputs(seer: guide.Cameras, data: cl.PlannedClips, ids: list[int], commands: torch.Tensor, encode, device) -> torch.Tensor:
+def rough_inputs(seer: guide.Cameras, data: cl.PlannedClips, ids: list[int], commands: torch.Tensor, encode, device, better=None) -> torch.Tensor:
     """What a model gets of the rough videos that follow these commands. The camera is looked for with the first commands it is called with."""
     size, out = (data.height, data.width), []
     data.without_video = set(ids)  # the first picture is enough
     for i, asked in zip(ids, commands):
         data.scenes = lambda clip, picture, _: seer.scene(str(clip), picture, asked.numpy(), size)
-        out.append(guide.numbers(guide.together([data[i][3]]), encode, device).cpu())
+        out.append(guide.numbers(guide.together([data[i][3]]), encode, device, better).cpu())
     return torch.cat(out)
 
 
@@ -129,6 +129,7 @@ def main() -> None:
     trained = int(state["seen"]) if args.windows is None else str(args.windows.name)
     kept, clips = args.out / "clips.pt", cl.PlannedClips(plan, args.train_root, *size)  # the second run gets the very same clips
     seer = guide.Cameras(args.finder or args.adapter.parent / "finder.pt", None, device) if state["args"].get("rough") else None
+    better = guide.drawer(args.adapter.parent, device, state["args"]["drawer"])[0] if state["args"].get("drawer") else None
     if seer is not None or not kept.exists():
         vae = wt.Vae(snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32, parts="encode")
     if not kept.exists():
@@ -150,7 +151,7 @@ def main() -> None:
     for motion in MOTIONS:
         asked = commands_for(motion, commands)
         feats = action_input.features(asked) * (motion != "none")
-        rough = rough_inputs(seer, clips, ids, asked, vae.encode, device) if seer is not None and motion != "none" else None
+        rough = rough_inputs(seer, clips, ids, asked, vae.encode, device, better) if seer is not None and motion != "none" else None
         for sigma in args.sigmas:
             for clip, turned, (whole, moving) in zip(ids, backwards.tolist(), errors(model, x0, feats, noise, sigma, args.batch, rough)):
                 rows.append({"run": name, "motion": motion, "sigma": sigma, "clip": clip, "backwards": turned,
