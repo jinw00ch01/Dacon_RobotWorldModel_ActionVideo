@@ -70,9 +70,17 @@ scripts\new_agent_checkout.ps1 -Name lead      # 에이전트 복제본 (verifie
 
 **Chrome 도구로 화면 누르기** (Claude in Chrome, `mcp__claude-in-chrome__*`)
 
-- Claude 가 자기가 연 탭에서 Colab 메뉴를 누를 수 있다. 2026-12-25 에 런타임 유형 변경, 연결, 리소스 보기, 세션 관리, 런타임 삭제를 해 봤고 권한 창은 뜨지 않았다. 셀 실행, 셀 멈추기, colab-mcp 가 연 탭에서의 조작은 해 보지 않았다. computer-use 는 브라우저를 볼 수만 있고 누르지 못한다.
+- **먼저 어느 PC 의 Chrome 인지 본다.** 확장은 JINWOO 의 다른 노트북에도 연결돼 있고, Ultra 의 Chrome 이 닫히면 도구가 알리지 않고 그쪽으로 넘어간다 (2026-12-25 09:15 KST 에 그랬다). `list_connected_browsers` 에서 `onThisComputer` 가 `true` 인 것을 `select_browser` 로 고른다. Ultra 의 Chrome 은 시작 메뉴 바로가기로 켠다.
+- **GPU 요청을 짧게 되풀이하지 않는다.** 2026-12 중순부터 "악용이 의심된다"(suspected abusive activity)는 문구와 함께 런타임 접속이 통째로 막혔다는 신고가 이어진다. 12-25 에 본 최근 이슈 40건 가운데 15건이고, 구글이 답한 것은 없었다. 신고자들이 적은 원인은 자동 재시도([6482](https://github.com/googlecolab/colabtools/issues/6482), [6523](https://github.com/googlecolab/colabtools/issues/6523)), 짧은 사이의 재연결([6519](https://github.com/googlecolab/colabtools/issues/6519)), 도우미 도구로 런타임을 만들고 지운 것([6528](https://github.com/googlecolab/colabtools/issues/6528), [6543](https://github.com/googlecolab/colabtools/issues/6543))이다. 구글이 확인해 준 원인은 아니다.
+  - GPU 하나를 골라 연결을 한 번 누르고 그 탭을 오래 열어 둔다. T4 로 바뀌면 한 번만 지우고 바로 다시 시도하지 않는다.
+  - `google-colab-cli` 로 런타임을 요청하지 않는다. 한 스레드만 이 계정의 Colab 을 다룬다.
+  - 계정이 막혔다는 문구가 나오면 멈추고 JINWOO 에게 알린다.
+- Claude 가 자기가 연 탭에서 Colab 메뉴를 누를 수 있다. 2026-12-25 에 런타임 유형 변경, 연결, 리소스 보기, 세션 관리, 런타임 삭제, 셀 실행, Drive 연결을 해 봤다. 셀 멈추기와 colab-mcp 가 연 탭에서의 조작은 해 보지 않았다. computer-use 는 브라우저를 볼 수만 있고 누르지 못한다.
+- GitHub 에서 연 노트북은 첫 셀을 실행할 때 "경고: 이 노트북은 Google에서 작성하지 않았습니다" 가 뜬다. `main` 에 있는 우리 노트북이면 "무시하고 계속하기" 를 누른다.
+- Drive 연결: "Google Drive에 연결" 을 그냥 누르면 도구가 볼 수 없는 별도 창이 열린다. Ctrl+Shift 를 누른 채 클릭하면(`modifiers: "ctrl+shift"`) 같은 탭 그룹에 열린다. "계속" 을 두 번 누르면 탭이 닫히고 20~30초 뒤에 연결된다. 셀은 2분쯤 기다리다 포기하므로 이어서 바로 누른다. JINWOO 가 Claude 가 눌러도 된다고 했다 (2026-12-25 08:51 KST). 비밀번호나 본인 확인을 요구하면 입력하지 않고 멈춘 뒤 알린다.
+- "연결 중" 일 때 GPU 종류만 바꾸면 새 요청이 나가지 않는다. 노트북을 새로 열고, 종류를 고르고, 연결을 누른다. GitHub 에서 연 노트북은 저장되지 않아서 새로 열면 설정 칸에 적은 값도 사라진다.
 - 남은 세션과 단위는 [Colab 시작 페이지](https://colab.research.google.com/notebooks/intro.ipynb)에서 본다. scratchpad(`empty.ipynb`)는 열자마자 CPU 런타임에 연결되고 시간당 약 0.08단위를 쓴다.
-- 오른쪽 위가 "연결 중" 인 동안 탭은 GPU 를 계속 다시 요청한다. 그만두려면 탭을 닫거나 다른 주소로 옮긴 뒤 세션 관리에 남은 세션이 없는지 본다.
+- 오른쪽 위가 "연결 중" 인 동안 탭은 GPU 를 계속 다시 요청하고, 6분쯤 지나면 T4 로 연결되기도 한다. T4 가 연결되면 바로 지운다. 그만두려면 탭을 닫거나 다른 주소로 옮긴 뒤 세션 관리에 남은 세션이 없는지 본다.
 
 **주의**
 
