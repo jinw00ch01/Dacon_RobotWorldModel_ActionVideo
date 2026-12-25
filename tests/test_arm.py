@@ -8,10 +8,12 @@ from unittest import mock
 
 import cv2
 import numpy as np
+import pandas as pd
 import torch
 
-from wmgen.arm import body, cameras, finder, learn, look, rough
+from wmgen.arm import body, cameras, finder, fit, frames, label, learn, look, rough
 from wmgen.c3.pose import measured
+from wmgen.video_io import write_mp4
 
 REST = torch.tensor([10.0, 100.0, 95.0, 60.0, -10.0, 20.0], dtype=torch.float64)
 
@@ -123,6 +125,25 @@ class CameraTest(unittest.TestCase):
         many = finder.solve(q, places.expand(3, -1, -1, -1), torch.full((3, 9, 2), 0.005, dtype=torch.float64), mass.expand(3, -1, -1))
         self.assertAlmostEqual(float(many["cost"]), float(found["cost"]), places=3)
 
+    def test_cameras_of_a_dataset_that_was_filmed_from_two_sides(self):
+        a, b, rng = camera_above(), camera_above(200, 60, 1.0), np.random.default_rng(0)
+        q, episode, u = [], [], []
+        for e in range(5):
+            x = REST + torch.from_numpy(rng.normal(size=(4, 6)) * [25, 10, 10, 10, 20, 5])
+            q.append(x.numpy())
+            episode += [e] * 4
+            u.append(body.project(b if e == 3 else a, body.marks(x))[0].numpy())
+        u = np.concatenate(u)
+        places = np.stack([u + rng.normal(size=u.shape) * 0.003, rng.normal(size=u.shape) * 0.3], 2)
+        mass = np.broadcast_to([0.7, 0.3], (20, 9, 2)).copy()
+        mass[-4:] = 0.01  # nothing found in the last episode
+        places[-4:] = rng.normal(size=(4, 9, 2, 2)) * 0.4
+        r = label.cameras_of(np.concatenate(q), np.array(episode), places, np.full((20, 9, 2), 0.004), mass)
+        self.assertEqual((r["share"] >= cameras.MIN_SHARE).tolist(), [True] * 4 + [False])
+        for e in range(4):
+            seen, _ = body.project(torch.from_numpy(r["camera"][e]).double(), body.marks(torch.from_numpy(q[e]) + torch.from_numpy(r["zero"][e]).double()))
+            self.assertLess(float((seen - torch.from_numpy(u[4 * e : 4 * e + 4])).norm(dim=-1).median()) * 640, 5)
+
     def test_disturbed_cameras_repeat_and_stay_near(self):
         camera, zero = camera_above(), torch.zeros(6, dtype=torch.float64)
         errors = []
@@ -134,6 +155,75 @@ class CameraTest(unittest.TestCase):
             errors.append(float((a - b).norm(dim=-1).mean()) * 640)
         self.assertGreater(np.median(errors), 0.5)
         self.assertLess(np.median(errors), 15)
+
+
+class FitTest(unittest.TestCase):
+    """Cameras from the motion alone, on a stand-in for the training data."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.root = Path(self.folder.name)
+        self.camera, rng = camera_above(), np.random.default_rng(0)
+        self.wrong = camera_above(100, 60, 1.0)
+        self.empty = painted(self.camera, REST + torch.tensor([179.0, 0, 0, 0, 0, 0]), 240, 320)
+        ds = self.root / "train" / "u" / "d"
+        for sub in ("meta", "data", "videos"):
+            (ds / sub).mkdir(parents=True)
+        info = {"features": {"observation.images.top": {"dtype": "video"}}, "data_path": "data/{episode_index}.parquet", "video_path": "videos/{episode_index}.mp4"}
+        (ds / "meta" / "info.json").write_text(json.dumps(info))
+        (ds / "meta" / "episodes.jsonl").write_text("\n".join(json.dumps({"episode_index": e, "length": 24}) for e in range(7)))
+        for e in range(7):
+            to = REST + torch.from_numpy(rng.normal(size=(4, 6))) * torch.tensor([35.0, 12, 12, 12, 0, 5])
+            q = to.repeat_interleave(6, 0)  # stands still in four places
+            seen = [painted(self.wrong if e == 6 else self.camera, x, 240, 320) for x in to]
+            write_mp4(np.stack([seen[i // 6] for i in range(24)]), ds / "videos" / f"{e}.mp4")
+            pd.DataFrame({"observation.state": list(q.numpy().astype(np.float32)), "action": list(q.numpy().astype(np.float32))}).to_parquet(ds / "data" / f"{e}.parquet")
+        self.split = {"train_datasets": ["u/d"], "val_datasets": []}
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def run_main(self, module, *argv) -> None:
+        with mock.patch.object(sys, "argv", [module.__name__, *map(str, argv)]), mock.patch.object(module.wdata, "load_split", lambda name: self.split):
+            module.main()
+
+    def test_frames_cameras_and_table(self):
+        root, near = self.root, self.camera + torch.tensor([0.05, 0.15, -0.1, 0.1, 0.02, -0.02, 0.05])
+        self.run_main(frames, "--train-root", root / "train", "--out", root / "frames", "--per-episode", 4)
+        with np.load(root / "frames" / "u__d.npz") as z:
+            self.assertEqual((z["mask"].shape, z["episode"].tolist()), ((28, 9600), [e for e in range(7) for _ in range(4)]))
+            self.assertEqual(sorted({int(f) // 6 for f in z["frame"][:4]}), [0, 1, 2, 3])
+        starts = near.float()[None].repeat(3, 1) + torch.tensor([[0.0], [0.03], [-0.03]])
+        found = {}
+
+        def begin(changed, places):  # the search starts near the camera instead of from all sides
+            c = starts.clone()
+            c[:, 4:7] += body.rotation(c[:, 1:4]) @ found["middle"]
+            return c
+
+        pairs = fit.pairs
+
+        def noted(*args):
+            p = pairs(*args)
+            at = body.points(torch.from_numpy(np.concatenate([p["qa"], p["qb"]])))
+            found["middle"] = (at["tip"].mean(0) + at["wrist"].mean(0)) / 2
+            return p
+
+        with mock.patch.object(fit, "starts", begin), mock.patch.object(fit, "pairs", noted):
+            self.run_main(fit, "cameras", "--train-root", root / "train", "--out", root / "fits", "--threads", 2)
+        with mock.patch.object(fit, "REJECTED", root / "none.txt"):
+            (root / "none.txt").write_text("")
+            self.run_main(fit, "table", "--fits", root / "fits", "--frames", root / "frames", "--out", root / "table.json")
+            row = json.loads((root / "table.json").read_text())["u/d"]
+            self.assertEqual((row["split"], row["episodes"]), ("train", [0, 1, 2, 3, 4, 5]))  # the last was filmed from another side
+            true, _ = body.project(self.camera, body.marks(REST))
+            seen, _ = body.project(torch.tensor(row["camera"], dtype=torch.float64), body.marks(REST + torch.tensor(row["zero"], dtype=torch.float64)))
+            self.assertLess(float((true - seen).norm(dim=-1).median()) * 640, 25)
+            (root / "none.txt").write_text("u/d  looks wrong\n")
+            self.run_main(fit, "table", "--fits", root / "fits", "--frames", root / "frames", "--out", root / "table.json")
+            self.assertEqual(json.loads((root / "table.json").read_text())["u/d"]["episodes"], [])
+        self.run_main(fit, "sheet", "--fits", root / "fits", "--frames", root / "frames", "--out", root / "sheet.jpg", "u/d")
+        self.assertEqual(cv2.imread(str(root / "sheet.jpg")).shape, (192, 1536, 3))
 
 
 class FinderTest(unittest.TestCase):
@@ -177,10 +267,11 @@ class FinderTest(unittest.TestCase):
                 camera = camera_above(rng.uniform(0, 90))
                 q = REST[None] + torch.from_numpy(rng.normal(size=(6, 6)) * 8)
                 jpg = [cv2.imencode(".jpg", cv2.resize(painted(camera, x, 240, 320), (320, 240))[:, :, ::-1])[1] for x in q]
-                np.savez(data / "frames" / f"{name}.npz", jpg=np.concatenate(jpg), size=[len(j) for j in jpg], q=q.float().numpy())
-                table[name.replace("__", "/")] = {"split": split, "use": True, "camera": camera.tolist(), "zero": [0.0] * 6}
-            (data / "cameras.json").write_text(json.dumps(table))
-            argv = ["learn", "--data", str(data), "--cameras", str(data / "cameras.json"), "--out", str(data / "finder.pt"), "--steps", "2",
+                np.savez(data / "frames" / f"{name}.npz", jpg=np.concatenate(jpg), size=[len(j) for j in jpg], q=q.float().numpy(), episode=[0, 0, 0, 1, 1, 1], mask=np.zeros((6, 9600), np.uint8))
+                table[name.replace("__", "/")] = {"split": split, "episodes": [0, 1], "camera": camera.tolist(), "zero": [0.0] * 6}
+            table["b/y"]["episodes"] = [1]
+            (data / "fits.json").write_text(json.dumps(table))
+            argv = ["learn", "--frames", str(data / "frames"), "--fits", str(data / "fits.json"), "--out", str(data / "finder.pt"), "--steps", "2",
                     "--batch", "2", "--backbone", "resnet18", "--device", "cpu"]
             make = finder.timm.create_model
             with mock.patch.object(sys, "argv", argv), mock.patch.object(finder.timm, "create_model", lambda n, pretrained, **k: make(n, pretrained=False, **k)):
@@ -191,6 +282,13 @@ class FinderTest(unittest.TestCase):
             r = seer(painted(camera_above(), REST), REST)
             self.assertEqual((tuple(r["camera"].shape), tuple(r["used"].shape)), ((7,), (9,)))
             self.assertTrue(bool(torch.isfinite(r["camera"]).all()))
+            for argv in (["peaks", "--finder", str(data / "finder.pt"), "--frames", str(data / "frames"), "--out", str(data / "peaks"), "--device", "cpu"],
+                         ["solve", "--frames", str(data / "frames"), "--peaks", str(data / "peaks"), "--out", str(data / "cameras"), "--part", "2/3"],
+                         ["table", "--cameras", str(data / "cameras"), "--out", str(data / "table.npz")]):
+                with mock.patch.object(sys, "argv", ["label", *argv]), mock.patch.object(finder.timm, "create_model", make):
+                    label.main()
+            with np.load(data / "table.npz") as t:
+                self.assertEqual((t["names"].tolist(), t["episode"].tolist(), t["camera"].shape), (["c/z"], [0, 1], (2, 7)))
 
     def test_views_are_carried_back(self):
         """Peaks found in a turned, zoomed or mirrored picture land at the same place of the given picture."""

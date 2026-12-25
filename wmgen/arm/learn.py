@@ -1,12 +1,12 @@
 """Training of wmgen.arm.finder on single frames of the training robots.
 
-Where the nine points are in a frame follows from the camera of its dataset (wmgen.arm.fit) and the joint readings, so nobody
-has to mark anything. Every frame is changed at random before it is used: another direction, zoom and roll of the camera, which
+Where the nine points are in a frame (wmgen.arm.frames) follows from the camera of its dataset (wmgen.arm.fit) and the joint
+readings, so nobody has to mark anything. Every frame is changed at random before it is used: another direction, zoom and roll of the camera, which
 is an exact new view of the same scene, the mirror image, other colours, pieces of other frames laid over it, and in part of the
 frames the arm alone, cut out and put on a frame of another robot or of the same robot in another pose, so that the network has
 to pick the arm that fits the joint readings.
 
-python -m wmgen.arm.learn --data C:/Dacon/WM_Shared/arm --out <finder.pt> --steps 8000
+python -m wmgen.arm.learn --frames C:/Dacon/WM_Shared/arm/episodes C:/Dacon/WM_Shared/arm/holdout --out <finder.pt> --steps 8000
 """
 from __future__ import annotations
 
@@ -24,33 +24,30 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from wmgen.arm import body, finder
+from wmgen.arm import body, finder, fit
+from wmgen.arm.frames import HEIGHT as FH, WIDTH as FW, pictures
 from wmgen.arm.rough import View, surface
 
-FH, FW = 240, 320  # stored frames
-REPO = Path(__file__).resolve().parents[2]
-CAMERAS = REPO / "configs" / "arm_cameras.json"
 ZERO_NOISE = 1.5  # degrees of noise on the joint readings that the network is told
 
 
-def stored(folder: Path, key: str) -> dict[str, np.ndarray]:
-    with np.load(folder / (key.replace("/", "__") + ".npz")) as z:
-        return {k: z[k] for k in z.files}
-
-
 class Frames:
-    """The stored frames of the chosen datasets: JPEG pictures and masks of what differs from the empty scene."""
+    """The stored frames of the chosen datasets (at most `most` of each) from the episodes for which the camera holds: JPEG
+    pictures and masks of what differs from the empty scene."""
 
-    def __init__(self, data: Path, table: dict, keys: list[str]):
+    def __init__(self, folders: list[Path], table: dict, keys: list[str], most: int | None = None):
         self.keys, self.jpg, bits, q, true, camera, self.by = keys, [], [], [], [], [], []
         for key in keys:
-            z, row, n = stored(data / "frames", key), table[key], len(self.jpg)
-            self.jpg += np.split(z["jpg"], np.cumsum(z["size"])[:-1])
-            path = data / "masks" / (key.replace("/", "__") + ".npz")
-            bits.append(stored(data / "masks", key)["bits"] if path.exists() else np.zeros((len(z["q"]), FH * FW // 8), np.uint8))
-            q.append(z["q"])
-            true.append(z["q"] + np.array(row["zero"], np.float32))
-            camera.append(np.repeat(np.array(row["camera"], np.float32)[None], len(z["q"]), 0))
+            z, row, n = fit.stored(folders, key), table[key], len(self.jpg)
+            on = np.flatnonzero(np.isin(z["episode"], row["episodes"]))
+            if most and len(on) > most:
+                on = on[np.linspace(0, len(on) - 1, most).round().astype(int)]
+            jpg = pictures(z)
+            self.jpg += [jpg[i].copy() for i in on]
+            bits.append(z["mask"][on])
+            q.append(z["q"][on])
+            true.append(z["q"][on] + np.array(row["zero"], np.float32))
+            camera.append(np.repeat(np.array(row["camera"], np.float32)[None], len(on), 0))
             self.by.append(np.arange(n, len(self.jpg)))
         self.bits = np.concatenate(bits)
         self.q, self.true, self.camera = (torch.from_numpy(np.concatenate(x)).float() for x in (q, true, camera))
@@ -209,8 +206,8 @@ def summary(e: np.ndarray, frames: Frames) -> dict:
 
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", type=Path, required=True, help="folder with frames/ and masks/ of wmgen.arm.frames")
-    ap.add_argument("--cameras", type=Path, default=CAMERAS)
+    ap.add_argument("--frames", type=Path, nargs="+", required=True, help="folders of wmgen.arm.frames")
+    ap.add_argument("--fits", type=Path, default=fit.TABLE)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--steps", type=int, default=8000)
     ap.add_argument("--batch", type=int, default=32)
@@ -227,13 +224,14 @@ def parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = parser().parse_args()
     device = torch.device(args.device)
-    table = json.loads(args.cameras.read_text(encoding="utf-8"))
-    keys = sorted(k for k, v in table.items() if v["use"] and v["split"] == "train")
+    table = json.loads(args.fits.read_text(encoding="utf-8"))
+    keys = sorted(k for k, v in table.items() if v["episodes"] and v["split"] == "train")
     if args.fold:
         k, n = map(int, args.fold.split("/"))
         owners = sorted({x.split("/")[0] for x in keys})
         keys = [x for x in keys if owners.index(x.split("/")[0]) % n != k]
-    frames, unseen = Frames(args.data, table, keys), Frames(args.data, table, sorted(k for k, v in table.items() if v["use"] and v["split"] == "holdout"))
+    frames = Frames(args.frames, table, keys)
+    unseen = Frames(args.frames, table, sorted(k for k, v in table.items() if v["episodes"] and v["split"] == "holdout"), most=100)
     print(json.dumps({"datasets": len(keys), "frames": len(frames.jpg), "unseen datasets": len(unseen.keys), "unseen frames": len(unseen.jpg)}), flush=True)
     torch.manual_seed(args.seed)
     net = finder.Finder(args.backbone).to(device)

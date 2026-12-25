@@ -1,12 +1,11 @@
-"""Cameras and joint zero points: the table of the training robots, and what a single picture would have told about them.
+"""Cameras and joint zero points: the table of the training episodes, and what a single picture would have told about them.
 
-configs/arm_cameras.json holds for every dataset one camera and the errors of its joints' zero points, found by wmgen.arm.fit
-from the training videos. At inference both come from the first picture alone (wmgen.arm.finder) and are less exact, so a model
+configs/arm_cameras.npz holds for every episode a camera and the errors of the joints' zero points, found by wmgen.arm.label from
+several of its pictures. At inference both come from the first picture alone (wmgen.arm.look) and are less exact, so a model
 that learns from rough videos has to see such errors in training: `disturbed` finds the camera again from points with an error.
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import numpy as np
@@ -15,14 +14,17 @@ import torch
 from wmgen.arm import body, finder, rough
 from wmgen.c3.pose import measured
 
-TABLE = Path(__file__).resolve().parents[2] / "configs" / "arm_cameras.json"
+TABLE = Path(__file__).resolve().parents[2] / "configs" / "arm_cameras.npz"
+MIN_SHARE = 0.6  # of an episode's points have to agree with its camera
 
 
-def load_table(path: Path = TABLE) -> dict[str, dict]:
-    """dataset -> {"camera": (7,), "zero": (6,)} of the datasets whose camera was found."""
-    table = json.loads(Path(path).read_text(encoding="utf-8"))
-    return {k: {"camera": torch.tensor(v["camera"], dtype=torch.float64), "zero": torch.tensor(v["zero"], dtype=torch.float64)}
-            for k, v in table.items() if v["use"]}
+def load_table(path: Path = TABLE) -> dict[tuple[str, int], dict]:
+    """(dataset, episode) -> {"camera": (7,), "zero": (6,)} of the episodes whose camera was found."""
+    with np.load(path) as z:
+        t = {k: z[k] for k in z.files}
+    camera, zero = (torch.from_numpy(t[k]).double() for k in ("camera", "zero"))
+    return {(str(t["names"][d]), int(e)): {"camera": camera[i], "zero": zero[i]}
+            for i, (d, e, s) in enumerate(zip(t["dataset"], t["episode"], t["share"])) if s >= MIN_SHARE}
 
 
 def disturbed(q: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, rng: np.random.Generator) -> tuple[torch.Tensor, torch.Tensor]:
@@ -34,17 +36,8 @@ def disturbed(q: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, rng: np
     error = (pixels + 80 * beyond) / 640
     on = (u[:, 0].abs() < 0.98) & (u[:, 1].abs() < 0.78) & (depth > 0.05)
     found = finder.solve(q, (u + torch.from_numpy(rng.normal(size=u.shape)) * error[:, None])[:, None], error[:, None],
-                         (0.9 * on)[:, None].double(), steps=6, start=around(q, camera, zero, on))
+                         (0.9 * on)[:, None].double(), steps=6, start=torch.cat([camera, zero[1:5]])[None])
     return found["camera"], found["zero"]
-
-
-def around(q: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, on: torch.Tensor) -> torch.Tensor:
-    """The start of `finder.solve` at a known camera."""
-    trust = on.double().clamp_min(1e-9)
-    middle = (body.marks(q) * trust[:, None]).sum(0) / trust.sum()
-    start = torch.cat([camera, zero[1:5]])
-    start[4:7] += body.rotation(camera[1:4]) @ middle
-    return start[None]
 
 
 def guide(picture: np.ndarray, commands: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, size: tuple[int, int],

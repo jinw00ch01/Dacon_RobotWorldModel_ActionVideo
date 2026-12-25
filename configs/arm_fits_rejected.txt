@@ -1,0 +1,10 @@
+Chojins/chess_game_000_white_red  several cameras
+Chojins/chess_game_001_blue_stereo  several cameras
+Chojins/chess_game_001_red_stereo  several cameras
+Loki0929/so100_duck  the arm beside the drawn one
+ganker5/so100_push_20250331  the gripper beside the drawn one
+liuhuanjim013/so100_th  the arm beside the drawn one
+paszea/so100_whale_2  wrong when the arm comes near the camera
+pietroom/holdthis  the arm beside the drawn one
+tkc79/so100_lego_box_1  the arm beside the drawn one
+triton7777/so100_dataset_mix  several scenes

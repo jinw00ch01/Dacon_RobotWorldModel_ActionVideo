@@ -7,6 +7,8 @@ known has zeros instead, so the same model works with and without a rough video.
 """
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import torch
 
@@ -36,19 +38,23 @@ def nothing(size: tuple[int, int]) -> dict[str, torch.Tensor]:
 
 
 class Scenes:
-    """The scenes of training clips. Their cameras are known better than one picture tells, so they are used with such errors as
-    a camera found in a single picture has (wmgen.arm.cameras.disturbed); these depend only on the clip's place in the order."""
+    """The scenes of the clips of a plan (wmgen.c3.clips). The camera of an episode is known better than one picture tells, so it is
+    used with such errors as a camera found in a single picture has (wmgen.arm.cameras.disturbed); these depend only on the
+    clip's place in the order."""
 
-    def __init__(self, names, corrected: Corrections, size: tuple[int, int], seed: int = 0, table: dict[str, dict] | None = None):
+    def __init__(self, plan: dict, corrected: Corrections, size: tuple[int, int], seed: int = 0, table: dict | None = None):
         table = cameras.load_table() if table is None else table
-        self.known = [table.get(str(n)) for n in names]
+        self.robot, self.episode = plan["dataset"], plan["episode"]
+        name = dict(zip(self.episode.tolist(), self.robot.tolist()))  # of the dataset of every episode that the plan uses
+        number = [int(re.search(r"episode_(\d+)", str(v))[1]) for v in plan["video"]]
+        self.known = [table.get((str(plan["names"][name[e]]), n)) if e in name else None for e, n in enumerate(number)]
         self.corrected, self.size, self.seed = corrected, tuple(size), seed
 
-    def __call__(self, clip: int, robot: int, picture: np.ndarray, commands: torch.Tensor) -> dict[str, torch.Tensor]:
-        known = self.known[robot]
+    def __call__(self, clip: int, picture: np.ndarray, commands: torch.Tensor) -> dict[str, torch.Tensor]:
+        known = self.known[int(self.episode[clip])]
         if known is None:
             return nothing(self.size)
-        commands = self.corrected(commands[None], [robot])[0]
+        commands = self.corrected(commands[None], [int(self.robot[clip])])[0]
         camera, zero = cameras.disturbed(measured(commands.double())[0], known["camera"], known["zero"], np.random.default_rng([self.seed, clip]))
         return scene(picture, commands, camera, zero, self.size)
 

@@ -362,8 +362,10 @@ class Validation:
                  action_input: ActionInput, judge: MotionJudge | None = None, rough: bool = False):
         rows = rows.iloc[np.unique(np.linspace(0, len(rows) - 1, count).astype(int))]
         lat, act, self.rough = [], [], None
-        names = [f"{r.user}/{r.dataset}" for r in rows.itertuples()]
-        scenes = guide.Scenes(names, Corrections(names), (height, width), seed=1) if rough else None
+        if rough:
+            names, one_each = [f"{r.user}/{r.dataset}" for r in rows.itertuples()], np.arange(len(rows))
+            scenes = guide.Scenes({"names": names, "dataset": one_each, "episode": one_each, "video": rows.video.tolist()}, Corrections(names),
+                                  (height, width), seed=1)
         for i, r in enumerate(rows.itertuples()):
             a = wdata.read_actions(Path(train_root) / r.parquet)
             s = max(0, min(int(r.start_frame), len(a) - cl.CLIP))
@@ -371,7 +373,7 @@ class Validation:
             lat.append(vae.encode(torch.from_numpy(cl.resize_clip(frames, height, width))[None]).cpu())
             act.append(torch.from_numpy(a[s : s + cl.STEPS]))
             if rough:
-                one = guide.together([scenes(i, i, frames[0], act[-1])])
+                one = guide.together([scenes(i, frames[0], act[-1])])
                 self.rough = [*(self.rough or []), guide.numbers(one, vae.encode, vae.device).cpu()]
         self.x0, self.feats = torch.cat(lat), action_input.features(torch.stack(act))
         self.noise = torch.randn(self.x0.shape, generator=torch.Generator().manual_seed(1234))
@@ -443,7 +445,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-frozen", action="store_true",
                     help="clips of videos that stand still although the commands move (configs/frozen_videos.json) do not count")
     ap.add_argument("--rough", action="store_true",
-                    help="the rough video of a clip as a further input (wmgen.c3.guide), for the robots in configs/arm_cameras.json")
+                    help="the rough video of a clip as a further input (wmgen.c3.guide), for the episodes in configs/arm_cameras.npz")
     ap.add_argument("--rough-dropout", type=float, default=0.1, help="share of these clips that do without; those without actions always do")
     ap.add_argument("--rough-start", type=float, default=0.1, help="how strongly a new input layer lets the rough video in, see wmgen.c3.guide.start")
     ap.add_argument("--view", choices=["third_person_view", "ego_view"], default=wt.VIEW, help="camera sentence of the prompt")
@@ -577,7 +579,7 @@ def main() -> None:
          "trainable_m": {k: round(sum(p.numel() for _, p in g[k]) / 1e6, 2) for k in g}})
 
     corrected = Corrections(plan["names"], args.fix_mirrored, args.fix_wrist)
-    scenes = guide.Scenes(plan["names"], corrected, (height, width), args.seed) if args.rough else None
+    scenes = guide.Scenes(plan, corrected, (height, width), args.seed) if args.rough else None
     data = cl.PlannedClips(plan, args.train_root, height, width, scenes)
     last = max(seen, min(args.samples, len(data)))
     kept = SavedLatents(args.read_latents)

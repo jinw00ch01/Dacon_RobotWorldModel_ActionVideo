@@ -164,8 +164,9 @@ def rotation_vector(r: torch.Tensor) -> torch.Tensor:
 
 def solve(q: torch.Tensor, places: torch.Tensor, errors: torch.Tensor, mass: torch.Tensor, prior: Prior = Prior(), steps: int = 40,
           start: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
-    """q (6,) joint readings and the peaks from `modes`, also of several views (V, 9, count, ...) of the same picture -> {"camera" (7,),
-    "zero" (6,) degrees to add to the readings, "cost", "used" (9,): which points agree with the camera within three errors}.
+    """q (6,) joint readings and the peaks from `modes`, also of several views (V, 9, count, ...) of the same picture; or q (V, 6) and
+    the peaks of V pictures from the same camera -> {"camera" (7,), "zero" (6,) degrees to add to the readings, "cost", "share" (9,):
+    in how many of the views each point agrees with the camera within three errors, "used" (9,): in more than half of them}.
 
     Levenberg-Marquardt from cameras all around. At every step each point is compared with that of its peaks that fits best, so
     points found on another arm do not count.
@@ -173,25 +174,27 @@ def solve(q: torch.Tensor, places: torch.Tensor, errors: torch.Tensor, mass: tor
     q, places, errors, mass = (t.double().cpu() for t in (q, places, errors, mass))
     if places.dim() == 3:
         places, errors, mass = places[None], errors[None], mass[None]
-    views = len(places)
+    views, weight = len(places), 1.0
+    if q.dim() == 1:
+        q, weight = q.expand(views, -1), 1.0 / views  # the same picture again tells nothing new
     places, errors, mass = places.flatten(0, 1), errors.flatten(0, 1).clamp_min(prior.least), mass.flatten(0, 1)
-    middle = body.marks(q[None])[0]
-    trust = mass.sum(1).reshape(views, POINTS).mean(0)
+    middle = body.marks(q).flatten(0, 1)
+    trust = mass.sum(1)
     middle = (middle * trust[:, None]).sum(0) / trust.sum().clamp_min(1e-9)
     spread = torch.tensor(prior.zero, dtype=torch.float64)
 
     def seen(v):  # v (11,): camera whose translation belongs to `middle`, zero points
-        x = body.marks(q + F.pad(v[7:], (1, 1))) - middle
+        x = body.marks(q + F.pad(v[7:], (1, 1))).flatten(0, 1) - middle
         y = x @ body.rotation(v[1:4]).T + v[4:7]
         z = F.softplus((y[:, 2] - 0.05) * 40) / 40 + 0.05
-        return (v[0].exp() * y[:, :2] / z[:, None]).repeat(views, 1), y[:, 2]
+        return v[0].exp() * y[:, :2] / z[:, None], y[:, 2]
 
     def residuals(v, u, s, w):
         p, z = seen(v)
         r = (p - u) / s[:, None]
         n = (r.pow(2).sum(-1) + 1e-12).sqrt()
         robust = torch.where(n < 2, torch.ones_like(n), (2 * (2 * n - 2).clamp_min(1e-6)).sqrt() / n)  # Huber
-        return torch.cat([(r * (robust * (w / views).sqrt())[:, None]).reshape(-1), F.softplus((0.08 - z) * 40) / 4,
+        return torch.cat([(r * (robust * (w * weight).sqrt())[:, None]).reshape(-1), F.softplus((0.08 - z) * 40) / 4,
                           ((v[0] - prior.focal[0]) / prior.focal[1])[None], v[7:] / spread])
 
     def nearest(v):
@@ -201,7 +204,11 @@ def solve(q: torch.Tensor, places: torch.Tensor, errors: torch.Tensor, mass: tor
         take = lambda t: t[None].expand(len(v), *t.shape).gather(2, k.reshape(*k.shape, *[1] * (t.dim() - 1)).expand(-1, -1, 1, *t.shape[2:]))[:, :, 0]
         return take(places), take(errors), take(mass)
 
-    v = F.pad(first_cameras(), (0, 4)) if start is None else start.double()
+    if start is None:
+        v = F.pad(first_cameras(), (0, 4))
+    else:  # cameras (7,) and zero points (4,) as they come out
+        v = start.double().clone()
+        v[:, 4:7] += body.rotation(v[:, 1:4]) @ middle
     f, jac = torch.func.vmap(residuals), torch.func.vmap(torch.func.jacfwd(residuals))
     damping = torch.full((len(v),), 1e-2, dtype=torch.float64)
     for i in range(steps):
@@ -224,8 +231,8 @@ def solve(q: torch.Tensor, places: torch.Tensor, errors: torch.Tensor, mass: tor
     p, _ = seen(v[k])
     camera = v[k, :7].clone()
     camera[4:7] -= body.rotation(camera[1:4]) @ middle
-    used = ((p - aim[0][k]).norm(dim=-1) < 3 * aim[1][k]) & (aim[2][k] > 0.1)
-    return {"camera": camera, "zero": F.pad(v[k, 7:], (1, 1)), "cost": cost[k], "used": used.reshape(views, POINTS).double().mean(0) > 0.5}
+    share = (((p - aim[0][k]).norm(dim=-1) < 3 * aim[1][k]) & (aim[2][k] > 0.1)).reshape(views, POINTS).double().mean(0)
+    return {"camera": camera, "zero": F.pad(v[k, 7:], (1, 1)), "cost": cost[k], "share": share, "used": share > 0.5}
 
 
 def prepared(picture) -> torch.Tensor:

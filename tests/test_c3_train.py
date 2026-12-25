@@ -134,8 +134,8 @@ class TrainAndGenerateTest(unittest.TestCase):
         """From a run without them: the same clips and noise, one robot with a camera and one without, then videos."""
         self.train(self.root / "plain", 8)
         camera = [-0.105, 1.74, 0.95, -0.6, -0.05, 0.02, 0.8]  # looks at the robot from above
-        table = self.root / "cameras.json"
-        table.write_text(json.dumps({"u/d0": {"use": True, "camera": camera, "zero": [0, 1, 0, 0, 0, 0]}, "u/d1": {"use": False, "camera": camera, "zero": [0] * 6}}))
+        table = self.root / "cameras.npz"
+        np.savez(table, names=["u/d0", "u/d1"], dataset=[0, 1], episode=[0, 1], camera=[camera, camera], zero=[[0, 1.0, 0, 0, 0, 0], [0.0] * 6], share=[0.9, 0.3])
         load = cameras.load_table
         for m in (mock.patch.object(cameras, "load_table", lambda: load(table)),):
             m.start()

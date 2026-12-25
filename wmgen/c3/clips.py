@@ -112,7 +112,7 @@ class PlannedClips(Dataset):
         small = torch.empty(0, dtype=torch.uint8) if done else torch.from_numpy(resize_clip(frames, self.height, self.width))
         if self.scenes is None:
             return small, actions, i
-        return small, actions, i, self.scenes(i, int(self.plan["dataset"][i]), frames[0], actions)
+        return small, actions, i, self.scenes(i, frames[0], actions)
 
 
 def main() -> None:
