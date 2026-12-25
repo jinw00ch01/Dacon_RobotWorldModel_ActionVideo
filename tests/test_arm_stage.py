@@ -27,10 +27,14 @@ class ArmStageTest(unittest.TestCase):
         again = {f"{painter}_{s}": g for (painter, s), g in zip(((p, s) for p in stage.PAINTERS for s in stage.LEVELS), levels)}
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
+            asked = np.zeros((16, 6), np.float32)
+            asked[1:, 0] = 0.5
             for name, ids in (("full", IDS), ("sub64", SHOWN)):
-                (d / name / "images").mkdir(parents=True)
+                for sub in ("images", "actions"):
+                    (d / name / sub).mkdir(parents=True)
                 for i in ids:
                     (d / name / "images" / f"{i}.png").touch()
+                    np.save(d / name / "actions" / f"{i}.npy", asked + 3)
                 pd.DataFrame({"sample_id": ids, "user": [USER[i] for i in ids]}).to_csv(d / name / "windows.csv", index=False)
             for folder, ids in (("kept", IDS), ("routed", IDS[3:5])):
                 (d / folder).mkdir()
@@ -64,8 +68,8 @@ class ArmStageTest(unittest.TestCase):
                 elif module == "wmscore.score":
                     dst, ref = Path(opts["--out"]), "reference" in Path(opts["--out"]).name
                     ids = IDS if Path(opts["--holdout"]).name == "full" else SHOWN
-                    moves = np.zeros((16, 6))
-                    moves[1:] = 0.3 if ref else 0.3 * movement
+                    moves = np.zeros((16, 6))  # the first joint does what it is told, as far as `movement` says, and the second trembles
+                    moves[1:, 0], moves[1::2, 1] = 0.4 if ref else 0.4 * movement, 0.3 if ref else 0.1
                     np.savez(dst.with_suffix(".idm_pred.npz"), **{i: moves for i in ids})
                     table(ids, 0 if ref else gain + again.get(dst.parent.name, 0)).to_csv(dst.with_suffix(".csv"), index=False)
 
@@ -75,7 +79,7 @@ class ArmStageTest(unittest.TestCase):
 
             argv = ["stage", what, "--finder", str(finder), "--out", str(d / "out"), *(["--submission", str(d / "sub")] if what == "gate" else []), *more]
             levels_made = []
-            changes = {"run": run, "FULL": d / "full", "SUB64": d / "sub64", "KEPT": d / "kept", "ROUTED": d / "routed", "baseline_full": known,
+            changes = {"load_action_stats": lambda: (np.zeros(6), np.ones(6)), "run": run, "FULL": d / "full", "SUB64": d / "sub64", "KEPT": d / "kept", "ROUTED": d / "routed", "baseline_full": known,
                        "FALLBACKS": {"full": d / "arm" / "reference" / "videos"}}
             with mock.patch.multiple(stage, **changes), mock.patch("wmgen.v5_run.run", run), mock.patch.object(sys, "argv", argv):
                 if what == "repaint":  # works on what `look` has made
@@ -98,6 +102,9 @@ class ArmStageTest(unittest.TestCase):
     def test_look(self):
         r, calls = self.run_stage("look", 0.10)
         self.assertEqual((r["as_input"], r["as_candidate"], r["without_camera"]), (True, True, ["w01"]))
+        self.assertAlmostEqual(r["share"], 0.8)
+        self.assertAlmostEqual(r["followed"], 1)  # the arm goes as far along the commands, and that it trembles less does not count
+        self.assertAlmostEqual(r["movement"], (15 * 0.4 + 8 * 0.1) / (15 * 0.4 + 8 * 0.3))
         self.assertAlmostEqual(r["T"]["mean"], -0.04, delta=0.006)
         self.assertEqual(calls, ["wmscore.score"] * 2 + [stage.GENERATOR, "wmgen.apply_anchor"] + ["wmscore.score"] * 4)
         r, _ = self.run_stage("look", 0.02)
