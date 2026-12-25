@@ -27,6 +27,7 @@ from wmgen.c3 import train
 
 CREATE_NO_WINDOW = 0x08000000
 BUSY_SECONDS = 3600  # the trainer saves every 25 minutes
+SETTLED = 60  # seconds after which the size of a file that was written to Drive has to be right
 MACHINE = "colab" if "COLAB_RELEASE_TAG" in os.environ else platform.node()  # every Colab session has another host name
 
 
@@ -56,9 +57,11 @@ def put(run: Path, shared: Path, clip: int | None = None) -> tuple[int, int]:
         mirror._copy({"params": train.pack(state["params"].items()), "ema": state["ema"], "step": state["step"], "seen": at,
                       "args": {**state["args"], "comes_from": f"{run.name} at clip {seen}"}}, None)
         del state
-    if at not in mirror.notes().values():
-        raise SystemExit(f"the copy in {shared} is not complete")
-    return seen, at
+    for _ in range(SETTLED):
+        if at in mirror.notes().values():
+            return seen, at
+        time.sleep(1)
+    raise SystemExit(f"the copy in {shared} is not complete")
 
 
 def claim(shared: Path, take_over: bool) -> None:
