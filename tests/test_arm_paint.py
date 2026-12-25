@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 import torchvision
 
 from tests.test_arm import camera_above, commands, painted
@@ -89,6 +90,37 @@ class InputsTest(unittest.TestCase):
         np.testing.assert_array_equal(arm[:, 0].bool().numpy(), (marks != rough.KEPT).numpy())
         self.assertEqual((int(arm[0].sum()), bool(torch.isfinite(x).all())), (0, True))
         self.assertTrue(bool((x[0, -body.PARTS :] == x[2, -body.PARTS :]).all()))  # where the parts were in the first picture
+
+
+    def test_for_a_model_that_takes_rough_videos(self):
+        """The numbers of a scene with the frames that the network draws: other latents, the same hints, the given picture as it is."""
+        size, camera, act = (64, 96), camera_above(), commands()
+        scenes = guide.together([guide.scene(painted(camera, measured(act)[0]), act, camera, torch.zeros(6), size), guide.nothing(size)])
+
+        def encode(videos):
+            means = F.avg_pool2d(videos.float().mean(-1), 16)[:, ::4]  # (B, 5, 4, 6)
+            return means[:, None].expand(-1, 48, -1, -1, -1)
+
+        net = paint.Painter((16, 32, 64, 64, 64))
+        with torch.no_grad():
+            net.end.bias[:3] = 1.0  # brighter wherever it draws
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(SystemExit, "paint.pt does not exist"):
+                guide.drawer(Path(tmp), "cpu")
+            torch.save({"net": net.state_dict(), "widths": net.widths, "step": 1, "steps": 1}, Path(tmp) / "paint.pt")
+            better, name = guide.drawer(Path(tmp), "cpu")
+            self.assertEqual(guide.drawer(Path(tmp), "cpu", name)[1], name)
+            with self.assertRaisesRegex(SystemExit, "another network"):
+                guide.drawer(Path(tmp), "cpu", "0" * 64)
+        plain, drawn = guide.numbers(scenes, encode, "cpu"), guide.numbers(scenes, encode, "cpu", better)
+        self.assertEqual(float(drawn[1].abs().max()), 0)  # no camera
+        torch.testing.assert_close(drawn[0, :, guide.LATENTS :], plain[0, :, guide.LATENTS :])
+        first = 2 * 3  # tokens of the given picture
+        self.assertEqual(float(drawn[0, :first, : guide.LATENTS].abs().max()), 0)
+        self.assertGreater(float((drawn - plain)[0, first:, : guide.LATENTS].min()), 2)
+        one = {k: v[0] for k, v in scenes.items()}
+        video, marks = rough.render(one, one["q"], one["camera"])
+        self.assertTrue(bool((better(one, video, marks)[0] == video[0]).all()))
 
 
 class NetworkTest(unittest.TestCase):

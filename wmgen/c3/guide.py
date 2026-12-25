@@ -7,6 +7,8 @@ known has zeros instead, so the same model works with and without a rough video.
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -91,16 +93,30 @@ def tokens(latents: torch.Tensor, hints: torch.Tensor) -> torch.Tensor:
     return torch.cat([tw.patchify(latents, 2), x.to(latents), torch.ones_like(x[..., :1]).to(latents)], -1)
 
 
+def drawer(folder: Path, device, sha256: str = ""):
+    """The network of wmgen.arm.paint in the folder of a run whose model takes its videos instead of the rough ones -> what `numbers`
+    needs of it, and its sha256, which has to be the given one if one is given."""
+    from wmgen.arm import paint  # which itself needs the scenes of this module
+
+    path = folder / "paint.pt"
+    if not path.exists():
+        raise SystemExit(f"the arm of this model's rough videos is drawn by a network, and {path} does not exist")
+    found = hashlib.sha256(path.read_bytes()).hexdigest()
+    if sha256 and found != sha256:
+        raise SystemExit(f"{path} is another network than the one of the training ({found}, not {sha256})")
+    return functools.partial(paint.better, paint.load(path, device)), found
+
+
 @torch.no_grad()
-def numbers(scenes: dict[str, torch.Tensor], encode, device) -> torch.Tensor:
-    """A batch of scenes -> (B, N, NUMBERS). encode: uint8 videos (B, T, H, W, 3) -> latents (B, 48, T', h, w)."""
+def numbers(scenes: dict[str, torch.Tensor], encode, device, better=None) -> torch.Tensor:
+    """A batch of scenes -> (B, N, NUMBERS). encode: uint8 videos (B, T, H, W, 3) -> latents (B, 48, T', h, w). better: see drawer."""
     b, height, width = scenes["small"].shape[:3]
     out = torch.zeros(b, (1 + (CLIP - 1) // tw.TEMPORAL) * (height // TOKEN) * (width // TOKEN), NUMBERS, device=device)
     videos, hints, known = [], [], scenes["known"].nonzero()[:, 0].tolist()
     for i in known:
         one = {k: v[i].to(device, non_blocking=True) for k, v in scenes.items()}
         video, marks = rough.render(one, one["q"], one["camera"])
-        videos.append(video)
+        videos.append(video if better is None else better(one, video, marks))
         hints.append(rough.hints(one["q"], one["camera"], marks))
     if known:
         out[known] = tokens(encode(torch.stack(videos)).to(device), torch.stack(hints))

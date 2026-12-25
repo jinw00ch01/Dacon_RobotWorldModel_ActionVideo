@@ -16,7 +16,7 @@ import torch
 
 from wmgen.c3.train import parser, write
 
-SAME = ("size", "shift", "action_input", "view", "fix_mirrored", "fix_wrist", "pose_dropout", "rough")  # what sampling takes from the training
+SAME = ("size", "shift", "action_input", "view", "fix_mirrored", "fix_wrist", "pose_dropout", "rough", "drawer")  # what sampling takes from the training
 
 
 def average(states: list[dict]) -> dict:

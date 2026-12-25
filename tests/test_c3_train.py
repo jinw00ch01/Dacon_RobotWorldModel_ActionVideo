@@ -1,5 +1,6 @@
 """The Cosmos3 trainer and generator end to end on a tiny random model and two synthetic episodes (CPU)."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -20,7 +21,7 @@ from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
 from PIL import Image
 
 from tools.analysis import compare_runs
-from wmgen.arm import cameras, finder
+from wmgen.arm import cameras, finder, paint
 from wmgen.c3 import average, carry_on, choose, encode, follow, gen, guide, n1, pose, reader, train, weights, zeroshot
 from wmgen import mirrored
 from wmgen.video_io import read_mp4
@@ -198,6 +199,33 @@ class TrainAndGenerateTest(unittest.TestCase):
             gen.main()
         same = [(self.root / "b" / "videos" / f"sample_{i}.mp4").read_bytes() == (self.root / "c" / "videos" / f"sample_{i}.mp4").read_bytes() for i in range(3)]
         self.assertEqual(same, [True, False, False])  # without a camera the numbers stay
+
+        # the arm of the rough videos drawn by a small network first, which moves with the run
+        on, (drawn, drive, moved) = ["--rough", "--drawer"], (self.root / d for d in ("drawn", "drive", "moved"))
+        with self.assertRaisesRegex(SystemExit, "paint.pt does not exist"):
+            self.train(drawn, 24, *on)
+        net = paint.Painter((16, 32, 64, 64, 64))
+        with torch.no_grad():
+            net.end.bias[:] = 2.0
+        torch.save({"net": net.state_dict(), "widths": net.widths, "step": 1, "steps": 1}, drawn / "paint.pt")
+        name = hashlib.sha256((drawn / "paint.pt").read_bytes()).hexdigest()
+        more = [*on, "--init-adapter", str(out / "adapter_0000016.pt"), "--first-sample", "16"]
+        log = self.train(drawn, 24, *more, "--mirror", str(drive))
+        same = self.train(self.root / "not_drawn", 24, "--rough", *more[2:])
+        a, b = (next(r["val"] for r in rows if "val" in r) for rows in (log, same))
+        self.assertNotEqual([a[f"rough_{s}"] for s in train.VAL_SIGMAS], [b[f"rough_{s}"] for s in train.VAL_SIGMAS])
+        self.train(moved, 32, *on, "--mirror", str(drive))
+        self.assertEqual(torch.load(moved / "resume.pt", weights_only=False)["args"]["drawer"], name)
+        self.assertEqual(carry_on.recipe_flags({"rough": True, "drawer": name}), ["--rough", "--drawer", name])
+        with self.assertRaisesRegex(SystemExit, "drawer"):
+            self.train(moved, 40, "--rough")
+        argv[argv.index("--adapter") + 1], argv[argv.index("--out") + 1] = str(drawn / "adapter_0000024.pt"), str(self.root / "d" / "videos")
+        with mock.patch.object(sys, "argv", argv):
+            gen.main()
+            self.assertEqual(json.loads((self.root / "d" / "gen_stats.json").read_text())["drawer_sha256"], name)
+            torch.save({"net": net.state_dict(), "widths": net.widths, "step": 2, "steps": 2}, drawn / "paint.pt")
+            with self.assertRaisesRegex(SystemExit, "another network"):
+                gen.main()
 
     def test_numbers_of_a_rough_video(self):
         """Every token gets the numbers of its own place and time."""

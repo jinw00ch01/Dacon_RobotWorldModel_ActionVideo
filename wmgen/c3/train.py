@@ -214,7 +214,7 @@ class Mirror:
         """Before a run: fetch the plan, the log and the newest complete state unless this machine has a state."""
         if self.remote is None or (self.local / "resume.pt").exists():
             return
-        for name in ("plan.npz", "log.jsonl"):
+        for name in ("plan.npz", "log.jsonl", "paint.pt"):
             if (self.remote / name).exists():
                 shutil.copyfile(self.remote / name, self.local / name)
         for s, seen in sorted(self.notes().items(), key=lambda x: -x[1]):
@@ -250,8 +250,8 @@ class Mirror:
             torch.save(state, f)
             size = f.tell()  # Drive shows an older size for a moment after the file is closed
         note.write_text(json.dumps({"seen": state["seen"], "bytes": size}), encoding="utf-8")
-        for name in ("plan.npz", "log.jsonl", "config.json"):
-            if (self.local / name).exists():
+        for name in ("plan.npz", "log.jsonl", "config.json", "paint.pt"):
+            if (self.local / name).exists() and not (name == "paint.pt" and (self.remote / name).exists()):  # which never changes
                 shutil.copyfile(self.local / name, self.remote / name)
         if milestone is not None:
             shutil.copyfile(milestone, self.remote / milestone.name)
@@ -262,7 +262,7 @@ class Mirror:
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
           "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored", "fix_wrist",
-          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "ema", "seed")
+          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "drawer", "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -362,7 +362,7 @@ class Validation:
     """
 
     def __init__(self, vae: wt.Vae, rows: pd.DataFrame, train_root: Path, height: int, width: int, count: int, batch: int,
-                 action_input: ActionInput, judge: MotionJudge | None = None, rough: bool = False):
+                 action_input: ActionInput, judge: MotionJudge | None = None, rough: bool = False, better=None):
         rows = rows.iloc[np.unique(np.linspace(0, len(rows) - 1, count).astype(int))]
         lat, act, self.rough = [], [], None
         seer = guide.Cameras(None, VAL_CAMERAS, None) if rough else None
@@ -374,7 +374,7 @@ class Validation:
             act.append(torch.from_numpy(a[s : s + cl.STEPS]))
             if rough:
                 one = guide.together([seer.scene(f"hold_{r.Index:06d}", frames[0], act[-1], (height, width))])
-                self.rough = [*(self.rough or []), guide.numbers(one, vae.encode, vae.device).cpu()]
+                self.rough = [*(self.rough or []), guide.numbers(one, vae.encode, vae.device, better).cpu()]
         self.x0, self.feats = torch.cat(lat), action_input.features(torch.stack(act))
         self.noise = torch.randn(self.x0.shape, generator=torch.Generator().manual_seed(1234))
         self.still = float((self.x0[:, :, 1:] - self.x0[:, :, :1]).pow(2).mean())
@@ -451,6 +451,8 @@ def parser() -> argparse.ArgumentParser:
                     help="share of the clips with a rough video that do not get the actions as numbers, so that the model does not lean on "
                          "what numbers mean for the robots it has seen")
     ap.add_argument("--rough-lr", type=float, default=1e-4, help="input layer of the rough video")
+    ap.add_argument("--drawer", nargs="?", const="", default=None, metavar="SHA256",
+                    help="the network paint.pt (wmgen.arm.paint) in the run folder draws the arm of the rough videos first")
     ap.add_argument("--rough-start", type=float, default=0.1, help="how strongly a new input layer lets the rough video in, see wmgen.c3.guide.start")
     ap.add_argument("--view", choices=["third_person_view", "ego_view"], default=wt.VIEW, help="camera sentence of the prompt")
     ap.add_argument("--joint-prob", type=float, default=0.0,
@@ -536,11 +538,13 @@ def main() -> None:
     plan = dict(np.load(plan_path))
 
     vae = wt.Vae(args.snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32, parts="encode")
-    val = None
+    val = better = None
+    if args.drawer is not None:
+        better, args.drawer = guide.drawer(args.out, device, args.drawer)
     if args.val_every:
         val_judge = MotionJudge(args.val_reader, device, 0.3, 0.3, vars(args)) if args.val_reader is not None else None
         val = Validation(vae, pd.read_csv(VAL_WINDOWS), args.train_root, height, width, args.val_clips, args.batch, action_input,
-                         val_judge, args.rough)
+                         val_judge, args.rough, better)
     if args.motion_loss and args.motion_reader is None:
         raise SystemExit("--motion-loss needs --motion-reader")
     if args.joint_prob and action_input.robot:
@@ -634,7 +638,7 @@ def main() -> None:
         if args.rough:
             shown = scene[0]["known"].to(device) & used & (torch.rand(b, device=device, generator=rng) >= args.rough_dropout)
             feats[shown & (torch.rand(b, device=device, generator=rng) < args.rough_only)] = 0
-            rough = guide.numbers({**scene[0], "known": shown.cpu()}, vae.encode, device)
+            rough = guide.numbers({**scene[0], "known": shown.cpu()}, vae.encode, device, better)
         errors, counts = [], None if frozen is None else (~frozen[clips]).float().to(device)
 
         def loss_fn(v: torch.Tensor, v_act: torch.Tensor | None = None) -> torch.Tensor:

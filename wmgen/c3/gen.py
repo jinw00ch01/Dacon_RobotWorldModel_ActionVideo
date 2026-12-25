@@ -158,16 +158,17 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
              steps: int, shift: float, guidance: float, seed: int, steer: Steer | None = None, want: torch.Tensor | None = None,
              samples: int = 1, notes: list | None = None, jump: float = 0.0, first_guidance: float | None = None,
              repaint: float = 0.0, chooser: ch.Chooser | None = None, keep=None, rough: np.ndarray | None = None,
-             rough_level: float = 0.0, rough_hold: float = 0.0, scenes: dict[str, torch.Tensor] | None = None) -> list[np.ndarray]:
+             rough_level: float = 0.0, rough_hold: float = 0.0, scenes: dict[str, torch.Tensor] | None = None,
+             better=None) -> list[np.ndarray]:
     """One 16-frame uint8 video per image; frame 0 is the image itself. Of several samples the one stays whose motion the
     reader (or the chooser) finds closest to the commanded one; with `repaint` their mean is drawn again from that noise level
     instead. notes: receives the reader's error of every sample, one row per image. keep: called with the latents of all samples.
     rough (B, 17, height, width, 3): videos from which every sample starts at noise level `rough_level`, see sample. scenes: for a
-    model with rough videos as an input, see wmgen.c3.guide."""
+    model with rough videos as an input, see wmgen.c3.guide, like better."""
     small = torch.from_numpy(np.stack([cl.resize_clip(im[None], height, width) for im in images]))
     first = vae.encode(small)
     want = None if want is None else want.to(vae.device)
-    start, told = {}, {} if scenes is None else {"numbers": guide.numbers(scenes, vae.encode, vae.device)}
+    start, told = {}, {} if scenes is None else {"numbers": guide.numbers(scenes, vae.encode, vae.device, better)}
     if rough is not None:
         rough = torch.from_numpy(rough)
         jump, start = rough_level, {"begin": vae.encode(rough), "places": moved_places(rough).to(vae.device), "hold": rough_hold}
@@ -292,7 +293,7 @@ def main() -> None:
                   *args.reader_range) if args.reader else None
     chooser = ch.Chooser(args.choose, model, ch.MotionError(args.idm, device) if args.idm else None) if args.choose else None
     std = torch.from_numpy(wdata.load_action_stats()[1]).float()
-    seer = None
+    seer, better = None, guide.drawer(args.adapter.parent, device, trained["drawer"])[0] if trained.get("drawer") else None
     if trained.get("rough"):
         finder = args.finder or (args.adapter.parent / "finder.pt")
         if args.cameras is None and not finder.exists():
@@ -335,7 +336,7 @@ def main() -> None:
                           steer, torch.stack(want), args.samples, notes, args.jump, args.first_guidance, args.repaint, chooser,
                           keep if args.keep_all is not None else None,
                           rough_videos(args.rough, chunk, height, width) if args.rough else None, args.rough_level, args.rough_hold,
-                          guide.together(scenes) if scenes else None)
+                          guide.together(scenes) if scenes else None, better)
         for p, frames in zip(chunk, videos):
             write_mp4(frames, args.out / f"{p.stem}.mp4")
         if notes:
@@ -352,6 +353,7 @@ def main() -> None:
              **({"samples": args.samples, "choose": args.choose, "idm": str(args.idm)} if args.choose else {}),
              **({"rough": str(args.rough), "rough_level": args.rough_level, "rough_hold": args.rough_hold} if args.rough else {}),
              **({"without_camera": blind, "rough_only": args.rough_only} if seer is not None else {}),
+             **({"drawer": str(args.adapter.parent / "paint.pt"), "drawer_sha256": trained["drawer"]} if better is not None else {}),
              **({"turned": counted["backwards"], "mirrored_at": MIRRORED_AT, "pose_hidden": hidden} if action_input.robot else {}),
              "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,
              **({"reader": str(args.reader), "reader_weight": args.reader_weight, "reader_limit": args.reader_limit,

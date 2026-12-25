@@ -107,11 +107,12 @@ def carried(small: torch.Tensor, q: torch.Tensor, camera: torch.Tensor) -> torch
     return torch.cat([colours * good, good], 1)
 
 
-def inputs(scene: dict[str, torch.Tensor], frames: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
-    """A scene of wmgen.c3.guide and frame numbers that begin with 0 -> (F, INPUTS, h, w), and where the arm is or was: (F, 1, h, w)."""
+def inputs(scene: dict[str, torch.Tensor], frames: list[int], made: tuple[torch.Tensor, torch.Tensor] | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """A scene of wmgen.c3.guide and frame numbers that begin with 0 -> (F, INPUTS, h, w), and where the arm is or was: (F, 1, h, w).
+    made: the rough video and its marks for these frames, if they are there already."""
     h, w = scene["small"].shape[:2]
     q, camera = scene["q"][frames], scene["camera"]
-    video, marks = rough.render(scene, q, camera)
+    video, marks = rough.render(scene, q, camera) if made is None else made
     seen = maps(q, camera, h, w)
     kinds = torch.stack([marks == k for k in (rough.MOVED, rough.PAINTED, rough.FILLED)], 1).float()
     y, x = torch.meshgrid(torch.linspace(-1, 1, h, device=q.device), torch.linspace(-1, 1, w, device=q.device), indexing="ij")
@@ -507,6 +508,18 @@ def load(path: Path, device) -> Painter:
     net = Painter(state["widths"])
     net.load_state_dict({k: v.float() for k, v in state["net"].items()})
     return net.to(device).eval()
+
+
+@torch.no_grad()
+def better(net: Painter, scene: dict[str, torch.Tensor], video: torch.Tensor, marks: torch.Tensor) -> torch.Tensor:
+    """A whole rough video (T, h, w, 3) uint8 with the arm that the network draws, for a model that takes rough videos as an input."""
+    frames = list(range(len(video)))
+    x, _ = inputs(scene, frames, (video, marks))
+    with half(x.device):
+        colour, share = net(x, torch.tensor(frames, device=x.device).clamp(max=NUM_FRAMES - 1).float(), 1)  # it knows no later frame
+    out = (painted((x[:, :3] + 1) / 2, colour, share).clamp(0, 1) * 255).round().to(torch.uint8).permute(0, 2, 3, 1)
+    out[0] = video[0]
+    return out
 
 
 @torch.no_grad()
