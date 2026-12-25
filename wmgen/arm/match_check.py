@@ -53,7 +53,7 @@ def one(i: int) -> dict:
     picture, _ = frames.read(i)
     q, true, camera = (t[i].double() for t in (frames.q, frames.true, frames.camera))
     first, second, scores, other = seer.both(picture, q)
-    row = {"frame": i, "robot": names[i], "second": bool(other)}
+    row = {"frame": i, "robot": names[i], "episode": int(frames.episode[i]), "second": bool(other)}
     for name, r, score in (("first", first, scores[0]), ("second", second, scores[1])):
         row |= {f"off {name}": off(r, q, true, camera), f"used {name}": int(r["used"].sum()), f"cost {name}": float(r["cost"]), f"score {name}": score}
     return row
