@@ -77,6 +77,12 @@ NN. (리드, 날짜 시각 KST, GPU 시험 전 사전 등록) 제출 N 후보 = 
 체크포인트를 평균하지 않은 후보는 `--run`, `--step` 대신 `--adapter <파일>` 을 주고, v5 와 다른 등록 설정은 `--expect` 로 준다. 백본이 바뀐 후보의 예는 `docs/VERIFY_C3_GATE.md` 7절에 있다.
 결과는 `C:\Dacon\WM_Shared\verify_scores\<판정 폴더 이름>.json` 에 남는다. `state` 가 `done` 이고 `problems` 가 비어 있어야 통과다. 1번은 사람이 읽어야 한다.
 
+**거친 영상을 쓰는 후보**(STATUS 48 의 R0)는 `verify_rough.py` 로 한다. `look` (거친 영상 그대로)과 `repaint` (영상 모델이 다시 그린 여섯 가지)는 그 시험이 끝나는 대로 돌리고, `gate` 는 리드가 판정 작업을 띄울 때 작업으로 걸어 둔다. 등록한 규칙을 따로 짠 코드로 다시 판정하고, 영상이 기록된 카메라와 그 창의 명령에서 나왔는지 다시 그려 보고, 카메라를 믿을 수 없는 창이 정말 `sub5_newer` 의 영상인지 파일로 견준다. 창끼리의 표준오차와 함께 로봇과 업로더를 묶은 표준오차와 95% 범위도 낸다. 같은 장면의 창은 카메라의 오차가 같아서 서로 독립이 아니다.
+```
+& $py -m wm_ops job start --kind cpu --timeout 216000 --name verify-r0 -- $py tools/verify/verify_rough.py gate [--level <repaint 가 고른 수준> --painter <고른 모델: sub5 또는 n1>]
+```
+결과는 `C:\Dacon\WM_Shared\verify_scores\rough_<look, repaint, gate>.json` 에 남는다.
+
 **추론 규칙 후보**는 아래를 차례로 한다.
 
 1. **사전 등록이 먼저였나.** `docs/STATUS.md` 항목과 게이트 상수가 작업의 `code_commit` (`python -m wm_ops job show <id>`) 에 들어 있고, 글과 상수가 같은지 본다.

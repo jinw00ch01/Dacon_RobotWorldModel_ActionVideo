@@ -210,6 +210,50 @@ class ReadingTest(unittest.TestCase):
             (self.root / "raw" / "gen_stats.json").write_text(json.dumps({**notes, **change}))
             self.assertEqual(len(vs.check_settings(self.root, "x/a.pt", want, self.root, self.POSE)), problems, change)
 
+    def test_a_model_that_drew_only_some_of_the_clips(self):
+        """As the painters of wmgen.arm.gen: a folder of their own, and nothing about the clips that they did not get."""
+        (self.root / "raw" / "second").mkdir(parents=True)
+        want, folder = {**vs.SETTINGS, "abs_mode": "auto"}, os.path.join("raw", "second")
+        notes = {**want, "n": 3, "adapter": "x/a.pt", "newer": [], "routed": {"b_pan": [0]}, "turned": [], "pose_hidden": [], "mirrored_at": 3.0}
+        (self.root / folder / "gen_stats.json").write_text(json.dumps(notes))
+        check = lambda without: vs.check_settings(self.root, "x/a.pt", want, self.root, self.POSE, folder, without)
+        self.assertEqual(check(["c_elbow", "e_backwards"]), [])
+        self.assertEqual(len(check(["c_elbow"])), 1)  # it did not say that e_backwards was turned,
+        self.assertEqual(len(check(["e_backwards"])), 2)  # nor how it has read c_elbow and without what
+
+
+class ScoreTest(unittest.TestCase):
+    def test_what_has_scores_is_not_scored_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new, asked = Path(tmp) / "old", Path(tmp) / "new", []
+            for folder in (old, new):
+                folder.mkdir()
+                (folder / "a.mp4").write_text("x")
+                os.utime(folder / "a.mp4", (1000, 1000))
+
+            def write(arm):
+                for m in vs.IDMS:
+                    scores(2).to_csv(Path(tmp) / f"x_{arm}_{m}_cpu.csv", index=False)
+
+            def start(cmd, **_):
+                arms = [c.split("=")[1] for c in cmd if c.startswith("--arm=")]
+                asked.append(arms)
+                for arm in arms:
+                    write(arm)
+                return mock.Mock(wait=lambda: 0)
+
+            write("old")
+            with mock.patch.multiple(vs, SCORES=tmp, free_shards=lambda: 1), mock.patch.object(vs.subprocess, "Popen", start):
+                got = vs.score("x", "holdout", {"old": str(old), "new": str(new)})
+                self.assertEqual((asked, set(got)), ([["new"]], {(a, m) for a in ("old", "new") for m in vs.IDMS}))
+                vs.score("x", "holdout", {"old": str(old), "new": str(new)})
+                self.assertEqual(len(asked), 1)
+                os.utime(old / "a.mp4")  # made again after its scores
+                later = max(p.stat().st_mtime for p in Path(tmp).glob("*.csv")) + 5
+                os.utime(old / "a.mp4", (later, later))
+                vs.score("x", "holdout", {"old": str(old), "new": str(new)})
+                self.assertEqual(asked[1:], [["old"]])
+
 
 class SoupTest(unittest.TestCase):
     def test_wrong_average_is_found(self):
