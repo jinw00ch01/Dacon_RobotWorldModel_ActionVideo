@@ -1,5 +1,6 @@
 """Arm geometry, cameras, rough videos and the network that finds the arm (CPU, no data)."""
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,12 +10,14 @@ from unittest import mock
 import cv2
 import numpy as np
 import pandas as pd
+import timm
 import torch
 
 from wmgen.arm import body, cameras, finder, fit, frames, gen, label, learn, look, rough
 from wmgen.c3.pose import measured
 from wmgen.video_io import write_mp4
 
+REPO = Path(__file__).resolve().parents[1]
 REST = torch.tensor([10.0, 100.0, 95.0, 60.0, -10.0, 20.0], dtype=torch.float64)
 
 
@@ -143,6 +146,16 @@ class CameraTest(unittest.TestCase):
         for e in range(4):
             seen, _ = body.project(torch.from_numpy(r["camera"][e]).double(), body.marks(torch.from_numpy(q[e]) + torch.from_numpy(r["zero"][e]).double()))
             self.assertLess(float((seen - torch.from_numpy(u[4 * e : 4 * e + 4])).norm(dim=-1).median()) * 640, 5)
+
+    def test_the_table_holds_only_numbers_about_training_videos(self):
+        """configs/arm_cameras.npz is the one binary table that .claude/skills/pr-merge/scripts/check_pr.sh lets into the repository."""
+        self.assertLess(cameras.TABLE.stat().st_size, 1_000_000)
+        with np.load(cameras.TABLE) as z:  # refuses pickled objects
+            t = {k: z[k] for k in z.files}
+        n = len(t["episode"])
+        self.assertEqual({k: x.shape for k, x in t.items()},
+                         {"names": (len(t["names"]),), "dataset": (n,), "episode": (n,), "camera": (n, 7), "zero": (n, 6), "share": (n,)})
+        self.assertLessEqual({str(x) for x in t["names"]}, set(json.loads((REPO / "configs" / "arm_fits.json").read_text(encoding="utf-8"))))
 
     def test_disturbed_cameras_repeat_and_stay_near(self):
         camera, zero = camera_above(), torch.zeros(6, dtype=torch.float64)
@@ -301,8 +314,8 @@ class FinderTest(unittest.TestCase):
             (data / "fits.json").write_text(json.dumps(table))
             argv = ["learn", "--frames", str(data / "frames"), "--fits", str(data / "fits.json"), "--out", str(data / "finder.pt"), "--steps", "2",
                     "--batch", "2", "--backbone", "resnet18", "--device", "cpu"]
-            make = finder.timm.create_model
-            with mock.patch.object(sys, "argv", argv), mock.patch.object(finder.timm, "create_model", lambda n, pretrained, **k: make(n, pretrained=False, **k)):
+            make = timm.create_model
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(timm, "create_model", lambda n, pretrained, **k: make(n, pretrained=False, **k)):
                 learn.main()
                 state = torch.load(data / "finder.pt", weights_only=False)
                 self.assertEqual((state["datasets"], state["log"][-1]["step"]), (["a/x", "b/y"], 2))
@@ -313,7 +326,7 @@ class FinderTest(unittest.TestCase):
             for argv in (["peaks", "--finder", str(data / "finder.pt"), "--frames", str(data / "frames"), "--out", str(data / "peaks"), "--device", "cpu"],
                          ["solve", "--frames", str(data / "frames"), "--peaks", str(data / "peaks"), "--out", str(data / "cameras"), "--part", "2/3"],
                          ["table", "--fits", str(data / "fits.json"), "--cameras", str(data / "cameras"), "--out", str(data / "table.npz")]):
-                with mock.patch.object(sys, "argv", ["label", *argv]), mock.patch.object(finder.timm, "create_model", make):
+                with mock.patch.object(sys, "argv", ["label", *argv]), mock.patch.object(timm, "create_model", make):
                     label.main()
             with np.load(data / "table.npz") as t:
                 self.assertEqual((t["names"].tolist(), t["dataset"].tolist(), t["episode"].tolist()), (["a/x", "b/y", "c/z"], [0, 0, 1, 2, 2], [0, 1, 1, 0, 1]))
@@ -328,7 +341,7 @@ class FinderTest(unittest.TestCase):
             (root / "windows.csv").write_text("sample_id,user,dataset\none,c,z\n")
             argv = ["look", "--finder", str(data / "finder.pt"), "--root", str(root), "--out", str(data / "cameras.json"), "--sheet", str(data / "sheet.jpg"),
                     "--windows", str(root / "windows.csv"), "--fits", str(data / "fits.json"), "--device", "cpu"]
-            with mock.patch.object(sys, "argv", argv), mock.patch.object(finder.timm, "create_model", make):
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(timm, "create_model", make):
                 look.main()
             found = json.loads((data / "cameras.json").read_text())["one"]
             self.assertEqual(sorted(found), ["camera", "cost", "motion", "place", "used", "zero"])
@@ -360,6 +373,13 @@ class FinderTest(unittest.TestCase):
         moved = camera + torch.tensor([0, 0, 0, 0, 0.02, 0, 0])  # 2 cm to the side at about 0.8 m
         e = look.errors(q, {"camera": moved, "zero": torch.zeros(6).double()}, known)
         self.assertTrue(10 < e["place"] < 20 and e["motion"] < 3, e)
+
+    def test_the_video_model_starts_without_timm(self):
+        """Its training imports this package for rough videos, but its Colab notebook does not install timm."""
+        code = "import sys; sys.modules['timm'] = None; import wmgen.c3.carry_on, wmgen.c3.encode, wmgen.c3.n1, wmgen.c3.train"
+        out = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))  # the flag exists on Windows only
+        self.assertEqual(out.returncode, 0, out.stderr[-500:])
 
     def test_views_are_carried_back(self):
         """Peaks found in a turned, zoomed or mirrored picture land at the same place of the given picture."""

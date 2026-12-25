@@ -527,6 +527,10 @@ class TrainAndGenerateTest(unittest.TestCase):
         torch.testing.assert_close(mean["ema"]["act_in.weight"], (one["ema"]["act_in.weight"] + two["ema"]["act_in.weight"]) / 2)
         with self.assertRaisesRegex(ValueError, "different models: {'shift'"):
             average.average([one, torch.load(runs["other"] / "adapter_0000008.pt", weights_only=False)])
+        before = {**one, "args": {k: v for k, v in one["args"].items() if k != "rough"}}  # N1 started before this option existed
+        self.assertEqual(average.average([before, two])["seen"], 16)
+        with self.assertRaisesRegex(ValueError, "different models: {'rough'"):
+            average.average([before, {**two, "args": {**two["args"], "rough": True}}])
 
         check = self.root / "check"
         for adapter, more in ((out, ()), (files[1], ("--against", "n12"))):

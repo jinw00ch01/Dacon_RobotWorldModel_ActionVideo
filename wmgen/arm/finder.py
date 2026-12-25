@@ -9,7 +9,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import timm
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -62,6 +61,8 @@ def on_canvas(x: torch.Tensor) -> torch.Tensor:
 
 class Finder(nn.Module):
     def __init__(self, backbone: str = BACKBONE, pretrained: bool = True, d: int = 256, depth: int = 3):
+        import timm  # only here: the video model's training reads this module too, and its Colab notebook does not install timm
+
         super().__init__()
         self.back = timm.create_model(backbone, pretrained=pretrained, features_only=True)
         c = self.back.feature_info.channels()[-4:]

@@ -14,16 +14,18 @@ from pathlib import Path
 
 import torch
 
-from wmgen.c3.train import write
+from wmgen.c3.train import parser, write
 
 SAME = ("size", "shift", "action_input", "view", "fix_mirrored", "fix_wrist", "pose_dropout", "rough")  # what sampling takes from the training
 
 
 def average(states: list[dict]) -> dict:
     """States of wmgen.c3.train (their running averages) -> state of the mean model."""
-    first = states[0]
+    first, options = states[0], parser()
     for s in states[1:]:
-        other = {k: (first["args"].get(k), s["args"].get(k)) for k in SAME if first["args"].get(k) != s["args"].get(k)}
+        # a run from before an option existed was trained with its default, as in train.changed_settings
+        pairs = {k: tuple(x["args"].get(k, options.get_default(k)) for x in (first, s)) for k in SAME}
+        other = {k: (a, b) for k, (a, b) in pairs.items() if a != b}
         if other or set(first["ema"]) != set(s["ema"]):
             raise ValueError(f"these runs are different models: {other or sorted(set(first['ema']) ^ set(s['ema']))[:6]}")
     ema = {}
