@@ -38,6 +38,7 @@ from wmgen.c3.pose import POSE_NUMBERS, ActionInput, Corrections
 from wmscore import data as wdata
 
 VAL_WINDOWS = wdata.REPO / "configs" / "splits" / "holdout_v1_val_windows.csv"
+VAL_CAMERAS = wdata.REPO / "configs" / "arm_val_cameras.json"  # of these windows, found by wmgen.arm.look in their first pictures
 VAL_SIGMAS = (0.3, 0.6, 0.85, 1.0)
 PLAN_LENGTH = 400_000
 # RMS of the action features (6 relative, 6 step, 6 absolute) over the first 64,000 training windows of the plan: noise on
@@ -352,7 +353,8 @@ def layers_that_fit(model: tw.GenModel, opt, batch: int, tokens: int, reserve_gi
 
 class Validation:
     """Velocity error on fixed holdout clips and noise, with the actions and with the actions removed. With rough videos the actions
-    include them, and two more passes have the actions without the rough video ("bare") and the rough video alone ("rough").
+    include them, and two more passes have the actions without the rough video ("bare") and the rough video alone ("rough"). Their
+    cameras are those that a new scene would have: found in the first picture, or none.
 
     skill = 1 - error of the clean-latent estimate at sigma 1 / error of repeating the first latent frame: how much of
     the coming motion the model knows from the image and the actions alone. With a judge also the error of the motion
@@ -363,18 +365,15 @@ class Validation:
                  action_input: ActionInput, judge: MotionJudge | None = None, rough: bool = False):
         rows = rows.iloc[np.unique(np.linspace(0, len(rows) - 1, count).astype(int))]
         lat, act, self.rough = [], [], None
-        if rough:
-            names, one_each = [f"{r.user}/{r.dataset}" for r in rows.itertuples()], np.arange(len(rows))
-            scenes = guide.Scenes({"names": names, "dataset": one_each, "episode": one_each, "video": rows.video.tolist()}, Corrections(names),
-                                  (height, width), seed=1)
-        for i, r in enumerate(rows.itertuples()):
+        seer = guide.Cameras(None, VAL_CAMERAS, None) if rough else None
+        for r in rows.itertuples():
             a = wdata.read_actions(Path(train_root) / r.parquet)
             s = max(0, min(int(r.start_frame), len(a) - cl.CLIP))
             frames = wdata.decode_frames((Path(train_root) / r.video).resolve(), range(s, s + cl.CLIP))
             lat.append(vae.encode(torch.from_numpy(cl.resize_clip(frames, height, width))[None]).cpu())
             act.append(torch.from_numpy(a[s : s + cl.STEPS]))
             if rough:
-                one = guide.together([scenes(i, frames[0], act[-1])])
+                one = guide.together([seer.scene(f"hold_{r.Index:06d}", frames[0], act[-1], (height, width))])
                 self.rough = [*(self.rough or []), guide.numbers(one, vae.encode, vae.device).cpu()]
         self.x0, self.feats = torch.cat(lat), action_input.features(torch.stack(act))
         self.noise = torch.randn(self.x0.shape, generator=torch.Generator().manual_seed(1234))
