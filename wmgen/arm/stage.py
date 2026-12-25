@@ -206,7 +206,7 @@ def gate(args: argparse.Namespace) -> dict:
         (found, moved), (known, usual) = of_gate(args.out), of_gate(against)
         d["against"] = {"gate": str(against), **differences(found, known, moved, usual, ids)}
         chosen = lambda folder: json.loads((folder / "full" / "raw" / "gen_stats.json").read_text(encoding="utf-8")).get("second")
-        if judge and chosen(against) is None:  # few windows change, and the others are the same files
+        if judge and not drawer and chosen(against) is None:  # few windows change, and the others are the same files
             changed = [i for i in chosen(args.out) if i in ids]
             gain = sum(found[m].loc[changed, "T"] - known[m].loc[changed, "T"] for m in IDMS) / len(IDMS)
             d["other_arm"] = {"windows": changed, "T": gain.round(5).to_dict(), "sure": surely_lower_few(gain)}

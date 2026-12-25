@@ -182,6 +182,15 @@ class ArmStageTest(unittest.TestCase):
             r, calls = self.run_stage("gate", **{"gain": 0.20, "more": more, "before": 0.10, **change})
             self.assertEqual((r["PASS"], r["other_arm"]["sure"], calls[-1]), (False, False, "wmscore.score"), change)
 
+    def test_a_drawer_changes_all_windows(self):
+        """With a new network that draws, all windows have to be better than those of the earlier gate, also if the judge is new as well."""
+        more = ("--drawer", "p1", "--judge", "j1")
+        r, calls = self.run_stage("gate", 0.20, more=more, before=0.10, second=IDS[10:15])  # the other eleven are as before
+        self.assertEqual((r["PASS"], "other_arm" in r, calls[-1]), (r["against"]["T"]["mean"] + stage.SURE * r["against"]["T"]["se"] < 0, False, "wmgen.v5_run" if r["PASS"] else "wmscore.score"))
+        r, calls = self.run_stage("gate", 0.20, more=more, before=0.10, second=IDS[10:12])  # so few that the mean of all is not sure
+        self.assertEqual((r["PASS"], "other_arm" in r, calls[-1]), (False, False, "wmscore.score"))
+        self.assertTrue(self.run_stage("gate", 0.20, more=more, before=0.10, second=IDS)[0]["PASS"])
+
     def test_few_windows(self):
         x = pd.Series([-0.03, -0.01, -0.02, -0.04])  # 3.9 standard errors
         self.assertTrue(stage.surely_lower_few(x))
