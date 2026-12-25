@@ -8,8 +8,8 @@ recomputed later against other targets without decoding the videos again.
   for k in 0 1 2 3; do python tools/verify/score_arms.py --holdout C:/Dacon/WM_Shared/holdout_v1_sub64 --prefix d1 \
       --arm shift_16k=C:/Dacon/WM_Shared/d1_shift/pred/16k_keep_anchor_t20/videos --shard $k/4 --threads 3 & done; wait
 Writes <prefix>_<arm>_<idm>_cpu.csv (sample_id, dino, dino_flat, r3d, action) and <prefix>_<arm>_<idm>_cpu.pred.npz.
-Finished parts are skipped, so an interrupted run can be repeated, unless a video is newer than the part. Holdout data
-only: eval folders are refused.
+Finished parts are skipped, so an interrupted run can be repeated, unless a video is newer than the part. With --like a clip whose
+video is the same file in an earlier folder keeps the scores that it has there. Holdout data only: eval folders are refused.
 """
 import argparse, hashlib, json, os, sys, time
 
@@ -66,6 +66,25 @@ def true_features(scorer, video, folder):
         return torch.from_numpy(z["dino"]), torch.from_numpy(z["r3d"])
 
 
+def scored_before(stem, videos, ids, out_dir):
+    """{idm: (table, predictions)} of an earlier folder of videos of the same clips. stem: <prefix>_<arm> of its results."""
+    out = {}
+    for m in IDMS:
+        path = os.path.join(out_dir, f"{stem}_{m}_cpu")
+        if not finished([path + ".csv", path + ".pred.npz"], videos):
+            raise SystemExit(f"the scores {path} are missing or older than {videos}")
+        with np.load(path + ".pred.npz") as z:
+            out[m] = pd.read_csv(path + ".csv").set_index("sample_id"), {k: z[k] for k in z.files}
+        if list(out[m][0].index) != ids:
+            raise SystemExit(f"{path} is of other clips")
+    return out
+
+
+def same_file(a, b):
+    with open(a, "rb") as f, open(b, "rb") as g:
+        return f.read() == g.read()
+
+
 def merge(parts, final):
     """parts and final are path stems; -> True once every part is there and the final csv and npz are written."""
     if not all(os.path.exists(p + ".csv") and os.path.exists(p + ".pred.npz") for p in parts):
@@ -85,12 +104,14 @@ def main():
     ap.add_argument("--holdout", required=True, help="eval-shaped holdout dir with gt_videos/ and actions/ (the scoring targets)")
     ap.add_argument("--arm", action="append", required=True, help="name=<dir of mp4>")
     ap.add_argument("--prefix", required=True)
+    ap.add_argument("--like", action="append", default=[], help="name=<prefix>_<arm> of earlier results=<its dir of mp4>")
     ap.add_argument("--out-dir", default=r"C:\Dacon\WM_Shared\verify_scores")
     ap.add_argument("--shard", default="0/1", help="k/n: score clips k, k+n, k+2n, ...")
     ap.add_argument("--threads", type=int, default=max(1, os.cpu_count() - 4))
     args = ap.parse_args()
     arms = dict(a.split("=", 1) for a in args.arm)
-    for p in (args.holdout, *arms.values()):
+    like = {a: (stem, folder) for a, stem, folder in (x.split("=", 2) for x in args.like)}
+    for p in (args.holdout, *arms.values(), *(folder for _, folder in like.values())):
         refuse_eval(p)
     k, n = (int(x) for x in args.shard.split("/"))
     torch.set_num_threads(args.threads)
@@ -117,9 +138,17 @@ def main():
         ref = {i: true_features(sc, os.path.join(args.holdout, "gt_videos", i + ".mp4"), true_dir) for i in ids}
         target = {i: (np.load(os.path.join(args.holdout, "actions", i + ".npy")) - mu) / sd for i in ids}
         for arm in todo:
-            t0, rows, preds = time.time(), {m: [] for m in idms}, {m: {} for m in idms}
+            t0, rows, preds, kept = time.time(), {m: [] for m in idms}, {m: {} for m in idms}, 0
+            before = scored_before(*like[arm], all_ids, args.out_dir) if arm in like else {}
             for i in ids:
-                frames = read_video(os.path.join(arms[arm], i + ".mp4"))
+                video = os.path.join(arms[arm], i + ".mp4")
+                if before and same_file(video, os.path.join(like[arm][1], i + ".mp4")):
+                    for m, (table, seen) in before.items():
+                        rows[m].append({"sample_id": i, **table.loc[i, ["dino", "dino_flat", "r3d", "action"]].astype(float).to_dict()})
+                        preds[m][i] = seen[i]
+                    kept += 1
+                    continue
+                frames = read_video(video)
                 if len(frames) != 16:
                     raise SystemExit(f"{arm} {i}: {len(frames)} frames, expected 16")
                 (d, v), (dr, vr) = sc.feats(frames), ref[i]
@@ -134,7 +163,7 @@ def main():
             for m in idms:
                 replace_write(part(arm, m, k) + ".pred.npz", lambda t: np.savez(t, **preds[m]))
                 replace_write(part(arm, m, k) + ".csv", lambda t: pd.DataFrame(rows[m]).to_csv(t, index=False))
-            print(f"[{k}/{n}] {arm}: {len(ids)} clips in {time.time() - t0:.0f}s", flush=True)
+            print(f"[{k}/{n}] {arm}: {len(ids)} clips in {time.time() - t0:.0f}s" + (f", {kept} of them the same files as before" if before else ""), flush=True)
     for arm in arms:
         for m in IDMS:
             if merge([part(arm, m, s) for s in range(n)], final(arm, m)):
