@@ -355,5 +355,52 @@ class VideosTest(unittest.TestCase):
         self.assertIn("not those that the model has drawn", self.problems(**top)[0])
 
 
+class InputTest(unittest.TestCase):
+    """A model that takes rough videos as an input: verify_stage asks verify_rough what its generator had to do."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        self.ids = IDS[:40]
+        (self.d / "root" / "actions").mkdir(parents=True)
+        (self.d / "raw").mkdir()
+        for i in self.ids:
+            np.save(self.d / "root" / "actions" / f"{i}.npy", np.tile([0.0, 100, 90, 60, 0, 10], (16, 1)).astype(np.float32))
+        self.cameras = {i: {"camera": [-0.105, 1.74, 0.95, -0.6, -0.05, 0.02, 0.8], "zero": [0.0] * 6, "used": 9} for i in self.ids}
+        self.cameras[self.ids[3]]["used"] = 4
+        self.before = json.loads(json.dumps(self.cameras))
+
+    def problems(self, val=None, clips=16, **changed):
+        val = {"act_0.3": 0.3, "act_1.0": 0.2, "act_skill": 0.5, "act_motion_0.3": 9.0, "rough_0.3": 0.31, "rough_1.0": 0.18, "bare_0.3": 0.1, **(val or {})}
+        rows = [{"step": 1, "clip": 8, "val": {**val, "act_0.3": 0.1}}, {"step": 2, "clip": 16, "loss": 0.1}, {"step": 2, "clip": 16, "val": val}]
+        (self.d / "log.jsonl").write_text("\n".join(map(json.dumps, rows)))
+        notes = {"abs_mode": "auto", "n": 40, "adapter": str(self.d / "a.pt"), "adapter_clips": clips, "without_camera": [self.ids[3]], "rough_only": True}
+        (self.d / "raw" / "gen_stats.json").write_text(json.dumps({**notes, **changed}))
+        (self.d / "raw" / "cameras.json").write_text(json.dumps(self.cameras))
+        (self.d / "before.json").write_text(json.dumps(self.before))
+        root = str(self.d / "root")
+        with mock.patch.object(vs, "expected_notes", lambda *a: {}), mock.patch.dict(vr.FOUND, {root: str(self.d / "before.json")}):
+            return vs.check_settings(str(self.d), str(self.d / "a.pt"), {"abs_mode": "auto"}, root, {"rough": True})
+
+    def test_the_numbers_are_left_out_if_the_last_validation_says_so(self):
+        self.assertEqual(self.problems(), [])
+        self.assertIn("rough_only is False, expected True", self.problems(rough_only=False)[0])
+        self.assertEqual(self.problems({"rough_1.0": 0.2}, rough_only=False), [])
+        self.assertIn("expected None", self.problems(clips=24)[0])
+
+    def test_cameras(self):
+        self.assertIn("without_camera", self.problems(without_camera=[])[0])
+        for i in self.ids[4:6]:  # two of 40 may differ from run to run
+            self.cameras[i]["camera"][4] += 0.05
+        self.assertEqual(self.problems(), [])
+        self.before[self.ids[6]]["used"] = 3
+        self.assertIn("1 pictures have a camera in one run alone and 2 another one", self.problems()[0])
+        self.before = {}  # nobody has looked at these pictures before
+        self.assertEqual(self.problems(), [])
+        self.cameras[self.ids[0]]["camera"] = [-0.1, 0.5, 0.0, 0.0, -0.1, 0.0, 0.9]
+        self.assertIn("1 cameras look through the desk", self.problems()[0])
+
+
 if __name__ == "__main__":
     unittest.main()
