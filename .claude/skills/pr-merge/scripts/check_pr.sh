@@ -87,7 +87,8 @@ report() {  # <title> <findings, one per line>
   done <<<"$2"
 }
 IMAGE='\.(jpe?g|png|gif|webp)$'
-FORBIDDEN=$(grep -iE '(^|/)open/|\.(zip|7z|tar|t?gz|mp4|avi|mov|mkv|ckpt|safetensors|pt|pth|bin|onnx|parquet|npy|npz|h5)$|submission[^/]*\.csv$|(^|/)(Rule4Competition|Overview|Evaluation|Dataset Description)\.md$|(^|/)\.env' <<<"$PATHS")
+FORBIDDEN=$(grep -iE '(^|/)open/|\.(zip|7z|tar|t?gz|mp4|avi|mov|mkv|ckpt|safetensors|pt|pth|bin|onnx|parquet|npy|npz|h5)$|submission[^/]*\.csv$|(^|/)(Rule4Competition|Overview|Evaluation|Dataset Description)\.md$|(^|/)\.env' <<<"$PATHS" |
+  grep -vxF 'configs/arm_cameras.npz')  # camera numbers of training episodes: tests/test_arm.py checks that it holds nothing else
 # A submission or an answer table keeps its columns, whatever the file is called.
 TABLES=$(while read -r blob _ path; do
   grep -qaE '^[^[:alnum:]]*sample_id[^[:alnum:]_]+feature_component' < <(git cat-file blob "$blob" 2>/dev/null | head -c 300) && echo "$path"
