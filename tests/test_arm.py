@@ -157,17 +157,20 @@ class CameraTest(unittest.TestCase):
                          {"names": (len(t["names"]),), "dataset": (n,), "episode": (n,), "camera": (n, 7), "zero": (n, 6), "share": (n,)})
         self.assertLessEqual({str(x) for x in t["names"]}, set(json.loads((REPO / "configs" / "arm_fits.json").read_text(encoding="utf-8"))))
 
-    def test_disturbed_cameras_repeat_and_stay_near(self):
+    def test_disturbed_cameras_repeat_and_most_stay_near(self):
         camera, zero = camera_above(), torch.zeros(6, dtype=torch.float64)
         errors = []
-        for k in range(12):
+        for k in range(40):
             c, z = cameras.disturbed(REST, camera, zero, np.random.default_rng([0, k]))
             again, _ = cameras.disturbed(REST, camera, zero, np.random.default_rng([0, k]))
             self.assertTrue(torch.equal(c, again))
             a, b = body.project(camera, body.marks(REST))[0], body.project(c, body.marks(REST + z))[0]
             errors.append(float((a - b).norm(dim=-1).mean()) * 640)
-        self.assertGreater(np.median(errors), 0.5)
-        self.assertLess(np.median(errors), 15)
+        self.assertGreater(np.median(errors), 5)
+        self.assertLess(np.median(errors), 30)
+        self.assertGreater(np.quantile(errors, 0.95), 80)  # some belong to something else than the arm
+        c = cameras.wrong(REST, camera, np.random.default_rng(1))
+        self.assertGreater(body.to_camera(c, body.marks(REST))[:, 2].min(), 0.05)  # still in front of the camera
 
 
 class FitTest(unittest.TestCase):
