@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import sys
@@ -17,7 +18,7 @@ from PIL import Image
 from tests.test_arm import REST, camera_above, painted
 from tools.verify import verify_rough as vr
 from tools.verify import verify_stage as vs
-from wmgen.arm import finder, learn, rough, stage
+from wmgen.arm import finder, gen, learn, paint, rough, stage
 from wmgen.c3.pose import measured
 from wmgen.conventions import to_older
 from wmgen.video_io import write_mp4
@@ -143,6 +144,52 @@ class RulesTest(unittest.TestCase):
         two = lambda mean, se: vr.judge_two({"T": {"mean": mean, "windows": {"se": se}}})
         self.assertEqual([two(-0.02, 0.001), two(0.0, 0.0), two(0.009, 0.005), two(0.011, 0.005)], ["drawn again"] * 3 + ["as they are"])
 
+    def test_a_network_that_draws(self):
+        """Its four ways on the 64 windows, and its gate on the others, both against the candidate before it (STATUS 48 (커))."""
+        rng, chosen, passed = np.random.default_rng(6), set(), set()
+        names = {"p1": "alone", **{f"p1 n1 {s}": f"n1 {s}" for s in vr.RULE["levels"]}}
+        usual, first = (reads(pd.Series(np.full(192, m), IDS)) for m in (0.3, 0.32))
+        for k in range(60):
+            base, before = {m: table(rng) for m in vs.IDMS}, {m: table(rng, 0.2, 0.02) for m in vs.IDMS}
+            shift, moved = (dict(zip(names, rng.uniform(*x, 4))) for x in ((-0.015, 0.02), (0.27, 0.35)))
+            tables = {w: {m: before[m].assign(T=before[m]["T"] + shift[w] + 0.02 * rng.normal(size=192)) for m in vs.IDMS} for w in names}
+            read = {w: reads(pd.Series(np.full(192, moved[w]), IDS)) for w in names}
+            at = lambda path: next(w for w, name in names.items() if name.replace(" ", "_") in Path(path).parts[-2:])
+            of_gate = lambda folder: (before, summed(first)) if folder.name == "r0_n1" else (tables["p1"], summed(read["p1"]))
+            with mock.patch.multiple(stage, claim=mock.DEFAULT, gen_anchor=lambda *a: (None, None), score=mock.DEFAULT, windows_of=lambda root: IDS[:64] if root == stage.SUB64 else IDS,
+                                     tables=lambda p: tables[at(p)], motion=lambda p: summed(read[at(str(p).split("_idm")[0])]), of_gate=of_gate,
+                                     measure=lambda finder, windows, out, ids, flags: stage.differences(tables["p1"], base, summed(read["p1"]), summed(usual), ids)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                drawn = stage.draw(argparse.Namespace(out=Path("x"), finder="f", drawer="p1", painters=["n1"], against=[Path("r0_n1")]))
+                lead = stage.gate(argparse.Namespace(out=Path("p1"), finder="f", submission=Path("y"), level=0.0, drawer="p1", against=Path("r0_n1")))
+            ours = {w: vr.compare(tables[w], before, read[w], first, IDS[:64], WHO) for w in names}
+            for w, name in names.items():
+                self.assertAlmostEqual(ours[w]["T"]["mean"], drawn["ways"][name]["T"]["mean"])
+                self.assertAlmostEqual(ours[w]["followed"], drawn["ways"][name]["followed"])
+            mine = vr.judge_drawn(ours)
+            self.assertEqual({k: names.get(v) for k, v in mine.items()}, {k: drawn[k] for k in mine})
+            self.assertEqual([vr.may_run_drawn(w, drawn) == [] for w in names], [w == mine["chosen"] for w in names])
+            d = vr.compare(tables["p1"], before, read["p1"], first, IDS[64:], WHO)
+            self.assertEqual(vr.judge_unseen(vr.compare(tables["p1"], base, read["p1"], usual, IDS[64:], WHO)) and vr.surely_lower(d["T"], by=vr.RULE["sure"]), lead["PASS"])
+            chosen.add(mine["chosen"])
+            passed.add((lead["PASS"], vr.surely_lower(d["T"])))
+        self.assertEqual(chosen, {None, *names})
+        self.assertEqual(passed, {(True, True), (False, True), (False, False)})  # some are lower by more than two, but not by 2.5 standard errors
+        self.assertIn("before", vr.may_run_drawn("p1", None)[0])
+
+    def test_who_draws(self):
+        self.assertEqual([vr.parts(way) for way in (None, "n1 0.9", "p1", "p1 n1 0.75")],
+                         [(None, None, 0), (None, "n1", 0.9), ("p1", None, 0), ("p1", "n1", 0.75)])
+
+    def test_what_the_video_model_gets(self):
+        def judge(mean=-0.03, se=0.01, followed=1.0, holdout=0.72, known=1.0):
+            log = [{"step": 0}, {"step": 1, "check": {"holdout": {"rough features": 1.0, "drawn features": 0.1}, "known": {"rough features": 1.0, "drawn features": 0.9}}},
+                   {"step": 2, "check": {g: {"rough features": 2.0, "drawn features": 2 - 2 * 0.4 * x} for g, x in (("holdout", holdout), ("known", known))}}, {"step": 3}]
+            return vr.judge_input({"T": {"mean": mean, "windows": {"se": se}}, "followed": followed}, log)["R1_gets_them"]
+
+        self.assertTrue(judge())
+        self.assertEqual([judge(**x) for x in ({"mean": -0.014, "se": 0.001}, {"se": 0.016}, {"followed": 0.99}, {"holdout": 0.68})], [False] * 4)
+
     def test_motion_without_a_command_is_not_a_share_of_it(self):
         rng, ids = np.random.default_rng(5), IDS[:8]
         half = {i: 0.5 * commanded([i])[0] for i in ids}
@@ -165,13 +212,23 @@ class RulesTest(unittest.TestCase):
             self.assertEqual(vr.judge_unseen(d), passes)
 
     def test_registered_limits(self):
-        self.assertEqual((vr.RULE["gain"], vr.RULE["followed"], vr.RULE["levels"], vr.RULE["better"]),
-                         (stage.MIN_GAIN, stage.MIN_FOLLOWED, stage.LEVELS, stage.MIN_BETTER))
+        self.assertEqual((vr.RULE["gain"], vr.RULE["followed"], vr.RULE["levels"], vr.RULE["better"], vr.RULE["sure"]),
+                         (stage.MIN_GAIN, stage.MIN_FOLLOWED, stage.LEVELS, stage.MIN_BETTER, stage.SURE))
+        self.assertEqual(set(vr.DRAWERS), set(gen.DRAWERS))
+        for drawer, path in vr.DRAWERS.items():
+            self.assertTrue(vs.same_file(path, str(gen.DRAWERS[drawer])))
         for painter, (model, flags, source, _) in vr.PAINTERS.items():
             _, adapter, folder, _, others = stage.PAINTERS[painter]
             self.assertTrue(vs.same_file(model, str(adapter)))
             self.assertEqual((["--" + source], flags), ([folder], others))
         self.assertEqual(set(vr.PAINTERS), set(stage.PAINTERS))
+
+    def test_registered_training(self):
+        """The settings that the code keeps beside the weights of a network that draws are the registered ones, under the same names."""
+        plan = stage.FULL / "windows.csv"  # any file will do
+        for learned in vr.DRAWN.values():
+            args = argparse.Namespace(plan=plan, **{k: v for k, v in learned.items() if k in paint.RECIPE})
+            self.assertEqual(paint.recipe(args), {**learned, "plan": vr.sha256(plan)})
 
     def test_which_finder(self):
         near, others, large, right = dict.fromkeys(vr.TWO_ARMS, 39.0), {"a": 10.0, "b": 20.0}, *vr.TWO_ARMS
@@ -211,9 +268,13 @@ class RulesTest(unittest.TestCase):
 @mock.patch.object(vr, "DRAWS", 200)
 @mock.patch.object(vr, "commanded", commanded)
 class FlowTest(unittest.TestCase):
-    """`look`, `repaint` and `gate` from the lead's files to our report, with the scores and the checks of the videos replaced."""
+    """`look`, `repaint`, `draw` and `gate` from the lead's files to our report, with the scores and the checks of the videos replaced."""
 
-    def run_check(self, what, gain=0.1, lead=None, verdict=None, same=("hold_000005",), first=True, way=None, chosen="way", plain=None, worse=0.0, still=()):
+    def run_check(self, what, gain=0.1, lead=None, verdict=None, same=("hold_000005",), first=True, way=None, chosen="way", plain=None, worse=0.0, still=(), beaten=0.02):
+        """worse: by how much a gate's videos have a higher T than the rough ones as they are. beaten: by how much R0n's videos have a higher T
+        than those of a network that draws. In `draw` the rough ones as they are have one that is higher by 0.03, and each of the ways to
+        draw again one that is higher by 0.001 than the way before."""
+        drawer, painter, level = vr.parts(way)
         rng, d = np.random.default_rng(3), tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         d = Path(d.name)
@@ -225,10 +286,11 @@ class FlowTest(unittest.TestCase):
         def score(prefix, holdout, arms):
             """The rough videos as they are (in the gate of videos drawn from them) have a T that is lower by `worse`."""
             asked.append((prefix, *arms))
-            t = {m: rough[m].assign(T=rough[m]["T"] - worse) if way and prefix == "rough_gate_full" else rough[m] for m in vs.IDMS}
-            return {(a, m): t[m].loc[some.get(holdout, IDS[:64])] for a in arms for m in vs.IDMS}
+            more = {"rough_gate_full": 0.03 if what == "draw" else -worse if way else 0, "rough_gate_n1_0.9_full": beaten if drawer or what == "draw" else 0}.get(prefix, 0)
+            step = lambda a: 0.001 * drawn.index(a.replace("_", " ")) if prefix == "rough_draw" else 0
+            return {(a, m): rough[m].assign(T=rough[m]["T"] + more + step(a)).loc[some.get(holdout, IDS[:64])] for a in arms for m in vs.IDMS}
 
-        usual = reads(pd.Series(np.full(192, 0.3), IDS))
+        usual, drawn = reads(pd.Series(np.full(192, 0.3), IDS)), ["alone", "n1 0.9", "n1 0.75", "n1 0.6"]
         ids = IDS[64:] if what == "gate" else IDS[:64]
         ours = vr.compare(rough, base, usual, usual, ids, WHO)
         differences = lambda d: {**{k: {"mean": v, "se": 0.0} for k, v in vr.numbers(d).items()}, "movement": 1.0, "followed": 1.0}
@@ -238,15 +300,26 @@ class FlowTest(unittest.TestCase):
             told = {"ways": {w: differences(vr.compare(better[w], rough, usual, usual, ids, WHO)) for w in vr.WAYS}, "best": "n1 0.75",
                     "chosen": "n1 0.75", "as_candidate": True, "reference": differences(against)}
             score = lambda prefix, holdout, arms: {(a, m): better.get(a.replace("_", " "), rough)[m].loc[IDS[:64]] for a in arms for m in vs.IDMS}
+        elif what == "draw":
+            ways = lambda first: {w: {**{key: {"mean": first + 0.001 * k if key == "T" else 0.0} for key in vr.numbers(ours)}, "movement": 1.0, "followed": 1.0}
+                                  for k, w in enumerate(drawn)}
+            told = {"against": vr.R0N, "ways": ways(-beaten), "best": "alone", "chosen": "alone", "others": {str(d / "plain"): ways(-0.03)}}
         else:
             told = {"anchor": "t20", **differences(ours), **({"PASS": vr.judge_unseen(ours)} if what == "gate" else vr.judge_look(ours))}
+            if drawer:
+                against = vr.compare(rough, {m: rough[m].assign(T=rough[m]["T"] + beaten) for m in vs.IDMS}, usual, usual, ids, WHO)
+                told.update(against={"gate": vr.R0N, **differences(against)}, PASS=told["PASS"] and vr.surely_lower(against["T"], by=2.5))
         told.update(lead or {})
-        out = d / {"repaint": "look2"}.get(what, what)
+        out = d / {"repaint": "look2", "draw": "paint/look"}.get(what, what)
         for folder in {d / "look", d / "look2", out / "full" / "raw", d / "sub" / "raw" / "videos", d / "sub" / "anchor_t20" / "videos", d / "kept"}:
             folder.mkdir(parents=True, exist_ok=True)
         (d / "look" / "look.json").write_text(json.dumps({"as_input": True, "as_candidate": first}))
         chosen = way if chosen == "way" else chosen
         (d / "look2" / "repaint.json").write_text(json.dumps({"chosen": chosen, "as_candidate": chosen is not None}))
+        (d / "paint" / "look").mkdir(parents=True, exist_ok=True)
+        (d / "paint" / "look" / "draw.json").write_text(json.dumps({"chosen": chosen and chosen.replace("p1", "").strip() or "alone"}))
+        log = {"check": {g: {"rough features": 1.0, "drawn features": 0.8} for g in ("holdout", "known")}}
+        (d / "paint" / "log.jsonl").write_text(json.dumps(log))
         if plain:
             (d / "plain").mkdir()
             (d / "plain" / "verdict.json").write_text(json.dumps(plain))
@@ -254,7 +327,7 @@ class FlowTest(unittest.TestCase):
         cameras = {i: {"camera": [0.0] * 7, "zero": [0.0] * 6, "used": 9} for i in IDS[:64]}
         (out / "full" / "raw" / "cameras.json").write_text(json.dumps(cameras))
         (out / "run_args.json").write_text(json.dumps({"generator": "wmgen.arm.gen", "true_angles": True,
-                                                     "gen_flags": "--abs-mode keep" + (" --repaint {1} --painter {0}".format(*way.split()) if way else "")}))
+                                                     "gen_flags": "--abs-mode keep" + (" --drawer p1" if drawer else "") + (f" --repaint {level} --painter {painter}" if painter else "")}))
         good = {"anchor_choice": {"anchor": "t20"}, "G1": {"pass": True}, "G2": {"pass": True}, "PASS": True, **(verdict or {})}
         if told.get("PASS"):  # otherwise wmgen.v5_run does not follow
             (out / "verdict.json").write_text(json.dumps(good))
@@ -266,9 +339,10 @@ class FlowTest(unittest.TestCase):
         errors = pd.DataFrame([(i, "r", k, 1.0, 1.0) for i in IDS[:3] for k in ("trusted", "simulated")], columns=["clip", "robot", "kind", "place", "motion"])
         bases = {"full": base, **{p: {m: base[m].loc[IDS[:64]] for m in vs.IDMS} for p in ("shift", "rel")}}
         argv = ["verify_rough.py", what, *(["--gate", str(out), "--submission", str(d / "sub")] if what == "gate" else []),
-                *(["--painter", *way.replace(" ", " --level ").split()] if way else []), "--sure-points", "6"]
+                *(["--drawer", drawer] if drawer else []), *(["--painter", painter, "--level", str(level)] if painter else []), "--sure-points", "6"]
         with mock.patch.multiple(vs, SCORES=str(d), score=score, baselines=lambda: bases, check_eval=lambda sub, anchor, how: (how(sub), {"static": list(still)})), \
-                mock.patch.multiple(vr, LOOK=str(d / "look"), AGAIN=str(d / "look2"), GATE=str(d / "plain"), SECOND=str(d / "no.pt"), check_set=lambda *a, **k: [], check_finder=lambda p: [], check_reference=lambda: [], windows=lambda: WHO,
+                mock.patch.multiple(vr, LOOK=str(d / "look"), AGAIN=str(d / "look2"), GATE=str(d / "plain"), SECOND=str(d / "no.pt"), check_reference=lambda: [], windows=lambda: WHO,
+                                    DRAWERS={"p1": str(d / "paint" / "paint.pt")}, check_drawer=lambda drawer: ([], {}), check_set=lambda *a, **k: [], check_finder=lambda p: [],
                                     clips=lambda root: some.get(root, IDS[:64]), reference=lambda: (base, usual), readings=lambda *names: usual,
                                     camera_errors=lambda *a: errors), \
                 mock.patch.dict(vr.FALLBACK, {vs.EVAL: str(d / "kept")}), mock.patch.dict(vr.RULE), mock.patch("time.sleep"), \
@@ -312,6 +386,26 @@ class FlowTest(unittest.TestCase):
         self.assertIn("not passed G2", self.run_check("gate", way="n1 0.9", chosen=None, plain={**passed, "G2": {"pass": False}})["problems"][0])
         self.assertIn("`repaint` has chosen None", self.run_check("gate", way="n1 0.9", chosen=None)["problems"][0])
 
+    def test_draw(self):
+        r = self.run_check("draw")
+        self.assertEqual((r["problems"], *(r["verdict"][k] for k in ("best", "chosen")), r["verdict"]["R1"]["R1_gets_them"]), ([], "p1", "p1", True))
+        self.assertEqual(self.asked, [("rough_draw", "alone", "n1_0.9", "n1_0.75", "n1_0.6"), ("rough_gate_n1_0.9_full", "t20", "raw"), ("rough_gate_full", "t20", "raw")])
+        self.assertAlmostEqual(r["minus_r0_n1"]["p1 n1 0.6"]["T"]["mean"], -0.017, places=4)
+        self.assertEqual([len(self.run_check("draw", lead=x)["problems"]) for x in ({"chosen": None}, {"against": "elsewhere"}, {"best": "n1 0.9", "chosen": "n1 0.9"})], [1, 1, 2])
+        self.assertIsNone(self.run_check("draw", beaten=0.004, lead={"chosen": None})["verdict"]["chosen"])
+
+    def test_gate_of_a_network_that_draws(self):
+        """It is compared with R0n, and has to be surely better."""
+        for way, name in (("p1", "gate_p1"), ("p1 n1 0.75", "gate_p1_n1_0.75")):
+            r = self.run_check("gate", way=way)
+            self.assertEqual((r["problems"], r["what"], r["verdict"]["PASS"], r["gate"]["PASS"], "if_both_pass" in r["verdict"]), ([], name, True, True, False))
+            self.assertAlmostEqual(r["minus_r0_n1"]["T"]["mean"], -0.02, places=4)
+            self.assertEqual(self.asked[:2], [(f"rough_{name}_full", "t20", "raw"), ("rough_gate_n1_0.9_full", "t20", "raw")])
+        r = self.run_check("gate", way="p1", beaten=-0.001)  # as good as submission 5's way needs, but not better than R0n
+        self.assertEqual((r["problems"], r["verdict"]["PASS"], "gate" in r), ([], False, False))
+        self.assertIn("`draw` has chosen p1 n1 0.6", self.run_check("gate", way="p1", chosen="p1 n1 0.6")["problems"][0])
+        self.assertIn("compared the videos with elsewhere", self.run_check("gate", way="p1", lead={"against": {"gate": "elsewhere"}})["problems"][-1])
+
     def test_what_the_gate_got_wrong(self):
         self.assertIn("PASS is True", self.run_check("gate", gain=0.01, lead={"PASS": True}, verdict={"PASS": False})["problems"][0])
         self.assertIn("G2", self.run_check("gate", verdict={"G2": {"pass": False}, "PASS": False})["problems"][0])
@@ -352,12 +446,12 @@ class VideosTest(unittest.TestCase):
         video, _ = rough.rough_video(picture, measured(torch.from_numpy(a))[:16] + zero, camera, picture.shape[:2], source=1)
         write_mp4(video.numpy(), self.d / "set" / "raw" / "videos" / f"{i}.mp4")
 
-    def problems(self, way=None, folder="set", **changed):
+    def problems(self, way=None, folder="set", cameras_from=None, **changed):
         (self.d / folder / "raw" / "gen_stats.json").write_text(json.dumps({**self.stats, **changed}))
         (self.d / folder / "raw" / "cameras.json").write_text(json.dumps(self.cameras))
         root = str(self.d / "root")
         with mock.patch.dict(vr.FALLBACK, {root: str(self.d / "fallback")}), mock.patch.object(vs, "trained_with", lambda path: self.TRAINED):
-            return vr.check_set(str(self.d / folder), str(self.d / "finder.pt"), root, way)
+            return vr.check_set(str(self.d / folder), str(self.d / "finder.pt"), root, way, cameras_from=cameras_from)
 
     def test_what_is_right_passes(self):
         self.assertEqual(self.problems(), [])
@@ -410,7 +504,8 @@ class VideosTest(unittest.TestCase):
             write = lambda **kw: (raw / "repainted" / "gen_stats.json").write_text(json.dumps({**record, **kw}))
             write()
             self.assertEqual(self.problems(**top), [])
-            self.assertEqual(self.problems(**top, cameras=str(Path(vr.AGAIN) / "full" / "raw" / "cameras.json")), [])
+            self.assertEqual(self.problems(**top, cameras="other/cameras.json", cameras_from=str(Path("other") / "cameras.json")), [])
+            self.assertEqual([len(self.problems(**top, **x)) for x in ({"cameras": "other/cameras.json"}, {"cameras_from": "other/cameras.json"})], [1, 1])
             for change in ({"seed": 1}, {"abs_mode": "keep"}, {"newer": ["hold_000001"]}, {source: "elsewhere"}, {"adapter": "other.pt"}, {"guidance": 2.0}):
                 write(**change)
                 self.assertEqual(len(self.problems(**top)), 1, (painter, change))
@@ -418,6 +513,79 @@ class VideosTest(unittest.TestCase):
             self.assertEqual(len(self.problems(**{**top, "way": f"{painter} 0.6"})), 2)  # in both records
         (raw / "videos" / "hold_000001.mp4").write_text("something else")
         self.assertIn("not those that the model has drawn", self.problems(**top)[0])
+
+
+    def test_drawn_by_a_network(self):
+        """Its videos are what its weights make of the rough ones, and a model may draw them again."""
+        raw, i, small = self.d / "set" / "raw", "hold_000001", (16, 32, 64, 64, 64)
+        picture, a = np.asarray(Image.open(self.d / "root" / "images" / f"{i}.png")), np.load(self.d / "root" / "actions" / f"{i}.npy")
+        camera, zero = (torch.tensor(self.cameras[i][k], dtype=torch.float64) for k in ("camera", "zero"))
+        (raw / "videos").rename(raw / "rough")
+        (raw / "videos").mkdir()
+        (raw / "rough" / "hold_000002.mp4").replace(raw / "videos" / "hold_000002.mp4")
+        for n in (0, 1):
+            torch.manual_seed(n)
+            net = paint.Painter(small)
+            with torch.no_grad():
+                for p in net.end.parameters():
+                    p.add_(torch.randn_like(p))
+            torch.save({"net": {k: v.half() for k, v in net.state_dict().items()}, "widths": small, "step": 1, "steps": 1}, self.d / f"paint{n}.pt")
+        path = str(self.d / "paint0.pt")
+        used = lambda path: {"drawer": path, "drawer_sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+        with mock.patch.object(paint, "SIZE", (64, 80)), mock.patch.dict(vr.DRAWERS, {"p1": path}):
+            write_mp4(paint.draw(paint.load(Path(path), "cpu"), picture, torch.from_numpy(a), camera, zero), raw / "videos" / f"{i}.mp4")
+            self.assertEqual(self.problems("p1", **used(path)), [])
+            for change, problems in (({"drawer": "other.pt"}, 1), ({"drawer_sha256": "of weights that are there no more"}, 1), ({"repaint": 0.9}, 1), ({"drawer": None, "drawer_sha256": None}, 2)):
+                self.assertEqual(len(self.problems("p1", **{**used(path), **change})), problems, change)
+            self.assertEqual(len(self.problems(**used(path))), 3)  # these are not the rough videos themselves
+            with mock.patch.dict(vr.DRAWERS, {"p1": str(self.d / "paint1.pt")}):
+                self.assertIn("1 videos are not what the network draws", self.problems("p1", **used(vr.DRAWERS["p1"]))[0])
+
+            (raw / "better").mkdir()
+            (raw / "videos" / f"{i}.mp4").replace(raw / "better" / f"{i}.mp4")
+            (raw / "repainted" / "videos").mkdir(parents=True)
+            for folder in (raw / "videos", raw / "repainted" / "videos"):
+                (folder / f"{i}.mp4").write_text("drawn again")
+                (folder / "hold_000002.mp4").write_bytes((self.d / "fallback" / "hold_000002.mp4").read_bytes())
+            model, flags, source, want = vr.PAINTERS["n1"]
+            for start, problems in (("better", 0), ("rough", 1)):
+                record = {**want(0.75), "adapter": model, "abs_mode": "auto", "n": 1, "newer": [], "routed": {}, source: str(raw / start), "turned": [], "pose_hidden": [], "mirrored_at": 3.0}
+                (raw / "repainted" / "gen_stats.json").write_text(json.dumps(record))
+                self.assertEqual(len(self.problems("p1 n1 0.75", **used(path), repaint=0.75, model=model, flags=flags)), problems, start)
+
+
+class DrawerTest(unittest.TestCase):
+    """What a network that draws has learned from."""
+
+    def test_clips_and_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, robots = Path(tmp), np.array(["a/x", "b/y", "u1/held_out"])
+            (d / "configs").mkdir()
+            order = {"names": robots, "dataset": np.array([0, 1, 0, 1, 0, 1, 2] * 3), "episode": np.array([0, 1, 2, 3, 2, 1, 4] * 3),
+                     "video": np.array([f"r/videos/episode_{n:06d}.mp4" for n in (5, 0, 6, 1, 0)])}
+            np.savez(d / "plan.npz", **order)
+            np.savez(d / "configs" / "arm_cameras.npz", names=robots[::-1], dataset=[2, 2, 1, 1, 0], episode=[5, 6, 0, 1, 0], share=[0.9, 0.6, 0.59, 0.7, 0.0])
+            (d / "configs" / "frozen_videos.json").write_text(json.dumps({"videos": ["r/videos/episode_000006.mp4"]}))
+            learned = {"clips": 3, "batch": 3, "errors": {"moved": 15.0}}
+            recipe = {**learned, "plan": hashlib.sha256((d / "plan.npz").read_bytes()).hexdigest()}
+            state = lambda step=1, **other: torch.save({"step": step, "recipe": {**recipe, **other}}, d / "p.pt")
+            with mock.patch.multiple(vr, PLAN=str(d / "plan.npz"), DRAWERS={"p": str(d / "p.pt")}, DRAWN={"p": learned}, windows=lambda: WHO), \
+                    mock.patch.object(vs, "REPO", str(d)):
+                state()  # the camera of episode 0 of b/y agrees with too few points, episode 6 of a/x stands still
+                self.assertEqual(vr.learned_from(vr.PLAN, 3), [(0, "a/x", 5), (3, "b/y", 1), (7, "a/x", 5)])
+                self.assertEqual(vr.check_drawer("p"), ([], {"clips": 3, "last_place": 7, "robots": 2, "episodes": 2}))
+                for change in ({"batch": 1}, {"clips": 6}, {"errors": {"moved": 10.0}}, {"plan": "another"}, {"new": 1}, {"step": 0}):
+                    state(**change)
+                    self.assertEqual(len(vr.check_drawer("p")[0]), 1, change)
+                state()
+                for way, weights in (("alone", vr.sha256(d / "p.pt")), ("n1_0.9", "of others")):
+                    (d / "look" / way / "raw").mkdir(parents=True)
+                    (d / "look" / way / "raw" / "gen_stats.json").write_text(json.dumps({"drawer_sha256": weights}))
+                    problems, _ = vr.check_drawer("p")
+                self.assertEqual(problems, ["1 of the 2 ways to choose from were drawn with other weights of p"])
+                np.savez(d / "configs" / "arm_cameras.npz", names=robots, dataset=[0, 2], episode=[5, 0], share=[0.9, 0.9])
+                state()
+                self.assertIn("['u1/held_out']", vr.check_drawer("p")[0][-1])  # u1 is an uploader of the holdout
 
 
 class CommandsTest(unittest.TestCase):
