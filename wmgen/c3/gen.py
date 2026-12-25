@@ -12,12 +12,14 @@ choosing one and draws the mean again from noise level s.
 --rough names a folder with a rough video of every clip (wmgen.arm.rough: the arm of the given image carried along by the commands).
 The sampler starts from it at noise level --rough-level, and down to --rough-hold it is put back wherever it differs from the image.
 A model that was trained with rough videos as an input (wmgen.c3.guide) makes them itself. It finds the camera of every image with
-the network --finder (default: finder.pt beside the adapter), or takes it from --cameras.
+the network --finder (default: finder.pt beside the adapter), or takes it from --cameras. With --judge both arms of a picture move
+in the rough video where nobody knows which one the commands belong to (wmgen.arm.look).
 Without --adapter the untouched release makes the videos, with the actions as --action-input says (wmgen.c3.pose).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import time
 from dataclasses import dataclass
@@ -29,6 +31,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from wmgen import long_step
+from wmgen.arm.match import JUDGES
 from wmgen.c3 import choose as ch
 from wmgen.c3 import reader as rd
 from wmgen.c3 import clips as cl
@@ -262,6 +265,7 @@ def main() -> None:
     ap.add_argument("--finder", type=Path, default=None, help="network of wmgen.arm.learn for a model that takes rough videos as an input")
     ap.add_argument("--rough-only", action="store_true", help="such a model gets the actions as numbers only where the camera is not known")
     ap.add_argument("--cameras", type=Path, default=None, help="cameras.json of an earlier run or of wmgen.arm.look instead of --finder")
+    ap.add_argument("--judge", choices=JUDGES, default=None, help="network of wmgen.arm.match for pictures with two arms, beside --finder")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -298,9 +302,11 @@ def main() -> None:
         finder = args.finder or (args.adapter.parent / "finder.pt")
         if args.cameras is None and not finder.exists():
             raise SystemExit(f"this model takes rough videos as an input and needs --finder ({finder} does not exist) or --cameras")
-        seer = guide.Cameras(finder, args.cameras, device)
-    elif args.rough_only:
-        raise SystemExit("--rough-only is for a model that takes rough videos as an input")
+        if args.cameras is not None and args.judge is not None:
+            raise SystemExit("--judge is for looking, not for cameras that are known")
+        seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge))
+    elif args.rough_only or args.judge is not None:
+        raise SystemExit("--rough-only and --judge are for a model that takes rough videos as an input")
     paths = sorted((args.eval_root / "images").glob("*.png"))[: args.limit or None]
     todo = [p for p in paths if not (args.out / f"{p.stem}.mp4").exists()]
     routed, hidden, counted, blind, t0 = {}, [], {"newer": [], "backwards": []}, [], time.time()
@@ -353,6 +359,8 @@ def main() -> None:
              **({"samples": args.samples, "choose": args.choose, "idm": str(args.idm)} if args.choose else {}),
              **({"rough": str(args.rough), "rough_level": args.rough_level, "rough_hold": args.rough_hold} if args.rough else {}),
              **({"without_camera": blind, "rough_only": args.rough_only} if seer is not None else {}),
+             **({"judge": str(JUDGES[args.judge]), "judge_sha256": hashlib.sha256(JUDGES[args.judge].read_bytes()).hexdigest(),
+                 "second": sorted(n for n, r in seer.found.items() if r["second"])} if args.judge else {}),
              **({"drawer": str(args.adapter.parent / "paint.pt"), "drawer_sha256": trained["drawer"]} if better is not None else {}),
              **({"turned": counted["backwards"], "mirrored_at": MIRRORED_AT, "pose_hidden": hidden} if action_input.robot else {}),
              "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,

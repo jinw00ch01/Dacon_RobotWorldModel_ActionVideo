@@ -5,8 +5,9 @@ repaint: the same windows, with video models drawing the rough videos of `look` 
 draw: the same windows, with the network --drawer (wmgen.arm.paint) drawing the arm of the rough videos, and video models drawing
       that again from several noise levels, all against the videos of the first gate in --against (further ones are only noted).
 gate: the 192 windows. The 128 that `look` has not shown decide whether rough videos by themselves (or drawn by --drawer, or drawn
-      again by --painter from noise level --level) are a candidate; with --against they also have to be better than that gate's videos,
-      and if --judge is new against that gate, better in the windows in which it has chosen another arm.
+      again by --painter from noise level --level) are a candidate; with --against they also have to be better than that gate's videos.
+      If only --judge is new against that gate, wmgen.arm.match_check has shown that it helps, and the windows in which a second arm
+      moves must not be worse.
       If so, wmgen.v5_run follows with its own gate and, on PASS, the eval videos and the submission kit CSV.
 A clip whose camera is not trusted keeps the video of wmgen.arm.gen's fallback. Resumable: finished steps are skipped.
 
@@ -26,7 +27,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import t as student
 
 from wmgen.arm.gen import DRAWERS, EARLIER, FALLBACKS, JUDGES, PAINTERS
 from wmgen.c2_gate import bootstrap_ci, cluster_ci, per_window
@@ -43,7 +43,6 @@ MIN_FOLLOWED = 0.9  # of the reference's share of the commanded motion, see `mot
 LEVELS = (0.9, 0.75, 0.6)  # of the noise from which rough videos are drawn again
 MIN_BETTER = 0.005  # of T, against the rough videos as they are, and for `draw` against the videos of --against
 SURE = 2.5  # standard errors by which T has to be lower than with the videos of --against: the 128 windows have judged others before
-FEWEST = 4  # windows in which a new judge has to have chosen another arm, or nothing can be said of it
 COLUMNS = ["dino", "r3d", "action", "visual", "T"]
 KEPT = FULL / "pred" / "v2long_s16000_g3_anchor_t20" / "videos"
 ROUTED = SH / "holdout_v1_route5" / "pred" / "auto_anchor_t20" / "videos"  # submission 5 makes these windows in another way
@@ -59,12 +58,12 @@ def reference() -> Path:
     return out
 
 
-def score(videos: Path, windows: Path, dst: Path) -> None:
+def score(videos: Path, windows: Path, dst: Path, *more: str) -> None:
     """Both IDMs, with the readings that `movement` needs. wmgen.v5_run finds the files and does not score again."""
     for name, idm in IDMS.items():
         out = dst.with_name(f"{dst.name}_{name}.json")
         if not out.with_suffix(".csv").exists():  # written last
-            run("wmscore.score", "--pred", str(videos), "--holdout", str(windows), "--idm", str(idm), "--out", str(out), "--save-pred")
+            run("wmscore.score", "--pred", str(videos), "--holdout", str(windows), "--idm", str(idm), "--out", str(out), "--save-pred", *more)
 
 
 def motion(readings: Path) -> pd.DataFrame:
@@ -96,12 +95,6 @@ def differences(found: dict[str, pd.DataFrame], known: dict[str, pd.DataFrame], 
 
 def surely_lower(x: dict) -> bool:
     return x["mean"] + 2 * x["se"] < 0
-
-
-def surely_lower_few(gain: pd.Series) -> bool:
-    """The same for a few windows, for which two standard errors are not enough: the 97.5% point of the t distribution."""
-    n = len(gain)
-    return n >= FEWEST and float(gain.mean() + student.ppf(0.975, n - 1) * gain.std(ddof=1) / np.sqrt(n)) < 0
 
 
 def lower_everywhere(x: dict) -> bool:
@@ -209,8 +202,8 @@ def gate(args: argparse.Namespace) -> dict:
         if judge and not drawer and chosen(against) is None:  # few windows change, and the others are the same files
             changed = [i for i in chosen(args.out) if i in ids]
             gain = sum(found[m].loc[changed, "T"] - known[m].loc[changed, "T"] for m in IDMS) / len(IDMS)
-            d["other_arm"] = {"windows": changed, "T": gain.round(5).to_dict(), "sure": surely_lower_few(gain)}
-            passed = passed and d["other_arm"]["sure"]
+            d["two_arms"] = {"windows": changed, "T": gain.round(5).to_dict(), "worse": float(gain.sum()) > 0}
+            passed = passed and not d["two_arms"]["worse"]
         else:
             passed = passed and d["against"]["T"]["mean"] + SURE * d["against"]["T"]["se"] < 0
     return {**d, "flags": flags, "PASS": bool(passed)}
@@ -227,7 +220,7 @@ def main() -> None:
             p.add_argument("--submission", type=Path, required=True)
             p.add_argument("--level", type=float, default=0.0, help="what `repaint` has chosen (0: the rough videos as they are)")
             p.add_argument("--painter", choices=PAINTERS, default="sub5")
-            p.add_argument("--judge", choices=JUDGES, help="network that chooses between two arms")
+            p.add_argument("--judge", choices=JUDGES, help="network for pictures with two arms")
             p.add_argument("--like", choices=EARLIER, help="gate whose videos are used again where the rough ones are the same")
         if name in ("repaint", "draw"):
             p.add_argument("--painters", choices=PAINTERS, nargs="+", default=list(PAINTERS))

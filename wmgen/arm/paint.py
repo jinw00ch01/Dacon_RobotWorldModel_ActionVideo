@@ -523,20 +523,27 @@ def better(net: Painter, scene: dict[str, torch.Tensor], video: torch.Tensor, ma
 
 
 @torch.no_grad()
-def draw(net: Painter, picture: np.ndarray, commands: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor) -> np.ndarray:
-    """The clip's NUM_FRAMES frames in the size of its picture (H, W, 3) uint8; frame 0 is the picture itself."""
+def draw(net: Painter, picture: np.ndarray, commands: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, *more) -> np.ndarray:
+    """The clip's NUM_FRAMES frames in the size of its picture (H, W, 3) uint8; frame 0 is the picture itself. more: camera and zero
+    points of other arms that move too."""
+    video, _ = rough.laid([drawn(net, picture, commands, *arm) for arm in ((camera, zero), *more)])
+    return video.numpy()
+
+
+def drawn(net: Painter, picture: np.ndarray, commands: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The video in which this arm moves, and what its pixels show (as of rough.rough_video)."""
     device, frames = next(net.parameters()).device, list(range(NUM_FRAMES))
     scene = guide.scene(picture, commands, camera, zero, SIZE)
     x, _ = inputs({k: v.to(device) for k, v in scene.items()}, frames)
     with half(device):
         colour, share = net(x, torch.tensor(frames, device=device).float(), 1)
     q = scene["q"][frames]
-    full, _ = rough.rough_video(picture, q, scene["camera"], picture.shape[:2], source=1, device=str(device))
+    full, marks = rough.rough_video(picture, q, scene["camera"], picture.shape[:2], source=1, device=str(device))
     full = full.permute(0, 3, 1, 2).float() / 255
     colour, share = (F.interpolate(t.float(), size=picture.shape[:2], mode="bicubic", align_corners=False).clamp(0, 1) for t in (colour, share))
-    video = (painted(full, colour, share).clamp(0, 1) * 255).round().to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
-    video[0] = picture
-    return video
+    video = (painted(full, colour, share).clamp(0, 1) * 255).round().to(torch.uint8).permute(0, 2, 3, 1).cpu()
+    video[0] = torch.tensor(picture)
+    return video, marks.cpu()
 
 
 if __name__ == "__main__":

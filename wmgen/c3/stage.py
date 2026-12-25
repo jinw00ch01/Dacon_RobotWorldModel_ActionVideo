@@ -7,6 +7,7 @@ true videos, because T hardly notices missing motion. If that is 3, 4 is made to
 Only these 64 holdout windows are looked at.
 The adapter says how its actions go in: one that gets the gripper's path is judged with --true-angles (docs/STATUS.md 31).
 --rough-only, for a model that takes rough videos as an input: wmgen.c3.gen gives it the numbers only where the camera is not known.
+--judge, for such a model too: with this network of wmgen.arm.match both arms move where nobody knows which one is commanded.
 
 python -m wmgen.c3.stage --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0064000.pt --out C:/Dacon/WM_Shared/c3_gates/n1 \
     --submission C:/Dacon/WM_Shared/submissions/c3_n1
@@ -21,6 +22,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from wmgen.arm.match import JUDGES
 from wmgen.c2_gate import per_window
 from wmgen.c2_run import IDMS, THRESHOLD, run
 from wmgen.v5_run import SUB64, claim, n_mp4
@@ -85,8 +87,9 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True, help="gate folder; the guidance sweep goes next to it")
     ap.add_argument("--submission", type=Path, required=True)
     ap.add_argument("--rough-only", action="store_true")
+    ap.add_argument("--judge", choices=JUDGES, default=None)
     args = ap.parse_args()
-    flags = [*FLAGS, *(["--rough-only"] if args.rough_only else [])]
+    flags = [*FLAGS, *(["--rough-only"] if args.rough_only else []), *(["--judge", args.judge] if args.judge else [])]
     assert args.adapter.exists(), args.adapter
     rule = ["--true-angles"] if needs_true_angles(args.adapter) else []
     folder = args.out.with_name(args.out.name + "_guidance")

@@ -22,7 +22,7 @@ class ArmStageTest(unittest.TestCase):
         """gain: how much lower the action error of the rough videos is in the windows that decide, in the others it is higher.
         levels: the same for the two models and three noise levels of `repaint`, on top of it. carried_by: uploaders u0 to u3 who alone
         have the gain, so much larger that the mean is the same. before: the gain of an earlier gate, whose videos have to be beaten.
-        second: windows in which a new judge has chosen another arm; the others are as in the earlier gate."""
+        second: windows in which a second arm moves with a new judge; the others are as in the earlier gate."""
         calls, rng = [], np.random.default_rng(0)
         decides = IDS[8:] if what == "gate" else SHOWN
         again = {f"{painter}_{s}": g for (painter, s), g in zip(((p, s) for p in stage.PAINTERS for s in stage.LEVELS), levels)}
@@ -171,31 +171,25 @@ class ArmStageTest(unittest.TestCase):
         self.assertEqual((r["PASS"], calls[-1]), (False, "wmscore.score"))
 
     def test_gate_of_a_new_judge(self):
-        """Only the windows with another arm than before count against the earlier gate, and there have to be some of them."""
+        """That the judge helps has been shown elsewhere: the windows in which a second arm moves must not be worse than in the earlier gate."""
         more = ("--judge", "j1", "--like", "r0_n1", "--level", "0.75", "--painter", "n1")
         r, calls = self.run_stage("gate", 0.20, more=more, before=0.10, second=[*IDS[2:4], *IDS[10:15]])
         self.assertEqual((r["PASS"], r["flags"][2:6], calls[-1]), (True, list(more[:4]), "wmgen.v5_run"))
-        self.assertEqual((r["other_arm"]["windows"], r["other_arm"]["sure"]), (IDS[10:15], True))
-        self.assertAlmostEqual(np.mean(list(r["other_arm"]["T"].values())), -0.04, delta=0.01)
-        self.assertGreater(r["against"]["T"]["mean"] + stage.SURE * r["against"]["T"]["se"], -0.02)
-        for change in ({"second": IDS[10:13]}, {"second": IDS[10:15], "gain": 0.09}, {"second": IDS[10:14], "spread": 0.4}):  # few, worse, not sure
-            r, calls = self.run_stage("gate", **{"gain": 0.20, "more": more, "before": 0.10, **change})
-            self.assertEqual((r["PASS"], r["other_arm"]["sure"], calls[-1]), (False, False, "wmscore.score"), change)
+        self.assertEqual((r["two_arms"]["windows"], r["two_arms"]["worse"]), (IDS[10:15], False))
+        self.assertAlmostEqual(np.mean(list(r["two_arms"]["T"].values())), -0.04, delta=0.01)
+        r, calls = self.run_stage("gate", 0.05, more=more, before=0.10, second=IDS[10:15])
+        self.assertEqual((r["PASS"], r["two_arms"]["worse"], calls[-1]), (False, True, "wmscore.score"))
+        r, calls = self.run_stage("gate", 0.05, more=more, before=0.10, second=IDS[:2])  # in none of the windows that decide
+        self.assertEqual((r["PASS"], r["two_arms"], calls[-1]), (True, {"windows": [], "T": {}, "worse": False}, "wmgen.v5_run"))
 
     def test_a_drawer_changes_all_windows(self):
         """With a new network that draws, all windows have to be better than those of the earlier gate, also if the judge is new as well."""
         more = ("--drawer", "p1", "--judge", "j1")
         r, calls = self.run_stage("gate", 0.20, more=more, before=0.10, second=IDS[10:15])  # the other eleven are as before
-        self.assertEqual((r["PASS"], "other_arm" in r, calls[-1]), (r["against"]["T"]["mean"] + stage.SURE * r["against"]["T"]["se"] < 0, False, "wmgen.v5_run" if r["PASS"] else "wmscore.score"))
+        self.assertEqual((r["PASS"], "two_arms" in r, calls[-1]), (r["against"]["T"]["mean"] + stage.SURE * r["against"]["T"]["se"] < 0, False, "wmgen.v5_run" if r["PASS"] else "wmscore.score"))
         r, calls = self.run_stage("gate", 0.20, more=more, before=0.10, second=IDS[10:12])  # so few that the mean of all is not sure
-        self.assertEqual((r["PASS"], "other_arm" in r, calls[-1]), (False, False, "wmscore.score"))
+        self.assertEqual((r["PASS"], "two_arms" in r, calls[-1]), (False, False, "wmscore.score"))
         self.assertTrue(self.run_stage("gate", 0.20, more=more, before=0.10, second=IDS)[0]["PASS"])
-
-    def test_few_windows(self):
-        x = pd.Series([-0.03, -0.01, -0.02, -0.04])  # 3.9 standard errors
-        self.assertTrue(stage.surely_lower_few(x))
-        self.assertFalse(stage.surely_lower_few(x[:3]))
-        self.assertFalse(stage.surely_lower_few(x + 0.005))  # 3.1, and four windows need 3.2
 
     def test_a_gain_from_one_uploader_does_not_pass(self):
         r, _ = self.run_stage("gate", 0.10, carried_by=("u0",))

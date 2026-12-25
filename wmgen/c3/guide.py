@@ -3,7 +3,8 @@
 A token of the video stands for 32 x 32 pixels of four frames (the first ones for the given image alone). To every token a linear
 layer adds what NUMBERS numbers say about the same place and time: the latents of the rough video, how much of the place each
 part of the arm covers, what the rough video shows there (moved, painted, filled in), and a one. A clip whose camera is not
-known has zeros instead, so the same model works with and without a rough video.
+known has zeros instead, so the same model works with and without a rough video. If nobody knows which of two arms the commands move
+(wmgen.arm.look), both do in the rough video. No clip of a training has that.
 """
 from __future__ import annotations
 
@@ -64,22 +65,23 @@ class Scenes:
 
 
 class Cameras:
-    """The cameras of clips that a trained model is to continue: each found in the clip's first picture, or read from a file of such."""
+    """The cameras of clips that a trained model is to continue: each found in the clip's first picture, or read from a file of such.
+    judge: network of wmgen.arm.match, with which both arms move where nobody knows which one is commanded."""
 
-    def __init__(self, finder: Path | None, file: Path | None, device):
-        self.look = look.Looker(finder, device) if file is None else None
+    def __init__(self, finder: Path | None, file: Path | None, device, judge: Path | None = None):
+        self.look = look.Looker(finder, device, judge=judge) if file is None else None
         self.found = {} if file is None else json.loads(file.read_text(encoding="utf-8"))
 
     def scene(self, name: str, image: np.ndarray, commands: np.ndarray, size: tuple[int, int]) -> dict[str, torch.Tensor]:
-        """The clip's scene, or nothing if the joint readings and the image do not fit together."""
+        """The clip's scene, or nothing if the joint readings and the image do not fit together. "more": those of other arms that move too."""
         commands = torch.from_numpy(np.asarray(commands)).double()
         if self.look is not None and name not in self.found:
             self.found[name] = look.record(self.look(image, measured(commands)[0]))
         one = self.found.get(name)
         if one is None or not look.trusted(one):
             return nothing(size)
-        camera, zero = (torch.tensor(one[k], dtype=torch.float64) for k in ("camera", "zero"))
-        return scene(image, commands, camera, zero, size)
+        first, *more = (scene(image, commands, *arm, size) for arm in look.arms(one))
+        return {**first, "more": more}
 
 
 def tokens(latents: torch.Tensor, hints: torch.Tensor) -> torch.Tensor:
@@ -113,18 +115,22 @@ def numbers(scenes: dict[str, torch.Tensor], encode, device, better=None) -> tor
     b, height, width = scenes["small"].shape[:3]
     out = torch.zeros(b, (1 + (CLIP - 1) // tw.TEMPORAL) * (height // TOKEN) * (width // TOKEN), NUMBERS, device=device)
     videos, hints, known = [], [], scenes["known"].nonzero()[:, 0].tolist()
+    more = scenes.get("more", [[]] * b)
     for i in known:
-        one = {k: v[i].to(device, non_blocking=True) for k, v in scenes.items()}
-        video, marks = rough.render(one, one["q"], one["camera"])
-        videos.append(video if better is None else better(one, video, marks))
-        hints.append(rough.hints(one["q"], one["camera"], marks))
+        arms = [{k: v[i] for k, v in scenes.items() if k != "more"}, *more[i]]
+        arms = [{k: v.to(device, non_blocking=True) for k, v in arm.items()} for arm in arms]
+        made = [rough.render(arm, arm["q"], arm["camera"]) for arm in arms]
+        video, marks = rough.laid(made if better is None else [(better(arm, v, m), m) for arm, (v, m) in zip(arms, made)])
+        videos.append(video)
+        hints.append(torch.stack([rough.hints(arm["q"], arm["camera"], marks) for arm in arms]).amax(0))
     if known:
         out[known] = tokens(encode(torch.stack(videos)).to(device), torch.stack(hints))
     return out
 
 
 def together(scenes: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
-    return {k: torch.stack([s[k] for s in scenes]) for k in scenes[0]}
+    """A batch. "more" stays a list for each clip."""
+    return {**{k: torch.stack([s[k] for s in scenes]) for k in scenes[0] if k != "more"}, "more": [s.get("more", []) for s in scenes]}
 
 
 @torch.no_grad()

@@ -46,7 +46,7 @@ def gt_features(models: FeatureModels, holdout: Path, ids: list[str]) -> dict:
 def idm_actions(idm, video: np.ndarray, device) -> np.ndarray:
     small = np.stack([letterbox(f, IDM_H, IDM_W) for f in video])
     x = torch.from_numpy(small).permute(0, 3, 1, 2).float().div(255.0)[None].to(device)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
         return idm(x).float().cpu().numpy()[0]
 
 
@@ -57,9 +57,10 @@ def main() -> None:
     ap.add_argument("--idm", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--save-pred", action="store_true", help="also write the IDM's (16, 6) z predictions to <out>.idm_pred.npz")
+    ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
 
-    device = torch.device("cuda")
+    device = torch.device(args.device)
     ids = sorted(p.stem for p in (args.holdout / "images").glob("*.png"))
     missing = [i for i in ids if not (args.pred / f"{i}.mp4").exists()]
     if missing:

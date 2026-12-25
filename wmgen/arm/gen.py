@@ -5,7 +5,7 @@ The camera of every clip is found in its image (wmgen.arm.look), and the arm of 
 
 python -m wmgen.arm.gen --adapter <finder.pt> --eval-root <folder with images/ and actions/> --out <folder for videos>
 --cameras <cameras.json> of an earlier run instead of looking again. Next to the folder for the videos: cameras.json, gen_stats.json.
-With --judge the network of wmgen.arm.match chooses between the arm that is found first and another one.
+With --judge the network of wmgen.arm.match says of a second arm whether it may be the commanded one: then both arms move.
 With --drawer the network of wmgen.arm.paint draws the arm of the rough videos properly.
 With --repaint the rough videos, or what the drawer has made of them, only are the start: a video model (--painter) draws them again
 from this noise level, so that the arm stays where they have it, but looks like an arm that has turned, and moved things and shadows
@@ -27,6 +27,7 @@ import torch
 from PIL import Image
 
 from wmgen.arm import look, paint, rough
+from wmgen.arm.match import JUDGES
 from wmgen.c2_run import ADAPTER, run
 from wmgen.c3.pose import measured
 from wmgen.conventions import looks_newer
@@ -43,7 +44,6 @@ FALLBACKS = {  # name of the eval root -> submission 5's videos of its clips; ev
     "eval": SH / "submissions" / "sub5_newer" / "anchor_t20" / "videos",
 }
 DRAWERS = {"p1": SH / "arm" / "paint1" / "paint.pt"}
-JUDGES = {"j1": SH / "arm" / "match" / "judge.pt"}
 EARLIER = {"r0_n1": (SH / "arm_gates" / "r0_n1", SH / "submissions" / "arm_r0_n1")}  # a gate and its submission, see --like
 PAINTERS = {  # who draws rough videos again: program, adapter, its options for the folder with them and for the noise level, others
     "sub5": ("wmgen.gen_cosmos_ac", ADAPTER, "--repaint", "--jump",  # as in sub5_newer
@@ -67,8 +67,7 @@ class Maker:
         q = measured(look.commands_of(self.root / "actions" / f"{name}.npy"))[:NUM_FRAMES]
         found = self.known[name] if self.seer is None else look.record(self.seer(picture, q[0]))
         if self.all_clips or look.trusted(found):
-            camera, zero = (torch.tensor(found[k], dtype=torch.float64) for k in ("camera", "zero"))
-            video, _ = rough.rough_video(picture, q + zero, camera, picture.shape[:2], source=1)
+            video, _ = rough.laid([rough.rough_video(picture, q + zero, camera, picture.shape[:2], source=1) for camera, zero in look.arms(found)])
             write_mp4(video.numpy(), self.made / f"{name}.mp4")
         return name, found
 
@@ -102,7 +101,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--fallback", default=None, help="folder with a video <id>.mp4 of every clip, or none: every clip gets a rough video")
     ap.add_argument("--cameras", type=Path, default=None)
-    ap.add_argument("--judge", choices=JUDGES, default=None, help="network that chooses between two arms in the picture")
+    ap.add_argument("--judge", choices=JUDGES, default=None, help="network for pictures with two arms")
     ap.add_argument("--drawer", choices=DRAWERS, default=None, help="network that draws the arm of the rough videos properly")
     ap.add_argument("--like", choices=EARLIER, default=None, help="with --repaint: use the videos of this gate again where the rough ones are the same")
     ap.add_argument("--repaint", type=float, default=0.0, help="noise level from which a model draws the rough videos again (0: they stay)")
@@ -165,9 +164,9 @@ def main() -> None:
         for n in names:
             if (made / f"{n}.mp4").exists():
                 picture = np.asarray(Image.open(args.eval_root / "images" / f"{n}.png").convert("RGB"))
-                camera, zero = (torch.tensor(found[n][k], dtype=torch.float64) for k in ("camera", "zero"))
-                video = paint.draw(net, picture, look.commands_of(args.eval_root / "actions" / f"{n}.npy"), camera, zero)
-                write_mp4(video, better / f"{n}.mp4")
+                commands = look.commands_of(args.eval_root / "actions" / f"{n}.npy")
+                first, *more = look.arms(found[n])
+                write_mp4(paint.draw(net, picture, commands, *first, *more), better / f"{n}.mp4")
     if args.repaint:
         program, adapter, folder, level, flags = PAINTERS[args.painter]
         run(program, "--adapter", str(adapter), "--eval-root", str(args.eval_root), "--out", str(drawn),  # clips with a video there are left alone

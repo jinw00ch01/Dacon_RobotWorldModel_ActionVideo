@@ -6,7 +6,7 @@ robots count the wrist roll from another zero point (configs/wrist_zero.json), s
 being told the roll, and the zero point that agrees with what it finds is used.
 
 With a judge (wmgen.arm.match) the arm that was found is then wiped out of the picture and the network looks again. If it finds
-another arm and the judge says that this one rather is bent like the readings, that answer is used.
+another arm and the judge says that this one rather is bent like the readings, nobody knows which arm they belong to. Then both move.
 
 python -m wmgen.arm.look --finder <finder.pt> --root <folder with images/ and actions/> --out cameras.json --sheet overlays.jpg
 With --windows <windows.csv> of holdout clips also: how far the arm's points are from where the cameras of wmgen.arm.fit see them.
@@ -36,7 +36,6 @@ ROLLS = (0, 90, -90, 180)  # zero points of the wrist roll that are tried
 RARE = 4.3  # how much lower the cost has to be with one of the last three: twice the log of 0.74 / 0.086, the shares of the training robots
 OTHER_ROLL = finder.Prior(zero=(4.0, 4.0, 4.0, 12.0))  # the zero points in the table lie up to 15 degrees from a multiple of 90
 SURE_POINTS = 5  # of the arm's nine points have to agree with a camera that was found in one picture
-SURER = 1.0  # by so much the judge has to prefer the second answer (log of the odds): the first one is right more often
 WIPED = 0.045  # metres around the arm's capsules that are wiped out with it
 BESIDE = [body.MARKS.index(n) for n in ("hinge", "moving")]  # the points that show the roll
 LINES = (("foot", "lift", (0, 200, 255)), ("lift", "corner", (0, 160, 255)), ("corner", "elbow", (0, 160, 255)), ("elbow", "wrist", (0, 255, 0)),
@@ -44,7 +43,7 @@ LINES = (("foot", "lift", (0, 200, 255)), ("lift", "corner", (0, 160, 255)), ("c
 
 
 class Looker:
-    judge = None  # chooses between the arm that is found first and another one
+    judge = None  # says of two arms how well they are bent like the readings
 
     def __init__(self, path: Path, device="cuda", views: int = len(VIEWS), judge: Path | None = None):
         state = torch.load(path, map_location="cpu", weights_only=False)
@@ -83,18 +82,14 @@ class Looker:
 
     def __call__(self, picture: np.ndarray, q: torch.Tensor) -> dict[str, torch.Tensor]:
         """picture (H, W, 3) uint8 RGB, q (6,) joint readings in it -> what `finder.solve` returns; with a judge also "scores", what it
-        says of the first and of the second answer, and "second": is this the second one?"""
-        if self.judge is None:
-            return self.answer(picture, q)
-        first, second, scores, other = self.both(picture, q)
-        return {**(second if other else first), "scores": scores, "second": other}
-
-    def both(self, picture: np.ndarray, q: torch.Tensor) -> tuple[dict, dict, list[float], bool]:
-        """The answer, the one for the picture without its arm, what the judge says of them, and: is the second one used?"""
+        says of this answer and of the one for the picture without its arm, and "second": that other answer if its arm is to move too, or None"""
         first = self.answer(picture, q)
+        if self.judge is None:
+            return first
         second = self.answer(wiped(picture, q, first), q)
         scores = self.judge(picture, q, [first, second])
-        return first, second, scores, int(second["used"].sum()) >= SURE_POINTS and scores[1] > scores[0] + SURER
+        both = scores[1] > scores[0] and min(int(r["used"].sum()) for r in (first, second)) >= SURE_POINTS
+        return {**first, "scores": scores, "second": second if both else None}
 
     def answer(self, picture: np.ndarray, q: torch.Tensor) -> dict[str, torch.Tensor]:
         places, errors, masses = self.peaks(picture, q, sure=False)
@@ -126,7 +121,7 @@ def wiped(picture: np.ndarray, q: torch.Tensor, r: dict[str, torch.Tensor]) -> n
 
 def record(r: dict[str, torch.Tensor]) -> dict:
     """What is kept of an answer of `Looker`."""
-    judged = {"scores": [round(x, 2) for x in r["scores"]], "second": bool(r["second"])} if "scores" in r else {}
+    judged = {"scores": [round(x, 2) for x in r["scores"]], "second": r["second"] and record(r["second"])} if "scores" in r else {}
     return {"camera": [round(x, 5) for x in r["camera"].tolist()], "zero": [round(x, 2) for x in r["zero"].tolist()],
             "cost": round(float(r["cost"]), 2), "used": int(r["used"].sum()), **judged}
 
@@ -134,6 +129,11 @@ def record(r: dict[str, torch.Tensor]) -> dict:
 def trusted(found: dict) -> bool:
     """Do enough of the nine points agree with the camera of this record?"""
     return found.get("used", len(body.MARKS)) >= SURE_POINTS
+
+
+def arms(found: dict) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Camera and zero points of every arm that is to move by this record."""
+    return [tuple(torch.tensor(r[k], dtype=torch.float64) for k in ("camera", "zero")) for r in (found, found.get("second")) if r]
 
 
 def turned(q: torch.Tensor, roll: float) -> torch.Tensor:
@@ -179,7 +179,7 @@ def errors(q: torch.Tensor, r: dict, known: dict, wrong: float = 0.0) -> dict[st
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--finder", type=Path, required=True)
-    ap.add_argument("--judge", type=Path, default=None, help="network of wmgen.arm.match, to choose between two arms")
+    ap.add_argument("--judge", type=Path, default=None, help="network of wmgen.arm.match, for pictures with two arms")
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--sheet", type=Path, default=None, help="picture of all scenes with the arm drawn over them")

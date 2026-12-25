@@ -204,6 +204,15 @@ def render(scene: dict[str, torch.Tensor], q: torch.Tensor, camera: torch.Tensor
     return video, marks
 
 
+def laid(videos: list[tuple[torch.Tensor, torch.Tensor]]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rough videos of one picture with their marks, in each of which another arm moves -> the one in which all these arms move."""
+    video, marks = videos[0]
+    for v, m in videos[1:]:
+        on = (m == MOVED) | (m == PAINTED) | (m == FILLED) & (marks != MOVED) & (marks != PAINTED)
+        video, marks = torch.where(on[..., None], v, video), torch.where(on, m, marks)
+    return video, marks
+
+
 def hints(q: torch.Tensor, camera: torch.Tensor, marks: torch.Tensor) -> torch.Tensor:
     """What the rough video cannot show, for cells of 8 x 8 pixels: (T, h / 8, w / 8, HINTS) in 0..1. How much of the cell each of the
     six parts of the arm covers (the nearest one counts), and which share of it is MOVED, PAINTED and FILLED (marks (T, h, w))."""
