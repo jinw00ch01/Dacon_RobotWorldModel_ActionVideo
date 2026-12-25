@@ -41,20 +41,19 @@ REPAINT = ["--guidance", "3", "--steps", "30", "--seed", "0", "--abs-mode", "aut
 
 
 class Maker:
-    """The rough video of one clip, in the folder `made`, or in `out` a copy of the fallback's, and the record of its camera."""
+    """The rough video of one clip, in the folder `made`, and the record of its camera. all_clips: also with a camera that is not
+    trusted."""
 
-    def __init__(self, finder: Path | None, known: dict, fallback: Path | None, root: Path, out: Path, made: Path, device: str, threads: int = 2):
+    def __init__(self, finder: Path | None, known: dict, all_clips: bool, root: Path, made: Path, device: str, threads: int = 2):
         torch.set_num_threads(threads)
         self.seer = look.Looker(finder, device) if finder is not None else None
-        self.known, self.fallback, self.root, self.out, self.made = known, fallback, root, out, made
+        self.known, self.all_clips, self.root, self.made = known, all_clips, root, made
 
     def __call__(self, name: str) -> tuple[str, dict]:
         picture = np.asarray(Image.open(self.root / "images" / f"{name}.png").convert("RGB"))
         q = measured(look.commands_of(self.root / "actions" / f"{name}.npy"))[:NUM_FRAMES]
         found = self.known[name] if self.seer is None else look.record(self.seer(picture, q[0]))
-        if self.fallback is not None and not look.trusted(found):
-            shutil.copyfile(self.fallback / f"{name}.mp4", self.out / f"{name}.mp4")
-        else:
+        if self.all_clips or look.trusted(found):
             camera, zero = (torch.tensor(found[k], dtype=torch.float64) for k in ("camera", "zero"))
             video, _ = rough.rough_video(picture, q + zero, camera, picture.shape[:2], source=1)
             write_mp4(video.numpy(), self.made / f"{name}.mp4")
@@ -92,25 +91,32 @@ def main() -> None:
     for folder in (args.out, made):
         folder.mkdir(parents=True, exist_ok=True)
     known = json.loads(args.cameras.read_text(encoding="utf-8")) if args.cameras else {}
-    setup, start = (None if args.cameras else args.adapter, known, fallback, args.eval_root, args.out, made, args.device), time.time()
+    setup, start = (None if args.cameras else args.adapter, known, fallback is None, args.eval_root, made, args.device), time.time()
     if args.workers > 1:
         with get_context("spawn").Pool(args.workers, begin, setup) as pool:
             found = dict(pool.imap_unordered(one, names))
     else:
         found = dict(map(Maker(*setup), names))
-    found = {n: found[n] for n in names}
+    counts = {n: np.load(args.eval_root / "actions" / f"{n}.npy") for n in names}
+    newer = [n for n in names if looks_newer(counts[n])]
+    without = [n for n in names if not look.trusted(found[n])]
+    stats = {"adapter": str(args.adapter), "cameras": str(args.cameras) if args.cameras else None, "fallback": str(fallback) if fallback else None,
+             "n": len(names), "newer": newer, "turned": [n for n in names if n not in newer and looks_mirrored(counts[n], MIRRORED_AT)],
+             "not_trusted": without, "finished": [] if fallback is None else without, "sure_points": look.SURE_POINTS,
+             **({"repaint": args.repaint, "model": str(ADAPTER), "flags": REPAINT} if args.repaint else {})}
+
+    def note() -> None:
+        stats["sec_per_sample"] = round((time.time() - start) / max(len(names), 1), 2)
+        (args.out.parent / "gen_stats.json").write_text(json.dumps(stats, indent=1), encoding="utf-8")
+
+    (args.out.parent / "cameras.json").write_text(json.dumps({n: found[n] for n in names}, indent=0), encoding="utf-8")
+    note()  # before the last videos: whoever finds a video of every clip also finds which of them are finished
+    for n in stats["finished"]:
+        shutil.copyfile(fallback / f"{n}.mp4", args.out / f"{n}.mp4")
     if args.repaint:  # it leaves the clips alone that have a video in --out
         run("wmgen.gen_cosmos_ac", "--adapter", str(ADAPTER), "--eval-root", str(args.eval_root), "--out", str(args.out),
             "--repaint", str(made), "--jump", str(args.repaint), *REPAINT)
-    counts = {n: np.load(args.eval_root / "actions" / f"{n}.npy") for n in names}
-    newer = [n for n in names if looks_newer(counts[n])]
-    stats = {"adapter": str(args.adapter), "cameras": str(args.cameras) if args.cameras else None, "fallback": str(fallback) if fallback else None,
-             "n": len(names), "newer": newer, "turned": [n for n in names if n not in newer and looks_mirrored(counts[n], MIRRORED_AT)],
-             "not_trusted": [n for n in names if not look.trusted(found[n])], "sure_points": look.SURE_POINTS,
-             **({"repaint": args.repaint, "model": str(ADAPTER), "flags": REPAINT} if args.repaint else {}),
-             "sec_per_sample": round((time.time() - start) / max(len(names), 1), 2)}
-    (args.out.parent / "cameras.json").write_text(json.dumps(found, indent=0), encoding="utf-8")
-    (args.out.parent / "gen_stats.json").write_text(json.dumps(stats, indent=1), encoding="utf-8")
+    note()
     print(json.dumps({k: len(v) if isinstance(v, list) else v for k, v in stats.items()}), flush=True)
 
 
