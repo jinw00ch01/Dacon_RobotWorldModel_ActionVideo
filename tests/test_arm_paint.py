@@ -1,4 +1,5 @@
 """The network that draws the arm of rough videos (wmgen.arm.paint) on painted pictures (CPU, no data, no downloads)."""
+import hashlib
 import json
 import sys
 import tempfile
@@ -133,13 +134,14 @@ class TrainingTest(unittest.TestCase):
             act = torch.cat([commands(), commands()[-1:].repeat(16, 1)])
             film = [painted(camera, x, 240, 320) for x in torch.cat([measured(act[:16]), act[16:]])[:32]]
             (root / "data" / "videos").mkdir(parents=True)
-            for e in (0, 1):
+            for e in (0, 1, 2):
                 write_mp4(np.stack(film), root / "data" / "videos" / f"episode_{e:06d}.mp4")
                 pd.DataFrame({"action": list(act.numpy().astype(np.float32))}).to_parquet(root / "data" / f"{e}.parquet")
-            plan = {"names": np.array(["u/d0", "u/d1"]), "dataset": np.array([0, 1] * 6), "episode": np.array([0, 1] * 6), "start": np.zeros(12, int),
-                    "video": np.array([f"videos/episode_{e:06d}.mp4" for e in (0, 1)]), "parquet": np.array(["0.parquet", "1.parquet"])}
+            episode = np.array([0, 1] * 6 + [2, 2])  # the last one comes too late to be trained on
+            plan = {"names": np.array(["u/d0", "u/d1"]), "dataset": episode % 2, "episode": episode, "start": np.zeros(14, int),
+                    "video": np.array([f"videos/episode_{e:06d}.mp4" for e in (0, 1, 2)]), "parquet": np.array([f"{e}.parquet" for e in (0, 1, 2)])}
             np.savez(root / "plan.npz", **plan)
-            np.savez(root / "cameras.npz", names=["u/d0"], dataset=[0], episode=[0], camera=[camera.numpy()], zero=[[0.0] * 6], share=[0.9])
+            np.savez(root / "cameras.npz", names=["u/d0"], dataset=[0, 0], episode=[0, 2], camera=[camera.numpy()] * 2, zero=[[0.0] * 6] * 2, share=[0.9] * 2)
             clips = root / "clips"
             for sub in ("images", "actions", "gt_videos"):
                 (clips / sub).mkdir(parents=True)
@@ -153,17 +155,26 @@ class TrainingTest(unittest.TestCase):
                       mock.patch.object(torchvision.models, "resnet18", lambda weights: plain(weights=None))):
                 m.start()
                 self.addCleanup(m.stop)
+            scenes = paint.Scenes(plan, None, SIZE)
+            self.assertEqual((paint.usable(plan, scenes, 0, 9), paint.usable(plan, scenes, 9, 9, frozenset([0]))), ([0, 2, 4, 6, 8, 10, 12, 13], [12, 13]))
             argv = ["paint", "--plan", str(root / "plan.npz"), "--out", str(root / "run"), "--train-root", str(root / "data"), "--check-root", str(clips),
                     "--check-cameras", str(root / "found.json"), "--batch", "1", "--frames", "2", "--workers", "0", "--check-every", "2", "--warmup", "1",
-                    "--widths", "16", "32", "64", "64", "64", "--device", "cpu", "--lr", "1e-2", "--clips"]
-            with mock.patch.object(sys, "argv", [*argv, "2"]):
+                    "--widths", "16", "32", "64", "64", "64", "--device", "cpu", "--lr", "1e-2", "--save-minutes", "0", "--clips", "5"]
+            (root / "run").mkdir()
+            (root / "run" / "STOP").touch()
+            with mock.patch.object(sys, "argv", argv), self.assertRaisesRegex(SystemExit, "stopped at step 1"):
                 paint.main()
-            with mock.patch.object(sys, "argv", [*argv, "5"]):
+            (root / "run" / "STOP").unlink()
+            with self.assertRaisesRegex(SystemExit, "1 of 5 steps"):
+                paint.load(root / "run" / "paint.pt", "cpu")
+            with mock.patch.object(sys, "argv", [*argv, "--seed", "1"]), self.assertRaisesRegex(SystemExit, r"other settings.*'seed': \(0, 1\)"):
+                paint.main()
+            with mock.patch.object(sys, "argv", argv):
                 paint.main()
             log = [json.loads(line) for line in (root / "run" / "log.jsonl").read_text().splitlines()]
-            self.assertEqual([(r["from_step"], r["clips"]) for r in log if "from_step" in r], [(0, 2), (2, 5)])  # u/d1 has no camera
+            self.assertEqual([(r["from_step"], r["clips"]) for r in log if "from_step" in r], [(0, 5), (1, 5)])  # u/d1 has no camera
             self.assertEqual(log[-1]["step"], 5)
-            self.assertEqual(sorted(log[-1]["check"]), ["holdout", "known"])  # the sixth clip of u/d0 is not trained on
+            self.assertEqual(sorted(log[-1]["check"]), ["holdout", "known"])
             for one in log[-1]["check"].values():
                 self.assertNotEqual(one["drawn pixels"], one["rough pixels"])
 
@@ -181,7 +192,8 @@ class TrainingTest(unittest.TestCase):
                     gen.main()
             self.assertEqual(calls[0][calls[0].index("--rough") + 1], str(root / "again" / "better"))
             self.assertTrue((root / "again" / "better" / "one.mp4").exists())
-            self.assertEqual(Path(json.loads((root / "again" / "gen_stats.json").read_text())["drawer"]).name, "paint.pt")
+            stats, network = json.loads((root / "again" / "gen_stats.json").read_text()), (root / "run" / "paint.pt")
+            self.assertEqual((Path(stats["drawer"]), stats["drawer_sha256"]), (network, hashlib.sha256(network.read_bytes()).hexdigest()))
 
 
 if __name__ == "__main__":

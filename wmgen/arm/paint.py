@@ -15,6 +15,7 @@ Goes on from <folder>/resume.pt. The network for use is <folder>/paint.pt (the m
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import time
@@ -38,7 +39,9 @@ MAPS = body.PARTS + 13
 INPUTS = 3 + 3 + 4 + MAPS + 3 + 2 + 2 + body.PARTS  # rough frame, marks, `carried`, maps; of frame 0: picture, arm and hole, place, parts
 GRIPPER, NEAR = 4, 0.1  # number of the part; metres around its fingers that `carried` moves along
 WIDTHS = (32, 64, 128, 256, 384)  # channels at 1, 1/2, 1/4, 1/8, 1/16 of the size
-TURNED, MOVED, SCALED, ZERO = 2.0, 10.0, 0.03, 1.0  # errors of the cameras in training: degrees, pixels of 640, logarithm, degrees of the joints
+SHARE = 0.002  # weight in the loss of how much of its own colours the network uses
+# errors of the cameras in training: degrees; pixels of 640 and how much they differ from clip to clip (logarithm); logarithm; degrees of the joints
+TURNED, MOVED, SPREAD, SCALED, ZERO = 2.0, 15.0, 0.7, 0.03, 1.0
 
 
 # what the network sees
@@ -223,14 +226,15 @@ def painted(rough_frames: torch.Tensor, colour: torch.Tensor, share: torch.Tenso
 # what it learns from
 
 class Scenes(guide.Scenes):
-    """Cameras with errors that put the arm a little beside its place but hardly change the way it moves: a network that is shown wrong ways
-    draws blurred arms."""
+    """Cameras with errors that put the arm as far beside its place as those found in a single picture do, but hardly change the way it
+    moves: a network that is shown wrong ways draws blurred arms."""
 
     def __call__(self, clip: int, picture: np.ndarray, commands: torch.Tensor) -> dict[str, torch.Tensor]:
         known, rng = self.known[int(self.episode[clip])], np.random.default_rng([self.seed, clip, 1])
         commands = self.corrected(commands[None], [int(self.robot[clip])])[0]
         zero = known["zero"] + torch.from_numpy(rng.normal(size=6)) * ZERO * torch.tensor([0, 1, 1, 1, 1, 0])
-        camera = cameras.wrong(measured(commands.double())[0] + zero, known["camera"], rng, TURNED, MOVED, SCALED)
+        moved = MOVED * float(np.exp(rng.normal() * SPREAD))
+        camera = cameras.wrong(measured(commands.double())[0] + zero, known["camera"], rng, TURNED, moved, SCALED)
         return guide.scene(picture, commands, camera, zero, self.size)
 
 
@@ -298,8 +302,8 @@ def losses(drawn: torch.Tensor, true: torch.Tensor, weight: torch.Tensor, seen: 
 
 class Check:
     """How far rough and drawn frames are from the true ones, in two groups of clips: `holdout`, windows of robots that are never trained on,
-    with the cameras that wmgen.arm.look found in their first pictures, and `known`, clips of the training robots that come later in the
-    order than all that are trained on. Only to watch the training."""
+    with the cameras that wmgen.arm.look found in their first pictures, and `known`, clips of the training robots from episodes that are not
+    trained on. Only to watch the training."""
 
     def __init__(self, root: Path, found: Path, count: int, data: cl.PlannedClips, later: list[int], device):
         from wmgen.arm import look
@@ -309,7 +313,7 @@ class Check:
         records, self.device = json.loads(found.read_text(encoding="utf-8")), device
         names = [n for n in sorted(records) if look.trusted(records[n]) and (root / "gt_videos" / f"{n}.mp4").exists()]
         self.groups = {"holdout": [], "known": []}
-        for n in names[:: max(1, len(names) // count)][:count]:
+        for n in [names[i] for i in np.linspace(0, len(names) - 1, min(count, len(names))).round().astype(int)]:
             camera, zero = (torch.tensor(records[n][k], dtype=torch.float64) for k in ("camera", "zero"))
             picture = np.asarray(Image.open(root / "images" / f"{n}.png").convert("RGB"))
             commands = torch.from_numpy(np.load(root / "actions" / f"{n}.npy"))  # these robots count as nearly all of the training robots do
@@ -345,13 +349,23 @@ def moving(true: torch.Tensor, arm: torch.Tensor) -> torch.Tensor:
     return 1 + 3 * F.max_pool2d(torch.maximum(F.avg_pool2d(apart, 3, 1, 1).round(), arm), 9, 1, 4)
 
 
-def usable(plan: dict, scenes: guide.Scenes, first: int, count: int) -> list[int]:
-    """The clips of the order from `first` on whose camera is known and whose video does not stand still."""
+RECIPE = ("plan", "first", "clips", "widths", "batch", "frames", "lr", "features", "reach", "recolour", "ema", "warmup", "seed")
+
+
+def recipe(args: argparse.Namespace) -> dict:
+    """All that decides what comes out of a training."""
+    errors = {"turned": TURNED, "moved": MOVED, "spread": SPREAD, "scaled": SCALED, "zero": ZERO}
+    chosen = {k: getattr(args, k) for k in RECIPE} | {"plan": hashlib.sha256(args.plan.read_bytes()).hexdigest(), "widths": list(args.widths)}
+    return chosen | {"size": list(SIZE), "share": SHARE, "errors": errors}
+
+
+def usable(plan: dict, scenes: guide.Scenes, first: int, count: int, without: frozenset[int] = frozenset()) -> list[int]:
+    """The clips of the order from `first` on whose camera is known and whose video does not stand still, `without` these episodes."""
     frozen, out = cl.frozen_clips(plan), []
     for i in range(first, len(plan["start"])):
         if len(out) == count:
             break
-        if scenes.known[int(plan["episode"][i])] is not None and not frozen[i]:
+        if scenes.known[int(plan["episode"][i])] is not None and not frozen[i] and int(plan["episode"][i]) not in without:
             out.append(i)
     return out
 
@@ -399,22 +413,26 @@ def main() -> None:
     net, seen = Painter(args.widths).to(device, memory_format=torch.channels_last), Seen().to(device, memory_format=torch.channels_last)
     mean = {k: v.detach().clone() for k, v in net.state_dict().items()}
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01, fused=device.type == "cuda")
-    step, resume = 0, args.out / "resume.pt"
+    step, resume, settings = 0, args.out / "resume.pt", recipe(args)
     if resume.exists():
         state = torch.load(resume, map_location="cpu", weights_only=False)
+        other = {k: (state["recipe"].get(k), v) for k, v in settings.items() if state["recipe"].get(k) != v}
+        if other:
+            raise SystemExit(f"{resume} was trained with other settings (saved, now): {other}")
         net.load_state_dict(state["net"]), opt.load_state_dict(state["opt"])
         mean, step = {k: v.to(device) for k, v in state["mean"].items()}, state["step"]
     total = len(order) // args.batch
     data = cl.PlannedClips(plan, args.train_root, *SIZE, scenes)
     loader = DataLoader(Subset(data, order[step * args.batch : total * args.batch]), batch_size=args.batch, num_workers=args.workers,
                         pin_memory=device.type == "cuda", drop_last=True, prefetch_factor=4 if args.workers else None)
-    later = usable(plan, scenes, order[-1] + 1, args.check_clips)
+    later = usable(plan, scenes, order[-1] + 1, args.check_clips, frozenset(plan["episode"][order].tolist()))
     check = Check(args.check_root, args.check_cameras, args.check_clips, data, later, device) if args.check_every else None
     log({"parameters_m": round(sum(p.numel() for p in net.parameters()) / 1e6, 2), "from_step": step, "steps": total, "clips": len(order)})
 
     def save() -> None:
-        for name, state in (("resume.pt", {"net": net.state_dict(), "opt": opt.state_dict(), "mean": mean, "step": step}),
-                            ("paint.pt", {"net": {k: v.half().cpu() for k, v in mean.items()}, "widths": net.widths, "step": step, "args": vars(args)})):
+        use = {"net": {k: v.half().cpu() for k, v in mean.items()}, "widths": net.widths, "step": step, "steps": total, "recipe": settings}
+        all_of_it = {"net": net.state_dict(), "opt": opt.state_dict(), "mean": mean, "step": step, "recipe": settings}
+        for name, state in (("resume.pt", all_of_it), ("paint.pt", use)):
             torch.save(state, args.out / f"{name}.tmp")
             (args.out / f"{name}.tmp").replace(args.out / name)
 
@@ -446,7 +464,7 @@ def main() -> None:
             drawn = painted((x[on, :3] + 1) / 2, colour[on], share[on])
             goal = aligned(true[on], drawn.detach(), args.reach) if args.reach else true[on]
             parts = losses(drawn, goal, weight[on], seen)
-            loss = parts["pixels"] + args.features * parts["features"] + 0.002 * share[on].mean()
+            loss = parts["pixels"] + args.features * parts["features"] + SHARE * share[on].mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         size = nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -484,6 +502,8 @@ def main() -> None:
 
 def load(path: Path, device) -> Painter:
     state = torch.load(path, map_location="cpu", weights_only=False)
+    if state["step"] < state["steps"]:
+        raise SystemExit(f"{path} is from the middle of a training: {state['step']} of {state['steps']} steps")
     net = Painter(state["widths"])
     net.load_state_dict({k: v.float() for k, v in state["net"].items()})
     return net.to(device).eval()

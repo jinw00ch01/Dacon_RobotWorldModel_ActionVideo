@@ -13,6 +13,7 @@ can appear.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import time
@@ -103,6 +104,7 @@ def main() -> None:
     better = args.out.parent / "better" if args.repaint and args.drawer else args.out if args.drawer else made
     for folder in (args.out, made, better, drawn):
         folder.mkdir(parents=True, exist_ok=True)
+    net = paint.load(DRAWERS[args.drawer], args.device) if args.drawer else None
     known = json.loads(args.cameras.read_text(encoding="utf-8")) if args.cameras else {}
     setup, start = (None if args.cameras else args.adapter, known, fallback is None, args.eval_root, made, args.device), time.time()
     if args.workers > 1:
@@ -116,7 +118,8 @@ def main() -> None:
     stats = {"adapter": str(args.adapter), "cameras": str(args.cameras) if args.cameras else None, "fallback": str(fallback) if fallback else None,
              "n": len(names), "newer": newer, "turned": [n for n in names if n not in newer and looks_mirrored(counts[n], MIRRORED_AT)],
              "not_trusted": without, "finished": [] if fallback is None else without, "sure_points": look.SURE_POINTS,
-             **({"drawer": str(DRAWERS[args.drawer])} if args.drawer else {}),
+             **({"drawer": str(DRAWERS[args.drawer]), "drawer_sha256": hashlib.sha256(DRAWERS[args.drawer].read_bytes()).hexdigest()}
+                if args.drawer else {}),
              **({"repaint": args.repaint, "model": str(PAINTERS[args.painter][1]), "flags": PAINTERS[args.painter][4]} if args.repaint else {})}
 
     def note() -> None:
@@ -127,8 +130,7 @@ def main() -> None:
     note()  # before the last videos: whoever finds a video of every clip also finds which of them are finished
     for n in stats["finished"]:
         shutil.copyfile(fallback / f"{n}.mp4", drawn / f"{n}.mp4")
-    if args.drawer:
-        net = paint.load(DRAWERS[args.drawer], args.device)
+    if net is not None:
         for n in names:
             if (made / f"{n}.mp4").exists():
                 picture = np.asarray(Image.open(args.eval_root / "images" / f"{n}.png").convert("RGB"))
