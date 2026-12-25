@@ -35,6 +35,7 @@ CHANNELS = 3 + 1 + SHAPES + 2  # colours, inside of the picture, the seven capsu
 APART = 12.0  # degrees by which lift, elbow or wrist flex have to differ to be another pose
 SHOWN = 4  # of the nine points have to be in the picture, or nothing can be learned from an arm
 TALL = finder.H / finder.W / 2  # half the height of the network's picture in picture widths
+JUDGES = {"j1": Path(r"C:\Dacon\WM_Shared\arm\match\judge.pt")}  # networks for the option --judge of the programs that make videos
 
 
 # cameras as (log of the focal length (N,), rotation (N, 3, 3), translation (N, 3))

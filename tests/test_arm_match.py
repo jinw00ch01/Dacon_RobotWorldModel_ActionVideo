@@ -13,7 +13,8 @@ import torch
 import torchvision
 
 from tests.test_arm import REST, camera_above, commands, painted
-from wmgen.arm import body, finder, gen, learn, look, match, match_check
+from wmgen.arm import body, finder, gen, learn, look, match, match_check, rough, stage
+from wmgen.c3 import guide
 from wmgen.video_io import write_mp4
 
 OTHER = REST + torch.tensor([0, 45.0, 40.0, -50.0, 0, 0])
@@ -74,57 +75,131 @@ class SecondLookTest(unittest.TestCase):
         self.assertLess(colourful(out), 0.001)
         self.assertGreater((out == small).all(-1).mean(), 0.6)
 
-    def test_the_judge_chooses(self):
+    def test_both_arms_move_if_the_judge_prefers_the_second(self):
         seer = look.Looker.__new__(look.Looker)
         zero = torch.zeros(6, dtype=torch.float64)
         answer = lambda azimuth, used: {"camera": camera_above(azimuth), "zero": zero, "cost": torch.tensor(1.0), "used": torch.arange(9) < used}
         picture = painted(camera_above(), REST)
-        for scores, used, second in (((0.0, 2.0), 9, True), ((0.0, 0.5), 9, False), ((0.0, 2.0), 4, False), ((3.0, 2.0), 9, False)):
-            answers, shown = [answer(40, 9), answer(80, used)], []
+        for scores, used, both in (((0.0, 0.5), (9, 5), True), ((0.0, 2.0), (9, 4), False), ((0.0, 2.0), (4, 9), False), ((2.0, 2.0), (9, 9), False)):
+            answers, shown = [answer(azimuth, n) for azimuth, n in zip((40, 80), used)], []
             seer.answer = lambda im, q: shown.append(im) or answers[len(shown) - 1]
             seer.judge = lambda im, q, given: list(scores)
-            r = look.record(seer(picture, REST))
-            self.assertEqual((r["second"], r["scores"]), (second, list(scores)))
-            self.assertEqual(r["camera"], look.record(answers[second])["camera"])
+            r, (first, second) = look.record(seer(picture, REST)), map(look.record, answers)
+            self.assertEqual(r, {**first, "scores": list(scores), "second": second if both else None})
+            self.assertEqual([camera.tolist() for camera, _ in look.arms(json.loads(json.dumps(r)))], [first["camera"], second["camera"]][: 1 + both])
             self.assertTrue(shown[0] is picture and shown[1].shape == (240, 320, 3))
         seer.judge = None
         seer.answer = lambda im, q: answer(40, 9)
-        self.assertEqual(sorted(look.record(seer(picture, REST))), ["camera", "cost", "used", "zero"])
+        r = look.record(seer(picture, REST))
+        self.assertEqual((sorted(r), len(look.arms(r))), (["camera", "cost", "used", "zero"], 1))
 
 
-class ConditionsTest(unittest.TestCase):
-    def table(self, fixed: int, broken: int, elsewhere: int = 0) -> dict:
-        """100 frames of the robot beside another arm, 20 of them far; `fixed` of these become right, `broken` others wrong."""
-        rows = [{"robot": "a/right_arm_x", "off first": 300.0 if i < 20 else 8.0, "off second": 300.0 if i >= 20 else 9.0,
-                 "used first": 5, "second": i < fixed or 20 <= i < 20 + broken} for i in range(100)]
-        rows += [{"robot": "b/y", "off first": 8.0, "off second": 200.0, "used first": 9, "second": i < elsewhere} for i in range(500)]
-        rows += [{"robot": "b/y", "off first": 300.0, "off second": 300.0, "used first": 4, "second": False}]  # far, but not trusted
-        rows += [{"robot": "b/y", "off first": float("nan"), "off second": 5.0, "used first": 9, "second": True}]
-        return match_check.read(pd.DataFrame(rows))
+class TwoArmsTest(unittest.TestCase):
+    def test_videos_laid_over_each_other(self):
+        """An arm hides what is behind it, and where one has left a place the other may stand there."""
+        kept, moved, painted_, filled = rough.KEPT, rough.MOVED, rough.PAINTED, rough.FILLED
+        a = torch.tensor([kept, moved, painted_, filled, moved, kept, kept, filled])
+        b = torch.tensor([moved, kept, filled, kept, painted_, filled, kept, filled])
+        videos = [(torch.full((8, 3), k, dtype=torch.uint8), m) for k, m in ((1, a), (2, b))]
+        video, marks = rough.laid(videos)
+        self.assertEqual(video[:, 0].tolist(), [2, 1, 1, 1, 2, 2, 1, 2])
+        self.assertEqual(marks.tolist(), [moved, moved, painted_, filled, painted_, filled, kept, filled])
+        self.assertTrue(rough.laid(videos[:1])[0] is videos[0][0])
+
+    def test_a_model_that_takes_rough_videos_sees_both(self):
+        size, act, picture = (64, 96), commands(), painted(camera_above(), REST)
+        one = lambda azimuth, used=9: {"camera": camera_above(azimuth).tolist(), "zero": [0.0] * 6, "used": used}
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "cameras.json"
+            file.write_text(json.dumps({"both": {**one(40), "second": one(100)}, "first": {**one(40), "second": None}, "second": one(100), "none": one(40, 4)}))
+            seer = guide.Cameras(None, file, "cpu")
+            scenes = guide.together([seer.scene(n, picture, act.numpy(), size) for n in ("both", "first", "second", "none")])
+        given = []
+
+        def encode(videos):
+            given.append(videos)
+            return torch.zeros(len(videos), 48, 5, 4, 6)
+
+        x = guide.numbers(scenes, encode, "cpu")
+        self.assertEqual((float(x[3].abs().max()), len(given[0])), (0, 3))
+        made = [rough.render(s, s["q"], s["camera"]) for s in ({k: v[i] for k, v in scenes.items()} for i in (1, 2))]
+        torch.testing.assert_close(given[0][0], rough.laid(made)[0])
+        differs = (given[0][0] != given[0][1]).any(-1)[1:]
+        self.assertTrue(bool(differs.any()) and bool((given[0][0] == given[0][2]).all(-1)[1:][differs].all()))  # there the second arm moves
+        parts = lambda i: x[i, :, guide.LATENTS : -1].unflatten(-1, (-1, rough.HINTS))[..., : rough.HINTS - 3]
+        torch.testing.assert_close(parts(0), torch.maximum(parts(1), parts(2)))
+
+
+class CheckTest(unittest.TestCase):
+    """wmgen.arm.match_check: do rough videos get better if both arms move where nobody knows which one is commanded?"""
+
+    def windows(self) -> pd.DataFrame:
+        """40 windows from ten episodes of a robot beside another arm and 20 of another robot."""
+        rows = [{"user": "bensprenger", "dataset": "x", "episode_index": i // 4} for i in range(40)] + [{"user": "b", "dataset": "y", "episode_index": i} for i in range(20)]
+        return pd.DataFrame(rows, index=pd.Index([f"arm_{i:06d}" for i in range(60)], name="sample_id"))
+
+    def result(self, gain: float, spread: float = 0.0, others: float = 0.0) -> dict:
+        windows, rng = self.windows(), np.random.default_rng(0)
+        d = pd.Series({n: gain + spread * rng.normal() for n in windows.index[:40:2]} | {n: others for n in windows.index[40:42]})
+        return match_check.read(windows, {"idm_v1": d - 0.01, "idm_v2": d + 0.01})
 
     def test_conditions(self):
-        good = self.table(12, 2)
-        self.assertTrue(good["accepted"])
-        self.assertEqual((good["frames"], good["trusted"], good["fixed"], good["broken"], good["second used"]), (601, [600, 600], 12, 2, 14))
-        self.assertEqual(good["far, two arms"], [0.2, 0.1])
-        self.assertEqual(good["robots"]["b/y"], {"frames": 501, "far now": 0.0, "far then": 0.0, "second used": 0})
-        for case, *names in (((0, 0), "two arms", "right ones"), ((9, 0), "two arms"), ((16, 5), "right ones"), ((20, 0, 2),), ((20, 0, 3), "others")):
-            checks = self.table(*case)["checks"]
-            self.assertEqual([k for k, ok in checks.items() if not ok], names, case)
+        r = self.result(-0.02)
+        self.assertTrue(r["accepted"])
+        self.assertEqual((r["windows"], r["two arms move in"], r["robots"]["b/y"]), (60, 22, {"windows": 20, "two arms move in": 2, "T": 0.0}))
+        two = r["T, robots with another arm"]
+        for name, value in (("mean", -0.01), ("se", 0), ("episodes", 10), ("idm_v1", -0.015), ("idm_v2", -0.005)):
+            self.assertAlmostEqual(two[name], value)
+        for case, *names in (((0.02,), "better"), ((-0.02, 0.2), "better"), ((-0.02, 0, 0.029),), ((-0.02, 0, 0.04), "others")):
+            self.assertEqual([k for k, ok in self.result(*case)["checks"].items() if not ok], names, case)
 
-    def test_how_far_an_answer_is(self):
-        camera, zero = camera_above(), torch.zeros(6, dtype=torch.float64)
-        self.assertLess(match_check.off({"camera": camera, "zero": zero}, REST, REST, camera), 1e-6)
-        shifted = camera + torch.tensor([0, 0, 0, 0, 0.1, 0, 0])  # 10 cm to the side at about 0.8 m
-        self.assertTrue(50 < match_check.off({"camera": shifted, "zero": zero}, REST, REST, camera) < 100)
-        away = camera + torch.tensor([0, 0, 0, 0, 5.0, 0, 0])
-        self.assertTrue(np.isnan(match_check.off({"camera": camera, "zero": zero}, REST, REST, away)))
+    def test_windows_of_one_episode_are_alike(self):
+        x = pd.Series([1.0, 1.0, -1.0, -1.0])
+        self.assertEqual(match_check.mean_and_error(x, pd.Series(list("aabb"))), (0.0, 1.0, 2))
+        mean, se, n = match_check.mean_and_error(x, pd.Series(list("abcd")))
+        self.assertAlmostEqual(se, float(x.std(ddof=1) / 2))
+
+    def test_only_what_changes_is_made_and_scored_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, calls, table = Path(tmp) / "check", [], self.windows()
+
+            def run(program, *a):
+                o = dict(zip(a[::2], a[1::2]))
+                to = Path(o["--out"])
+                if program == "wmscore.build_holdout":
+                    for sub, end in (("images", "png"), ("actions", "npy"), ("gt_videos", "mp4")):
+                        (to / sub).mkdir(parents=True)
+                        for n in table.index:
+                            (to / sub / f"{n}.{end}").touch()
+                    table.to_csv(to / "windows.csv")
+                    return calls.append(program)
+                ids = pd.read_csv(Path(o["--eval-root"] if program == gen.__name__ else o["--holdout"]) / "windows.csv")["sample_id"].tolist()
+                if program == gen.__name__:
+                    known = json.loads(Path(o["--cameras"]).read_text()) if "--cameras" in o else {n: {"used": 9, "second": {"used": 7} if n in table.index[:40:2] else None} for n in ids}
+                    to.mkdir(parents=True)
+                    for name, x in (("cameras", known), ("gen_stats", {})):
+                        (to.parent / f"{name}.json").write_text(json.dumps(x))
+                    return calls.append((program, len(ids), o.get("--judge"), sum(bool(r["second"]) for r in known.values()), o["--device"], o.get("--workers")))
+                better = 0.05 if Path(o["--pred"]).parent.name == "both" else 0
+                pd.DataFrame({"sample_id": ids, "user": "u", "dataset": "d", "dino": 0.1, "r3d": 0.05, "action": 0.5 - better}).to_csv(to.with_suffix(".csv"), index=False)
+                calls.append((program, len(ids), Path(o["--pred"]).parent.name))
+
+            argv = ["match_check", "--finder", "finder.pt", "--judge", "j1", "--out", str(out), "--device", "cpu"]
+            with mock.patch.object(match_check, "run", run), mock.patch.object(stage, "run", run), mock.patch.object(sys, "argv", argv):
+                for _ in range(2):  # the second start only reads what is there
+                    match_check.main()
+            self.assertEqual(calls, ["wmscore.build_holdout", (gen.__name__, 60, "j1", 20, "cpu", "1"), (gen.__name__, 20, None, 0, "cpu", "1"),
+                                     *[("wmscore.score", 20, "first")] * 2, *[("wmscore.score", 20, "both")] * 2])
+            r = json.loads((out / "check.json").read_text())
+            self.assertTrue(r["accepted"])
+            self.assertAlmostEqual(r["T, robots with another arm"]["mean"], -0.4 * 0.05 / 2)
+            self.assertEqual(sorted(p.stem for p in (out / "changed" / "gt_videos").iterdir()), list(table.index[:40:2]))
 
 
 class GeneratorTest(unittest.TestCase):
     def test_clips_with_the_same_arm_keep_the_videos_of_an_earlier_run(self):
-        """Four clips: of `other` the judge takes another arm, `lost` has a camera only with it, and `none` has none at all."""
-        clips = ["lost", "none", "other", "same"]
+        """Three clips: of `other` two arms move by what the judge says, and `none` has no camera."""
+        clips = ["none", "other", "same"]
 
         class Seer:
             def __init__(self, path, device, views=None, judge=None):
@@ -132,10 +207,9 @@ class GeneratorTest(unittest.TestCase):
 
             def __call__(self, picture, q):
                 clip = clips[int(picture[0, 0, 0]) // 50]
-                second = self.judge is not None and clip in ("lost", "other")
-                r = {"camera": camera_above(70 if second else 40), "zero": torch.zeros(6), "cost": torch.tensor(1.0),
-                     "used": torch.ones(9) * (clip in ("same", "other") or second)}
-                return r if self.judge is None else {**r, "scores": [0.0, 3.0 * second], "second": second}
+                r = {"camera": camera_above(40), "zero": torch.zeros(6), "cost": torch.tensor(1.0), "used": torch.ones(9) * (clip != "none")}
+                second = {**r, "camera": camera_above(70)} if clip == "other" else None
+                return r if self.judge is None else {**r, "scores": [0.0, 1.0 if second else -1.0], "second": second}
 
         with tempfile.TemporaryDirectory() as tmp:
             data, drawn = Path(tmp), []
@@ -166,11 +240,11 @@ class GeneratorTest(unittest.TestCase):
                 return json.loads((raw / "gen_stats.json").read_text()), {n: (raw / "videos" / f"{n}.mp4").read_bytes() for n in clips}
 
             stats, first = make("first")
-            self.assertEqual((stats["finished"], drawn, "second" in stats), (["lost", "none"], [["other", "same"]], False))
+            self.assertEqual((stats["finished"], drawn, "second" in stats), (["none"], [["other", "same"]], False))
             stats, then = make("second", "--judge", "j1", "--like", "r0_n1")
-            self.assertEqual((stats["second"], stats["kept"], stats["finished"]), (["lost", "other"], ["same"], ["none"]))
-            self.assertEqual(drawn[1:], [["lost", "other"]])
-            self.assertEqual((then["same"], then["lost"], then["other"]), (b"first same", b"second lost", b"second other"))
+            self.assertEqual((stats["second"], stats["kept"], stats["finished"]), (["other"], ["same"], ["none"]))
+            self.assertEqual(drawn[1:], [["other"]])
+            self.assertEqual((then["same"], then["other"]), (b"first same", b"second other"))
             self.assertEqual(then["none"], first["none"])
             with mock.patch.object(gen.look, "SURE_POINTS", 4), self.assertRaises(SystemExit):  # made in another way
                 make("third", "--judge", "j1", "--like", "r0_n1")
@@ -205,15 +279,6 @@ class TrainingTest(unittest.TestCase):
             self.assertTrue(np.isfinite(scores).all())
             state = torch.load(data / "judge.pt", weights_only=False)
             self.assertEqual((state["step"], state["steps"]), (2, 2))
-            net = finder.Finder("resnet18", pretrained=False)
-            torch.save({"backbone": "resnet18", "net": net.state_dict()}, data / "finder.pt")
-            argv = ["match_check", "--finder", str(data / "finder.pt"), "--judge", str(data / "judge.pt"), "--frames", str(data / "frames"), "--fits", str(data / "fits.json"),
-                    "--windows", str(data / "windows.csv"), "--out", str(data / "check"), "--workers", "1", "--device", "cpu", "--most", "2"]
-            with mock.patch.object(sys, "argv", argv):
-                match_check.main()
-            table = pd.read_csv(data / "check" / "frames.csv")
-            self.assertEqual((len(table), set(table["robot"]), table["episode"].isna().any()), (2, {"c/z"}, False))
-            self.assertEqual(json.loads((data / "check" / "check.json").read_text(encoding="utf-8"))["frames"], 2)
             torch.save({**state, "step": 1}, data / "judge.pt")
             with self.assertRaises(SystemExit):
                 match.Judge(data / "judge.pt", "cpu")

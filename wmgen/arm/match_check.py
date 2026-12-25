@@ -1,105 +1,107 @@
-"""Does a second look with the network of wmgen.arm.match put the camera on the right one of two arms? (docs/STATUS.md 48 (퍼))
+"""Do rough videos get better if both arms of a picture move where nobody knows which one is commanded? (docs/STATUS.md 48 (노))
 
-Stored frames of the holdout robots, whose cameras are known, without the episodes of the windows that serve the gates. For every frame
-the first answer of wmgen.arm.look, the one without the first arm, the judge's scores, and which of the two is used. An answer is far if
-it is trusted (look.SURE_POINTS) and its points lie more than FAR pixels (of a picture 640 wide) from where the known camera sees them,
-in the median. Nobody uses an answer that is not trusted, so it does no harm.
+Windows of the holdout robots that no other test has shown (tools/data_index/make_arm_windows.py). wmgen.arm.gen makes their rough videos
+with the judge of wmgen.arm.match, which says when a second arm moves too. The clips in which one does get a video without it as well;
+all others look the same both ways. Both kinds are scored against the true videos like those of a gate (wmgen.arm.stage).
+The rule is accepted if T, the mean over both IDMs, is lower over the robots beside which another arm is to be seen, for SURE, and
+not higher than by MORE over the others. Finished steps are skipped.
 
-python -m wmgen.arm.match_check --finder <finder.pt> --judge <judge.pt> --frames C:/Dacon/WM_Shared/arm/holdout --out <folder>
+python -m wmgen.arm.match_check --finder C:/Dacon/WM_Shared/arm/finder2/finder.pt --judge j1 --out C:/Dacon/WM_Shared/arm/match/both \
+    --device cpu      # beside a training that has the GPU
 """
 from __future__ import annotations
 
 import argparse
 import json
-import time
-from multiprocessing import get_context
+import os
+import shutil
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import torch
+from scipy.stats import t as student
 
-from wmgen.arm import body, fit, learn, look, match
-from wmgen.arm.finder import H, W
+from wmgen.arm.match import JUDGES
+from wmgen.arm.stage import GENERATOR, score, tables
+from wmgen.c2_run import IDMS, run
+from wmscore.data import REPO
 
-FAR = 100.0
-TWO = "right_arm"  # the robot beside which another arm stands
-HALF, TIMES, MORE = 0.5, 4, 0.005  # what is left of its far answers, right ones for each wrong one, how many more elsewhere
-
-
-def off(r: dict[str, torch.Tensor], q: torch.Tensor, true: torch.Tensor, camera: torch.Tensor) -> float:
-    """How far the points of an answer lie beside those that the known camera sees: median of the ones in the picture, in pixels."""
-    want, depth = body.project(camera, body.marks(true))
-    on = (want[:, 0].abs() < 0.5) & (want[:, 1].abs() < H / W / 2) & (depth > 0.05)
-    found, _ = body.project(r["camera"], body.marks(q + r["zero"]))
-    return float((found - want)[on].norm(dim=-1).median()) * 640 if on.any() else float("nan")
+WINDOWS = REPO / "configs" / "splits" / "holdout_v1_arm_windows.csv"
+BESIDE = "bensprenger/"  # the uploader whose four robots have another arm beside them
+SURE = 0.95  # one-sided; the development windows promise a mean of 2 to 2.5 standard errors
+MORE = 0.003  # of T
 
 
-def frames_of(args: argparse.Namespace) -> tuple[learn.Frames, list[str]]:
-    table = match.without(json.loads(args.fits.read_text(encoding="utf-8")), args.windows)
-    keys = sorted(k for k, v in table.items() if v["episodes"] and v["split"] == "holdout")
-    return learn.Frames([args.frames], table, keys, args.most), keys
+def only(windows: Path, names: list[str], out: Path) -> Path:
+    """The folder of windows with these clips alone."""
+    for sub, end in (("images", "png"), ("actions", "npy"), ("gt_videos", "mp4")):
+        (out / sub).mkdir(parents=True, exist_ok=True)
+        for n in names:
+            shutil.copyfile(windows / sub / f"{n}.{end}", out / sub / f"{n}.{end}")
+    table = pd.read_csv(windows / "windows.csv")
+    table[table["sample_id"].isin(names)].to_csv(out / "windows.csv", index=False)
+    return out
 
 
-def begin(args: argparse.Namespace) -> None:
-    global seer, frames, names
-    torch.set_num_threads(2)
-    frames, keys = frames_of(args)
-    names = {int(i): k for k, by in zip(keys, frames.by) for i in by}
-    seer = look.Looker(args.finder, args.device, judge=args.judge)
+def mean_and_error(x: pd.Series, episodes: pd.Series) -> tuple[float, float, int]:
+    """The mean, its standard error if windows of one episode are alike, and the number of episodes."""
+    sums = (x - x.mean()).groupby(episodes).sum()
+    n = len(sums)
+    return float(x.mean()), float(np.sqrt((sums**2).sum() * n / (n - 1)) / len(x)), n
 
 
-def one(i: int) -> dict:
-    picture, _ = frames.read(i)
-    q, true, camera = (t[i].double() for t in (frames.q, frames.true, frames.camera))
-    first, second, scores, other = seer.both(picture, q)
-    row = {"frame": i, "robot": names[i], "episode": int(frames.episode[i]), "second": bool(other)}
-    for name, r, score in (("first", first, scores[0]), ("second", second, scores[1])):
-        row |= {f"off {name}": off(r, q, true, camera), f"used {name}": int(r["used"].sum()), f"cost {name}": float(r["cost"]), f"score {name}": score}
-    return row
-
-
-def read(rows: pd.DataFrame) -> dict:
-    """The registered conditions; frames in which no point of the arm is to be seen do not count."""
-    r = rows[rows["off first"].notna()]
-    now = (r["off first"] > FAR) & (r["used first"] >= look.SURE_POINTS)
-    then = pd.Series(np.where(r["second"], r["off second"] > FAR, now), r.index)
-    two = r["robot"].str.contains(TWO)
-    out = {"frames": len(r), "second used": int(r["second"].sum()), "trusted": [int((r["used first"] >= look.SURE_POINTS).sum()), int(((r["used first"] >= look.SURE_POINTS) | r["second"]).sum())],
-           "fixed": int((now & ~then).sum()), "broken": int((~now & then).sum()),
-           "far, two arms": [float(now[two].mean()), float(then[two].mean())], "far, others": [float(now[~two].mean()), float(then[~two].mean())],
-           "robots": {k: {"frames": len(g), "far now": round(float(now[g.index].mean()), 3), "far then": round(float(then[g.index].mean()), 3),
-                          "second used": int(g["second"].sum())} for k, g in r.groupby("robot")}}
-    checks = {"two arms": out["far, two arms"][1] <= HALF * out["far, two arms"][0], "right ones": out["fixed"] >= max(TIMES * out["broken"], 1),
-              "others": out["far, others"][1] <= out["far, others"][0] + MORE}
+def read(windows: pd.DataFrame, gains: dict[str, pd.Series]) -> dict:
+    """The registered conditions. windows: user, dataset and episode_index by sample_id; gains: for each IDM the difference of T, both
+    arms minus the first alone, of the clips in which two move."""
+    robot = windows["user"] + "/" + windows["dataset"]
+    by = {m: g.reindex(windows.index).fillna(0.0) for m, g in gains.items()}  # the videos of the other clips are the same
+    changed = pd.Series(windows.index.isin(next(iter(gains.values())).index), windows.index)
+    d, two = sum(by.values()) / len(by), robot.str.startswith(BESIDE)
+    mean, se, episodes = mean_and_error(d[two], robot[two] + " " + windows["episode_index"][two].astype(str))
+    upper = mean + float(student.ppf(SURE, episodes - 1)) * se
+    out = {"windows": len(windows), "two arms move in": int(changed.sum()),
+           "T, robots with another arm": {"mean": mean, "se": se, "episodes": episodes, "upper": upper, **{m: float(x[two].mean()) for m, x in by.items()}},
+           "T, others": float(d[~two].mean()),
+           "robots": {k: {"windows": len(g), "two arms move in": int(changed[g.index].sum()), "T": round(float(g.mean()), 5)} for k, g in d.groupby(robot)}}
+    checks = {"better": upper < 0, "others": out["T, others"] <= MORE}
     return {**out, "checks": checks, "accepted": all(checks.values())}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--finder", type=Path, required=True)
-    ap.add_argument("--judge", type=Path, required=True)
-    ap.add_argument("--frames", type=Path, required=True, help="folder of wmgen.arm.frames --holdout")
-    ap.add_argument("--fits", type=Path, default=fit.TABLE)
-    ap.add_argument("--windows", type=Path, default=Path(r"C:\Dacon\WM_Shared\holdout_v1\windows.csv"))
-    ap.add_argument("--most", type=int, default=100, help="frames of a robot")
+    ap.add_argument("--judge", choices=JUDGES, required=True)
+    ap.add_argument("--windows", type=Path, default=WINDOWS)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
-    start, n = time.time(), len(frames_of(args)[0].jpg)
-    if args.workers > 1:
-        with get_context("spawn").Pool(args.workers, begin, (args,)) as pool:
-            rows = list(pool.imap_unordered(one, range(n), chunksize=4))
-    else:
-        begin(args)
-        rows = [one(i) for i in range(n)]
-    args.out.mkdir(parents=True, exist_ok=True)
-    table = pd.DataFrame(rows).sort_values("frame")
-    table.to_csv(args.out / "frames.csv", index=False)
-    result = {"finder": str(args.finder), "judge": str(args.judge), "minutes": round((time.time() - start) / 60, 1), **read(table)}
-    (args.out / "check.json").write_text(json.dumps(result, indent=1, ensure_ascii=False), encoding="utf-8")
-    print(json.dumps(result, indent=1, ensure_ascii=False), flush=True)
+    clips, both, first = (args.out / n for n in ("clips", "both", "first"))
+    where = ("--device", args.device)
+    if args.device == "cpu":
+        os.environ.setdefault("OMP_NUM_THREADS", "3")  # for the programs that it starts: a training beside it needs the other cores
+    if not (clips / "windows.csv").exists():  # written last
+        run("wmscore.build_holdout", "--windows", str(args.windows), "--prefix", "arm", "--out", str(clips))
+
+    def make(root: Path, out: Path, *more: str) -> None:
+        if not (out / "gen_stats.json").exists():  # written last
+            run(GENERATOR, "--adapter", str(args.finder), "--eval-root", str(root), "--out", str(out / "videos"), "--fallback", "none", *more, *where,
+                *(["--workers", "1"] if args.device == "cpu" else []))
+
+    make(clips, both, "--judge", args.judge)
+    found = json.loads((both / "cameras.json").read_text(encoding="utf-8"))
+    changed = [n for n, r in found.items() if r["second"]]
+    some = only(clips, changed, args.out / "changed")
+    first.mkdir(exist_ok=True)
+    (first / "known.json").write_text(json.dumps({n: {**found[n], "second": None} for n in changed}, indent=0), encoding="utf-8")
+    make(some, first, "--cameras", str(first / "known.json"))
+    for folder in (first, both):
+        score(folder / "videos", some, folder / "scores", *where)
+    a, b = tables(first / "scores"), tables(both / "scores")
+    windows = pd.read_csv(clips / "windows.csv").set_index("sample_id")
+    result = read(windows, {m: b[m]["T"] - a[m]["T"] for m in IDMS})
+    pd.concat({(way, m): t for way, scores in (("first", a), ("both", b)) for m, t in scores.items()}, axis=1).to_csv(args.out / "scores.csv")
+    (args.out / "check.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
+    print(json.dumps(result, indent=1), flush=True)
 
 
 if __name__ == "__main__":

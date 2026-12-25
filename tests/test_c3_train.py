@@ -165,7 +165,7 @@ class TrainAndGenerateTest(unittest.TestCase):
         asked = []
 
         class Looker:
-            def __init__(self, path, device):
+            def __init__(self, path, device, judge=None):
                 self.path = path
 
             def __call__(self, picture, q):
@@ -199,6 +199,32 @@ class TrainAndGenerateTest(unittest.TestCase):
             gen.main()
         same = [(self.root / "b" / "videos" / f"sample_{i}.mp4").read_bytes() == (self.root / "c" / "videos" / f"sample_{i}.mp4").read_bytes() for i in range(3)]
         self.assertEqual(same, [True, False, False])  # without a camera the numbers stay
+
+        # a judge lets a second arm move in the rough video of the second clip
+        class Pair:
+            def __init__(self, path, device, judge=None):
+                self.judge, self.asked = judge, 0
+
+            def __call__(self, picture, q):
+                self.asked += 1
+                r = {"camera": torch.tensor(camera), "zero": torch.zeros(6), "cost": torch.tensor(1.0), "used": torch.ones(9)}
+                other = {**r, "camera": r["camera"] + torch.tensor([0, 0, 0, 0, 0.3, 0, 0])} if self.asked == 2 else None
+                return r if self.judge is None else {**r, "scores": [0.0, 1.0 if other else -1.0], "second": other}
+
+        (self.root / "judge.pt").write_text("a network")
+        argv[argv.index("--cameras") : argv.index("--rough-only") + 1] = ["--finder", str(self.root / "judge.pt")]
+        for folder, more in (("one", ()), ("two", ("--judge", "j1"))):
+            argv[argv.index("--out") + 1] = str(self.root / folder / "videos")
+            with mock.patch.object(sys, "argv", [*argv, *more]), mock.patch.object(guide.look, "Looker", Pair), \
+                    mock.patch.object(gen, "JUDGES", {"j1": self.root / "judge.pt"}):
+                gen.main()
+        same = [(self.root / "one" / "videos" / f"sample_{i}.mp4").read_bytes() == (self.root / "two" / "videos" / f"sample_{i}.mp4").read_bytes() for i in range(3)]
+        self.assertEqual(same, [True, False, True])
+        stats = json.loads((self.root / "two" / "gen_stats.json").read_text())
+        self.assertEqual((stats["second"], stats["judge_sha256"]), (["sample_1"], hashlib.sha256(b"a network").hexdigest()))
+        argv[argv.index("--finder") : argv.index("--finder") + 2] = ["--cameras", str(self.root / "given.json"), "--rough-only"]
+        with self.assertRaisesRegex(SystemExit, "cameras that are known"), mock.patch.object(sys, "argv", [*argv, "--judge", "j1"]):
+            gen.main()
 
         # the arm of the rough videos drawn by a small network first, which moves with the run
         on, (drawn, drive, moved) = ["--rough", "--drawer"], (self.root / d for d in ("drawn", "drive", "moved"))
