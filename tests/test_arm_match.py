@@ -208,11 +208,11 @@ class CheckTest(unittest.TestCase):
             self.assertEqual(sorted(p.stem for p in (out / "changed" / "gt_videos").iterdir()), list(table.index[:40:2]))
 
             # a model with rough videos as an input: only these clips, and it uses the rule only if its own videos are not worse
-            for worse, uses in ((0.0, True), (0.1, False)):
+            for worse, uses, alone in ((0.0, True, []), (0.1, False, ["--rough-only"])):
                 flags = []
 
                 def gen_anchor(generator, adapter, root, to, more):
-                    flags.append((generator, root.name, more[more.index("--guidance") + 1], more[-2:]))
+                    flags.append((generator, root.name, more[more.index("--guidance"):]))
                     return to / "raw" / "videos", to / "videos"
 
                 def score(videos, root, dst):
@@ -222,11 +222,11 @@ class CheckTest(unittest.TestCase):
                         pd.DataFrame({"sample_id": ids, "user": "u", "dataset": "d", "dino": 0.1, "r3d": 0.05, "action": 0.4 + both * worse}).to_csv(dst.with_name(f"scores_{m}.csv"), index=False)
 
                 with mock.patch.object(match_check, "gen_anchor", gen_anchor), mock.patch.object(match_check, "score", score), \
-                        mock.patch.object(sys, "argv", [*argv, "--model", f"runs/r{worse}/adapter_0064000.pt"]):
+                        mock.patch.object(sys, "argv", [*argv, "--model", f"runs/r{worse}/adapter_0064000.pt", *alone]):
                     match_check.main()
-                self.assertEqual(flags, [("wmgen.c3.gen", "changed", "0", ["--guidance", "0"]), ("wmgen.c3.gen", "changed", "0", ["--judge", "j1"])])
+                self.assertEqual(flags, [("wmgen.c3.gen", "changed", ["--guidance", "0", *alone, *judge]) for judge in ([], ["--judge", "j1"])])
                 r = json.loads((out / f"r{worse}_adapter_0064000" / "check.json").read_text())
-                self.assertEqual((r["windows"], r["uses it"]), (20, uses))
+                self.assertEqual((r["windows"], r["uses it"], r["rough_only"]), (20, uses, bool(alone)))
                 self.assertAlmostEqual(r["both - first"]["mean"], 0.4 * worse)
 
 
