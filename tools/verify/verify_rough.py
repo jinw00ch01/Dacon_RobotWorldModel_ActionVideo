@@ -25,6 +25,7 @@ import numpy as np, pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 from tools.verify import verify_stage as vs
+from tools.verify.verify_stage import arms_of, better_anchor
 
 ARM = os.path.join(vs.SH, "arm")
 FINDER, SECOND, LOOK, AGAIN = os.path.join(ARM, "finder", "finder.pt"), os.path.join(ARM, "finder2", "finder.pt"), os.path.join(ARM, "look"), os.path.join(ARM, "look2")
@@ -234,12 +235,6 @@ def may_run_drawn(way, drawn):
     return [] if chosen == way else [f"the gate is run for {way}, `draw` has chosen {chosen}"]
 
 
-def better_anchor(scores):
-    """raw only if its T is lower by more than the margin with both IDMs"""
-    gain = {m: float(scores["raw", m]["T"].mean() - scores["t20", m]["T"].mean()) for m in vs.IDMS}
-    return ("raw" if all(g < -vs.RULE["ANCHOR_MARGIN"] for g in gain.values()) else "t20"), gain
-
-
 def commands(root, clip, way="?"):
     """The clip's commands in the way of counting that the geometry needs (docs/STATUS.md 29, 31 and 40), and the way they are written in.
     way: take them for this one (newer, turned or None)."""
@@ -258,10 +253,6 @@ def height(camera):
     from scipy.spatial.transform import Rotation
 
     return -float(Rotation.from_rotvec(camera[1:4]).inv().apply(camera[4:7])[2])
-
-
-def arms_of(folder):
-    return {"t20": os.path.join(folder, "anchor_t20", "videos"), "raw": os.path.join(folder, "raw", "videos")}
 
 
 def sha256(path):
@@ -700,6 +691,14 @@ def rival(folder, what):
     scores = vs.score(f"{NAME}_{what}_full", vs.FULL, arms_of(os.path.join(folder, "full")))  # does nothing if its gate was checked
     anchor, _ = better_anchor(scores)
     return {m: scores[anchor, m] for m in vs.IDMS}, readings(f"{NAME}_{what}_full_{anchor}")
+
+
+def beside(found, name):
+    """For the hand-over of a model that takes rough videos as an input, no part of its rule: its 192 windows, and the 128 of them that have not
+    chosen its guidance, against those of submission 5 and of R0n. found: {idm: table}; name: of its readings."""
+    who, read, shown, every = windows(), readings(name), set(clips(vs.SUB64)), clips(vs.FULL)
+    return {other: {n: compare(found, base, read, usual, ids, who) for n, ids in (("192", every), ("128", [i for i in every if i not in shown]))}
+            for other, (base, usual) in (("submission 5", reference()), ("R0n", rival(R0N, FIRST)))}
 
 
 def differs(name, ours, lead, at=vs.SAME_SCORE):

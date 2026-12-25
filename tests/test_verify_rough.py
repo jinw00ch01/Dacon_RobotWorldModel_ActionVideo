@@ -815,6 +815,7 @@ class InputTest(unittest.TestCase):
 
     def test_cameras(self):
         self.assertIn("without_camera", self.problems(without_camera=[])[0])
+        self.assertIn("judge", self.problems(judge=str(vr.JUDGE))[0])  # nobody has registered that another network may have a say
         for i in self.ids[4:6]:  # two of 40 may differ from run to run
             self.cameras[i]["camera"][4] += 0.05
         self.assertEqual(self.problems(), [])
