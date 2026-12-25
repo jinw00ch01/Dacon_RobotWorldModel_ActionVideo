@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 
 from wmgen.arm.gen import FALLBACKS
-from wmgen.c2_gate import per_window
+from wmgen.c2_gate import bootstrap_ci, cluster_ci, per_window
 from wmgen.c2_run import IDMS, run
 from wmgen.c3.stage import movement
 from wmgen.v4_gate import baseline_full
@@ -58,15 +58,23 @@ def score(videos: Path, windows: Path, dst: Path) -> None:
 
 
 def differences(found: dict[str, pd.DataFrame], known: dict[str, pd.DataFrame], moved: pd.Series, usual: pd.Series, ids: list[str]) -> dict:
-    """Rough videos minus the reference over these windows: mean and standard error. T is the mean over both IDMs."""
+    """Rough videos minus the reference over these windows: mean, standard error, and 95% intervals from drawing windows and from
+    drawing uploaders, whose windows are alike. T is the mean over both IDMs."""
     d = {m: found[m].loc[ids] - known[m].loc[ids, found[m].columns] for m in IDMS}
     values = {"T": sum(x["T"] for x in d.values()) / len(d), "visual": d["idm_v2"]["visual"], **{f"action_{m}": x["action"] for m, x in d.items()}}
-    return {"windows": len(ids), **{k: {"mean": float(x.mean()), "se": float(x.std(ddof=1) / np.sqrt(len(x)))} for k, x in values.items()},
-            "movement": float(moved[ids].mean() / usual[ids].mean())}
+    users = pd.read_csv(FULL / "windows.csv").set_index("sample_id")["user"].loc[ids].to_numpy(str)
+    return {"windows": len(ids), "uploaders": len(set(users)), "movement": float(moved[ids].mean() / usual[ids].mean()),
+            **{k: {"mean": float(x.mean()), "se": float(x.std(ddof=1) / np.sqrt(len(x))), "ci95": bootstrap_ci(x.to_numpy()),
+                   "uploaders_ci95": cluster_ci(x.to_numpy(), users)} for k, x in values.items()}}
 
 
 def surely_lower(x: dict) -> bool:
     return x["mean"] + 2 * x["se"] < 0
+
+
+def lower_everywhere(x: dict) -> bool:
+    """Both 95% intervals lie below 0: it does not hang on a few windows or on one uploader."""
+    return surely_lower(x) and x["ci95"][1] < 0 and x["uploaders_ci95"][1] < 0
 
 
 def tables(scores: Path) -> dict[str, pd.DataFrame]:
@@ -102,7 +110,7 @@ def look(args: argparse.Namespace) -> dict:
 
 def repaint(args: argparse.Namespace) -> dict:
     """Each noise level against the rough videos of `look` as they are, all with anchor t20. The best level is worth it only if T is
-    lower by more than MIN_BETTER and the arm still moves."""
+    lower by more than MIN_BETTER and the arm still moves. as_candidate: the condition of `look` for the videos of that level."""
     plain, ids, out = tables(args.out / "full_v5"), windows_of(SUB64), {}
     moves = {None: movement(args.out / "full_v5_idm_v2.idm_pred.npz")}
     cameras = args.out / "full" / "raw" / "cameras.json"
@@ -112,10 +120,12 @@ def repaint(args: argparse.Namespace) -> dict:
         score(anchored, SUB64, folder / "scores")
         moves[s] = movement(folder / "scores_idm_v2.idm_pred.npz")
         out[s] = differences(tables(folder / "scores"), plain, moves[s], moves[None], ids)
-    usual = movement(FALLBACKS[FULL.name].parent / "reference_idm_v2.idm_pred.npz")[ids].mean()
+    usual = movement(FALLBACKS[FULL.name].parent / "reference_idm_v2.idm_pred.npz")
     best = min(LEVELS, key=lambda s: out[s]["T"]["mean"])
-    worth = out[best]["T"]["mean"] < -MIN_BETTER and moves[best][ids].mean() >= MIN_MOVEMENT * usual
-    return {"levels": out, "level": best if worth else None}
+    against = differences(tables(args.out / f"level{best}" / "scores"), {m: baseline_full(m) for m in IDMS}, moves[best], usual, ids)
+    worth = out[best]["T"]["mean"] < -MIN_BETTER and against["movement"] >= MIN_MOVEMENT
+    return {"levels": out, "level": best if worth else None, "reference": against,
+            "as_candidate": worth and against["T"]["mean"] <= -MIN_GAIN and surely_lower(against["T"])}
 
 
 def gate(args: argparse.Namespace) -> dict:
@@ -125,7 +135,8 @@ def gate(args: argparse.Namespace) -> dict:
     claim(args.out, settings)
     seen = set(windows_of(SUB64))
     d = measure(args.finder, FULL, args.out, [i for i in windows_of(FULL) if i not in seen], flags)
-    return {**d, "flags": flags, "PASS": bool(d["T"]["mean"] <= -MIN_GAIN and surely_lower(d["T"]) and d["visual"]["mean"] <= 0 and d["movement"] >= MIN_MOVEMENT)}
+    passed = d["T"]["mean"] <= -MIN_GAIN and lower_everywhere(d["T"]) and d["visual"]["mean"] <= 0 and d["movement"] >= MIN_MOVEMENT
+    return {**d, "flags": flags, "PASS": bool(passed)}
 
 
 def main() -> None:

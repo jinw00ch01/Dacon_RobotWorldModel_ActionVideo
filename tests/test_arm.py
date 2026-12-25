@@ -357,7 +357,7 @@ class FinderTest(unittest.TestCase):
                 last = frames.decoded(data / "made" / "videos" / "one.mp4", [0, 15])[15]
                 self.assertEqual((last.shape, bool(last.std() < 1)), ((240, 320, 3), plain))
                 stats = json.loads((data / "made" / "gen_stats.json").read_text())
-                self.assertEqual((stats["not_trusted"], stats["n"]), (["one"] if plain else [], 1))
+                self.assertEqual((stats["not_trusted"], stats["finished"], stats["n"]), (["one"] if plain else [],) * 2 + (1,))
                 again, calls = data / f"again{used}", []
                 argv[argv.index("--out") + 1] = str(again / "videos")
                 with mock.patch.object(sys, "argv", [*argv, "--repaint", "0.75"]), mock.patch.object(gen, "run", lambda *a: calls.append(a)):

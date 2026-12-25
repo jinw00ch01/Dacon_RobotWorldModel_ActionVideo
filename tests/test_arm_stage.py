@@ -13,13 +13,15 @@ from wmgen.arm import stage
 
 IDS = [f"w{i:02d}" for i in range(24)]
 SHOWN = IDS[:8]  # the windows of `look`
+USER = {i: f"u{k % 4}" for k, i in enumerate(IDS)}
 
 
 class ArmStageTest(unittest.TestCase):
     def run_stage(self, what: str, gain: float, spread: float = 0.01, movement: float = 1.0, levels: tuple = (0, 0, 0),
-                  more: tuple = ()) -> tuple[dict, list[str]]:
+                  more: tuple = (), carried_by: tuple = ()) -> tuple[dict, list[str]]:
         """gain: how much lower the action error of the rough videos is in the windows that decide, in the others it is higher.
-        levels: the same for the three noise levels of `repaint`, on top of it."""
+        levels: the same for the three noise levels of `repaint`, on top of it. carried_by: uploaders u0 to u3 who alone have the gain,
+        so much larger that the mean is the same."""
         calls, rng = [], np.random.default_rng(0)
         decides = IDS[8:] if what == "gate" else SHOWN
         again = {f"level{s}": g for s, g in zip(stage.LEVELS, levels)}
@@ -29,7 +31,7 @@ class ArmStageTest(unittest.TestCase):
                 (d / name / "images").mkdir(parents=True)
                 for i in ids:
                     (d / name / "images" / f"{i}.png").touch()
-                pd.DataFrame({"sample_id": ids}).to_csv(d / name / "windows.csv", index=False)
+                pd.DataFrame({"sample_id": ids, "user": [USER[i] for i in ids]}).to_csv(d / name / "windows.csv", index=False)
             for folder, ids in (("kept", IDS), ("routed", IDS[3:5])):
                 (d / folder).mkdir()
                 for i in ids:
@@ -38,8 +40,10 @@ class ArmStageTest(unittest.TestCase):
             finder.touch()
 
             def table(ids, better):
-                return pd.DataFrame({"sample_id": ids, "user": "u", "dino": 0.2, "r3d": 0.05,
-                                     "action": [0.5 - (better if i in decides else -0.2 * bool(better)) + spread * rng.normal() * bool(better) for i in ids]})
+                share = {i: 1.0 if not carried_by else 4 / len(carried_by) * (USER[i] in carried_by) for i in ids}
+                return pd.DataFrame({"sample_id": ids, "user": [USER[i] for i in ids], "dino": 0.2, "r3d": 0.05,
+                                     "action": [0.5 - (better * share[i] if i in decides else -0.2 * bool(better)) + spread * rng.normal() * bool(better)
+                                                for i in ids]})
 
             def run(module, *args):
                 calls.append(module)
@@ -51,8 +55,12 @@ class ArmStageTest(unittest.TestCase):
                     out.mkdir(parents=True)
                     ids = [p.stem for p in (Path(opts["--eval-root"]) / "images").glob("*.png")]
                     for i in ids:
-                        (out / f"{i}.mp4").touch()
-                    (out.parent / "gen_stats.json").write_text(json.dumps({"not_trusted": [IDS[1], IDS[9]]}))
+                        (out / f"{i}.mp4").write_text(module)
+                    if module == stage.GENERATOR:
+                        finished = [i for i in (IDS[1], IDS[9]) if i in ids]
+                        for i in finished:
+                            (out / f"{i}.mp4").write_text("final")
+                        (out.parent / "gen_stats.json").write_text(json.dumps({"not_trusted": finished, "finished": finished}))
                 elif module == "wmscore.score":
                     dst, ref = Path(opts["--out"]), "reference" in Path(opts["--out"]).name
                     ids = IDS if Path(opts["--holdout"]).name == "full" else SHOWN
@@ -78,6 +86,8 @@ class ArmStageTest(unittest.TestCase):
                 first = list(calls)
                 stage.main()
             self.assertEqual([p.read_text() for p in sorted((d / "arm" / "reference" / "videos").glob("*.mp4"))][2:6], ["kept", "routed", "routed", "kept"])
+            for folder in d.glob("out/**/anchor_t20/videos"):  # the final video of a clip without a camera gets no second anchor
+                self.assertEqual([p.read_text() for p in sorted(folder.glob("*.mp4"))][:3], ["wmgen.apply_anchor", "final", "wmgen.apply_anchor"])
             result = json.loads((d / "out" / f"{what}.json").read_text())
         self.assertEqual(calls[len(first) :], ["wmgen.v5_run"] if what == "gate" and result["PASS"] else [])  # a second start only reads what is there
         if what != "repaint":
@@ -95,10 +105,13 @@ class ArmStageTest(unittest.TestCase):
 
     def test_repaint(self):
         r, calls = self.run_stage("repaint", 0.10, levels=(-0.05, 0.05, 0.02))
-        self.assertEqual((r["level"], len(calls)), (0.75, 3 * 4))
+        self.assertEqual((r["level"], r["as_candidate"], len(calls)), (0.75, True, 3 * 4))
         self.assertAlmostEqual(r["levels"]["0.75"]["T"]["mean"], -0.02, delta=0.006)
+        self.assertAlmostEqual(r["reference"]["T"]["mean"], -0.06, delta=0.006)
         for change in ({"levels": (0, 0.005, 0.005)}, {"levels": (0, 0.05, 0), "movement": 0.8}):  # little, less movement
-            self.assertIsNone(self.run_stage("repaint", 0.10, spread=0.001, **change)[0]["level"], change)
+            r, _ = self.run_stage("repaint", 0.10, spread=0.001, **change)
+            self.assertEqual((r["level"], r["as_candidate"]), (None, False), change)
+        self.assertEqual(self.run_stage("repaint", -0.03, levels=(0, 0.04, 0))[0]["as_candidate"], False)  # better than bad rough videos
 
     def test_gate(self):
         r, calls = self.run_stage("gate", 0.10)
@@ -107,6 +120,13 @@ class ArmStageTest(unittest.TestCase):
         for change in ({"gain": 0.02}, {"gain": 0.10, "spread": 1.0}, {"gain": 0.10, "movement": 0.8}):  # little, not sure, less movement
             r, calls = self.run_stage("gate", **change)
             self.assertEqual((r["PASS"], calls[-1]), (False, "wmscore.score"), change)
+
+    def test_a_gain_from_one_uploader_does_not_pass(self):
+        r, _ = self.run_stage("gate", 0.10, carried_by=("u0",))
+        self.assertEqual((r["PASS"], r["uploaders"], stage.surely_lower(r["T"])), (False, 4, True))
+        self.assertLess(r["T"]["ci95"][1], 0)
+        self.assertGreaterEqual(r["T"]["uploaders_ci95"][1], -1e-3)
+        self.assertTrue(self.run_stage("gate", 0.10, carried_by=("u0", "u1", "u2"))[0]["PASS"])
 
 
 if __name__ == "__main__":
