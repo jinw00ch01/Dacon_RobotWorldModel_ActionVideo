@@ -19,7 +19,7 @@ from wmgen.arm import body, finder
 TABLE = Path(__file__).resolve().parents[2] / "configs" / "arm_cameras.npz"
 MIN_SHARE = 0.6  # of an episode's points have to agree with its camera
 PIXELS, SPREAD = 15, 0.8  # error of the points in a picture 640 pixels wide: median, and the logarithm's standard deviation
-WRONG = 0.15  # of the clips have a camera that belongs to something else than the arm:
+WRONG = 0.1  # of the clips have a camera that belongs to something else than the arm:
 TURNED, MOVED, SCALED = 40, 120, 0.3  # turned about the arm's middle by so many degrees, moved by pixels, farther or nearer (logarithm)
 
 
