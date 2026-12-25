@@ -8,14 +8,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import cv2
 import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
 
+from tests.test_arm import REST, camera_above, painted
 from tools.verify import verify_rough as vr
 from tools.verify import verify_stage as vs
-from wmgen.arm import rough, stage
+from wmgen.arm import finder, learn, rough, stage
 from wmgen.c3.pose import measured
 from wmgen.video_io import write_mp4
 
@@ -159,6 +161,29 @@ class RulesTest(unittest.TestCase):
             self.assertEqual((["--" + source], flags), ([folder], others))
         self.assertEqual(set(vr.PAINTERS), set(stage.PAINTERS))
 
+    def test_which_finder(self):
+        near, others, large, right = dict.fromkeys(vr.TWO_ARMS, 39.0), {"a": 10.0, "b": 20.0}, *vr.TWO_ARMS
+        first = {"median": {large: 300.0, right: 18.0, **others}, "far": {large: 0.68, right: 0.34}, "told": [0.9, 0.1]}
+
+        def judge(told=(0.8, 0.7), far=(0.33, 0.16), **median):
+            return vr.judge_finder(first, {"median": {**near, **others, **median}, "far": dict(zip(vr.TWO_ARMS, far)), "told": list(told)})["taken"]
+
+        self.assertTrue(judge())
+        self.assertTrue(judge(a=12.0))  # a fifth worse for one robot of two is 9.5% in the geometric mean
+        self.assertFalse(judge(a=12.0, b=21.0))
+        self.assertFalse(judge(**{right: 40.0}))
+        self.assertFalse(judge(far=(0.34, 0.16)))
+        self.assertFalse(judge(far=(0.1, 0.2)))
+        self.assertFalse(judge(told=(0.9, 0.1)))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(vs, "SCORES", d), mock.patch.object(vr, "SECOND", str(Path(d) / "finder.pt")):
+            self.assertEqual(vr.the_finder(), vr.FINDER)
+            Path(vr.SECOND).write_text("x")
+            with self.assertRaises(FileNotFoundError):  # nobody has measured it yet
+                vr.the_finder()
+            for taken, used in ((True, vr.SECOND), (False, vr.FINDER)):
+                (Path(d) / "rough_finder.json").write_text(json.dumps({"verdict": {"taken": taken}}))
+                self.assertEqual(vr.the_finder(), used)
+
     @mock.patch.object(vr, "DRAWS", 20000)
     def test_windows_of_one_robot_are_not_independent(self):
         rng = np.random.default_rng(2)
@@ -220,7 +245,7 @@ class FlowTest(unittest.TestCase):
         argv = ["verify_rough.py", what, *(["--gate", str(out), "--submission", str(d / "sub")] if what == "gate" else []),
                 *(["--painter", *way.replace(" ", " --level ").split()] if way else []), "--sure-points", "6"]
         with mock.patch.multiple(vs, SCORES=str(d), score=score, baselines=lambda: bases, check_eval=lambda sub, anchor, how: (how(sub), {})), \
-                mock.patch.multiple(vr, LOOK=str(d / "look"), AGAIN=str(d / "look2"), check_set=lambda *a, **k: [], check_finder=lambda p: [], check_reference=lambda: [], windows=lambda: WHO,
+                mock.patch.multiple(vr, LOOK=str(d / "look"), AGAIN=str(d / "look2"), SECOND=str(d / "no.pt"), check_set=lambda *a, **k: [], check_finder=lambda p: [], check_reference=lambda: [], windows=lambda: WHO,
                                     clips=lambda root: some.get(root, IDS[:64]), reference=lambda: (base, usual), readings=lambda *names: usual,
                                     camera_errors=lambda *a: errors), \
                 mock.patch.dict(vr.FALLBACK, {vs.EVAL: str(d / "kept")}), mock.patch.dict(vr.RULE), mock.patch("time.sleep"), \
@@ -400,6 +425,29 @@ class InputTest(unittest.TestCase):
         self.assertEqual(self.problems(), [])
         self.cameras[self.ids[0]]["camera"] = [-0.1, 0.5, 0.0, 0.0, -0.1, 0.0, 0.9]
         self.assertIn("1 cameras look through the desk", self.problems()[0])
+
+
+class FinderTest(unittest.TestCase):
+    def test_errors_in_pixels(self):
+        """A network without training on painted frames: our errors are those of wmgen.arm.learn, and the episode of a window that has
+        to stay unseen is left out."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d, camera, rng = Path(tmp), camera_above(), np.random.default_rng(0)
+            q = REST[None] + torch.from_numpy(rng.normal(size=(8, 6)) * 8)
+            jpg = [cv2.imencode(".jpg", cv2.resize(painted(camera, x, 240, 320), (320, 240))[:, :, ::-1])[1] for x in q]
+            (d / "holdout").mkdir()
+            np.savez(d / "holdout" / "c__z.npz", jpg=np.concatenate(jpg), size=[len(j) for j in jpg], q=q.float().numpy(), episode=[0] * 5 + [1] * 3, mask=np.zeros((8, 9600), np.uint8))
+            table = {"c/z": {"split": "holdout", "episodes": [0, 1], "camera": camera.tolist(), "zero": [0.0] * 6}}
+            torch.manual_seed(0)
+            net = finder.Finder("resnet18", pretrained=False).eval()
+            torch.save({"net": net.state_dict(), "backbone": "resnet18", "step": 3}, d / "finder.pt")
+            pd.DataFrame({"sample_id": ["hold_000001", "hold_000002"], "user": "c", "dataset": "z", "episode_index": [0, 1]}).to_csv(d / "windows.csv", index=False)
+            with mock.patch.multiple(vr, ARM=str(d), fits=lambda: table, clips=lambda root: ["hold_000001"]), mock.patch.object(vs, "FULL", str(d)):
+                ours = vr.seen_points(d / "finder.pt")
+            theirs = np.nanmedian(learn.errors(net, learn.Frames([d / "holdout"], table, ["c/z"]), torch.device("cpu"))[:5], 1)
+            self.assertEqual(ours["step"], 3)
+            self.assertAlmostEqual(ours["median"]["c/z"], float(np.median(theirs)), delta=0.06)
+            self.assertAlmostEqual(ours["far"]["c/z"], float((theirs > 100).mean()), delta=0.001)
 
 
 if __name__ == "__main__":
