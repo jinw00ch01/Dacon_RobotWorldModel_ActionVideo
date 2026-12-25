@@ -11,8 +11,8 @@ CPU job, since the gates end at night.
   python -m wm_ops job start --kind cpu --timeout 216000 --name verify-v5u-24k -- <py> tools/verify/verify_stage.py \
       --gate C:/Dacon/WM_Shared/v5_gates_24k --submission C:/Dacon/WM_Shared/submissions/sub8 --run v5u --step 24000
 Another backbone (STATUS 26), judged by one checkpoint: --adapter <file> instead of --run and --step, --net-blowups, the
-registered settings that differ from v5's, such as --expect "size=[256, 320]" adapter_clips=64000, and --sweep <folder> to
-repeat the choice of the guidance.
+registered settings that differ from v5's, such as --expect "size=[256, 320]" adapter_clips=64000, --trained fix_wrist=true for
+what its training was registered with, and --sweep <folder> to repeat the choice of the guidance.
 Writes C:/Dacon/WM_Shared/verify_scores/<gate folder, "/" as "_">.json after each part; exits non-zero on any problem.
 """
 import argparse, glob, hashlib, json, os, subprocess, sys, time
@@ -140,6 +140,11 @@ def trained_with(adapter):
     return torch.load(adapter, map_location="cpu", weights_only=False, mmap=True)["args"]
 
 
+def settings(pairs):
+    """KEY=JSON options -> {key: value}"""
+    return {k: json.loads(v) for k, v in (x.split("=", 1) for x in pairs)}
+
+
 def read_json(*path):
     with open(os.path.join(*path), encoding="utf-8") as f:
         return json.load(f)
@@ -156,14 +161,15 @@ def written_newer(root, clip):
 
 
 def expected_notes(root, mode, trained, converts, last=None):
-    """How the commands of every clip have to be read (docs/STATUS.md 6, 29, 31 and 40, written here from the text), in the words
+    """How the commands of every clip have to be read (docs/STATUS.md 6, 29, 31, 40 and 41, written here from the text), in the words
     of gen_stats.json. trained: the settings of the model's training. converts: does the pipeline rewrite commands that are
     written the newer way? last: only the last clips, all that a resumed run records."""
     from wmgen.mirrored import looks_mirrored, turn_round
 
     stats = read_json(REPO, "open", "data", "train", "so100_action_statistics.json")
     fixed, can_hide = trained.get("fix_mirrored"), trained.get("pose_dropout", 0) > 0
-    env = read_json(REPO, "configs", "offset_envelope_turned.json" if fixed else "offset_envelope.json")
+    ranges = "_wrist" if trained.get("fix_wrist") else "_turned" if fixed else ""  # of the joint readings that the model has learned from
+    env = read_json(REPO, "configs", f"offset_envelope{ranges}.json")
     low, high = np.array(env["lo"]) - env["delta"], np.array(env["hi"]) + env["delta"]
     routed, newer, turned, hidden = {}, [], [], []
     for f in sorted(os.listdir(os.path.join(root, "actions")))[-last if last else None:]:
@@ -256,10 +262,11 @@ def main():
     ap.add_argument("--sweep", help="folder of the sub64 videos (g0 to g3) that chose the guidance")
     ap.add_argument("--net-blowups", action="store_true", help="registered for this candidate, as in wmgen.v5_gate")
     ap.add_argument("--expect", nargs="*", default=[], metavar="KEY=JSON", help=f"registered settings other than {SETTINGS}")
+    ap.add_argument("--trained", nargs="*", default=[], metavar="KEY=JSON", help="with --adapter: registered settings of its training")
     args = ap.parse_args()
     sys.path.insert(0, REPO)
     tag = os.path.relpath(args.gate, SH).replace(os.sep, "_")
-    want = {**SETTINGS, **{k: json.loads(v) for k, v in (x.split("=", 1) for x in args.expect)}}
+    want = {**SETTINGS, **settings(args.expect)}
     if args.adapter:
         model, sources = args.adapter, []
     else:
@@ -287,6 +294,8 @@ def main():
     if sources:
         report["problems"] += check_soup(model, sources)
     trained = trained_with(model) if args.adapter else None
+    report["problems"] += [f"trained with {k} {(trained or {}).get(k)}, registered {v}" for k, v in settings(args.trained).items()
+                           if (trained or {}).get(k) != v]
     pose = trained is not None and trained.get("action_input", "joints") != "joints"
     rule = {**RULE, "net_blowups": args.net_blowups}
     report["problems"] += [f"the gate used {k} {lead['thresholds'].get(k)}, registered {v}" for k, v in rule.items()
