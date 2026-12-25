@@ -8,7 +8,8 @@ from tools.targets import (BASELINE, FIRST_PLACE, FLOOR, HOLDOUT, REGISTERED, SU
 class TargetsTest(unittest.TestCase):
     def test_combined_score_matches_the_recorded_submissions(self):
         recorded = {(0.3021, 0.3341): 0.3245, (0.2816, 0.2604): 0.2668, (0.2273, 0.2258): 0.2262,
-                    (0.2474, 0.2303): 0.2354, (0.2263, 0.2141): 0.2178, (0.2463, 0.2341): 0.2378, BASELINE: 0.2028}
+                    (0.2474, 0.2303): 0.2354, (0.2263, 0.2141): 0.2178, (0.2463, 0.2341): 0.2378, BASELINE: 0.2028,
+                    (0.19501, 0.19170): 0.1927}
         for scores, c in recorded.items():
             self.assertAlmostEqual(combined(*scores), c, delta=1e-4)
 
@@ -19,6 +20,8 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual((some_clips["win_at"], some_clips["loss_at"]), (0.2109, 0.2247))
         converted = read_board(*BASELINE, 62, SUBMISSION_5)  # STATUS 31, and how it was read
         self.assertEqual((converted["win_at"], converted["loss_at"], converted["verdict"]), (0.2083, 0.2272, "win"))
+        redrawn = read_board(0.19501, 0.19170, 212, band=0.0231)  # STATUS 48 (R0n), read in 49
+        self.assertEqual((redrawn["win_at"], redrawn["loss_at"], redrawn["verdict"]), (0.1797, 0.2259, "tie"))
 
     def test_candidates_registered_against_submission_5_keep_their_limits(self):
         """STATUS 25 (v5), 26 (n1) and 39 (n12): seeing the score of another candidate does not move them."""
