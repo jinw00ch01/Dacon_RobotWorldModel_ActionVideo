@@ -39,7 +39,7 @@ class Frames:
     pictures and masks of what differs from the empty scene."""
 
     def __init__(self, folders: list[Path], table: dict, keys: list[str], most: int | None = None):
-        self.keys, self.jpg, bits, q, true, camera, self.by = keys, [], [], [], [], [], []
+        self.keys, self.jpg, bits, q, true, camera, episode, self.by = keys, [], [], [], [], [], [], []
         for key in keys:
             z, row, n = fit.stored(folders, key), table[key], len(self.jpg)
             on = np.flatnonzero(np.isin(z["episode"], row["episodes"]))
@@ -48,11 +48,12 @@ class Frames:
             jpg = pictures(z)
             self.jpg += [jpg[i].copy() for i in on]
             bits.append(z["mask"][on])
+            episode.append(z["episode"][on])
             q.append(z["q"][on])
             true.append(z["q"][on] + np.array(row["zero"], np.float32))
             camera.append(np.repeat(np.array(row["camera"], np.float32)[None], len(on), 0))
             self.by.append(np.arange(n, len(self.jpg)))
-        self.bits = np.concatenate(bits)
+        self.bits, self.episode = np.concatenate(bits), np.concatenate(episode)
         self.q, self.true, self.camera = (torch.from_numpy(np.concatenate(x)).float() for x in (q, true, camera))
 
     def read(self, i: int) -> tuple[np.ndarray, np.ndarray]:
