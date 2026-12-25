@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from tests.test_v5_gate import scores
-from tools.verify import verify_stage as vs
+from tools.verify import verify_rough, verify_stage as vs
 from wmgen import v5_gate
 from wmgen.c3 import stage
 from wmgen.mirrored import turn_round
@@ -253,6 +253,94 @@ class ScoreTest(unittest.TestCase):
                 os.utime(old / "a.mp4", (later, later))
                 vs.score("x", "holdout", {"old": str(old), "new": str(new)})
                 self.assertEqual(asked[1:], [["old"]])
+
+
+class WholeCheckTest(unittest.TestCase):
+    """main() with the options of R1 and made-up scores, beside a gate that makes one more set whenever the check waits."""
+
+    TRAINED = {"fix_mirrored": True, "fix_wrist": True, "skip_frozen": True, "seed": 0, "rough": True, "rough_dropout": 0.1, "rough_only": 0.5,
+               "rough_lr": 0.0001, "rough_start": 0.1}
+    FLAGS = "--guidance 2 --steps 30 --seed 0 --abs-mode auto"
+    T, MOVED = {"g0": 0.26, "g1": 0.25, "g2": 0.24, "g3": 0.24, "t20": 0.19, "raw": 0.18}, {"g0": 0.2, "g1": 0.25, "g2": 0.3, "g3": 0.4, "true": 0.3}
+
+    STEPS = ("g0", "g1", "g2", "g3", "choice", "full", "shift", "rel", "newer", "verdict")  # as the gate writes them
+
+    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True):
+        """-> exit code, report, what was scored, the guidances and ways of reading that the sets were compared with"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root, asked, compared, steps = Path(tmp), [], [], iter(self.STEPS)
+            gate, sweep, run, sub = (root / n for n in ("c3_gates/r1", "c3_gates/r1_guidance", "runs/r1", "sub"))
+            for folder in (gate, sweep, run, sub):
+                folder.mkdir(parents=True)
+            (run / "finder.pt").write_text(finder)
+            (root / "finder.pt").write_text("accepted")
+            (sub / "submission_x.csv").write_text("x")
+            write = lambda folder, name, x: (folder.mkdir(parents=True, exist_ok=True), (folder / name).write_text(json.dumps(x)))
+            write(gate, "run_args.json", {"soup": str(run / "a.pt"), "gen_flags": flags, "generator": "wmgen.c3.gen", "true_angles": True})
+            same = {m: {"dT": 0.0} for m in vs.IDMS}
+
+            def works(_):
+                step = next(steps)
+                if step == "choice":
+                    write(sweep, "choice.json", {"T": {g[1]: t for g, t in self.T.items() if g[0] == "g"}, "moved": {g[1]: v for g, v in self.MOVED.items() if g != "true"},
+                                                 "true": self.MOVED["true"], "margin": 0.004, "guidance": 2})
+                elif step == "verdict":
+                    write(gate, "verdict.json", {"thresholds": {**vs.RULE, "net_blowups": True, "true_angles": True}, "anchor_choice": {"anchor": "none"},
+                                                 "G1": {"pass": passed, **same}, "G2": {"pass": True, **same}, "PASS": passed})
+                else:
+                    folder = (sweep if step[0] == "g" else gate) / step
+                    write(folder / "raw", "gen_stats.json", {"rough_only": not numbers})
+                    write(folder / "anchor_t20", "anchor.json", {})
+
+            def score(prefix, holdout, arms):
+                asked.append((prefix, sorted(arms)))
+                for a in set(arms) & set(self.MOVED):
+                    x = np.zeros((16, 6))
+                    x[1:] = self.MOVED[a] * 16 / 15
+                    np.savez(root / f"{prefix}_{a}_idm_v2_cpu.pred.npz", a=x)
+                n = 192 if holdout == vs.FULL else 64
+                return {(a, m): scores(n).set_index("sample_id").drop(columns="user").assign(T=self.T.get(a, 0), visual=0.1) for a in arms for m in vs.IDMS}
+
+            base = {p: {m: scores(n).set_index("sample_id").drop(columns="user").assign(T=0.2, visual=0.1) for m in vs.IDMS} for p, n in (("full", 192), ("shift", 64), ("rel", 64))}
+            settings = lambda folder, model, want, *_: compared.append((want["guidance"], want["abs_mode"], want["adapter_clips"])) or []
+            command = ["verify_stage.py", "--gate", str(gate), "--submission", str(sub), "--adapter", str(run / "a.pt"), "--sweep", str(sweep), "--net-blowups",
+                       "--expect", "size=[256, 320]", "shift=5.0", "adapter_clips=64000", "--trained", *(f"{k}={json.dumps(v)}" for k, v in self.TRAINED.items())]
+            trained = {**self.TRAINED, "action_input": "pose:bridge_orig_lerobot:scaled:-90"}
+            with mock.patch.multiple(vs, SH=tmp, SCORES=tmp, score=score, baselines=lambda: base, trained_with=lambda _: trained, check_settings=settings,
+                                     check_eval=lambda sub, anchor, how_made: (how_made(sub), {"anchor": anchor})), \
+                    mock.patch.multiple(verify_rough, the_finder=lambda: str(root / "finder.pt"), beside=lambda found, name: {"name": name}), \
+                    mock.patch.object(vs.time, "sleep", lambda s: works(s) if s == 60 else None), mock.patch.object(vs.sys, "argv", command), \
+                    mock.patch("builtins.print"):
+                code = vs.main()
+            return code, vs.read_json(root / "c3_gates_r1.json"), asked, compared
+
+    def test_a_candidate_that_passes(self):
+        code, report, asked, compared = self.check()
+        self.assertEqual((code, report["state"], report["problems"]), (0, "done", []))
+        ahead = [("c3_gates_r1_sweep", ["g0", "true"]), *(("c3_gates_r1_sweep", [f"g{g}"]) for g in (1, 2, 3)),
+                 ("c3_gates_r1_full", ["raw", "t20"]), *((f"c3_gates_r1_{p}", ["raw"]) for p in ("shift", "rel", "newer"))]  # the scores of `full` say raw
+        self.assertEqual(asked[:8], ahead)  # each as soon as it was there
+        both = lambda calls: {(prefix, a) for prefix, arms in calls for a in arms}
+        self.assertEqual(both(asked[8:]), both(ahead))  # and the check itself asks for nothing else
+        self.assertEqual(compared, [*((g, "auto", 64000) for g in range(4)), *((2, mode, 64000) for mode in ("auto", "keep", "rel", "auto", "auto"))])
+        self.assertEqual((report["guidance"]["guidance"], report["eval"], report["beside"]), (2, {"anchor": "none"}, {"name": "c3_gates_r1_full_raw"}))
+
+    def test_a_gate_that_is_over_before_all_is_scored(self):
+        with mock.patch.object(vs, "score_ahead", lambda *_: [vs.time.sleep(60) for _ in self.STEPS]):  # as if the check began now
+            code, report, asked, _ = self.check()
+        self.assertEqual((code, report["problems"], asked[0]), (0, [], ("c3_gates_r1_sweep", ["g0", "g1", "g2", "g3", "true"])))
+
+    def test_a_gate_that_fails(self):
+        with mock.patch.dict(self.T, {"raw": 0.21, "t20": 0.21}):
+            code, report, *_ = self.check(passed=False)
+        self.assertEqual((report["problems"], "eval" in report), (["anchor: ours t20, lead none"], False))
+        self.assertIn("no submission", report["state"])
+
+    def test_a_generator_that_ran_in_another_way(self):
+        for change, n in (({"flags": self.FLAGS + " --finder other.pt"}, 1), ({"flags": self.FLAGS.replace("2", "3")}, 1), ({"finder": "another"}, 1),
+                          ({"numbers": False}, 1), ({"numbers": False, "flags": self.FLAGS + " --rough-only"}, 0)):
+            code, report, *_ = self.check(**change)
+            self.assertEqual((code, len(report["problems"])), (min(n, 1), n), (change, report["problems"]))
 
 
 class SoupTest(unittest.TestCase):
