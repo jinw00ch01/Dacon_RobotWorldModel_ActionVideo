@@ -25,6 +25,7 @@ R0n 은 이렇게 만든다. 첫 그림과 명령에서 카메라를 찾고, 첫
 | 단계 | 명령 | 산출물 | 걸린 시간 |
 |---|---|---|---|
 | 팔이 서로 다른 자리에 있는 프레임 모으기 | `python -m wmgen.arm.frames --out C:/Dacon/WM_Shared/arm/episodes --part 0/2` (와 `1/2`) | `arm/episodes` (2.5GB) | CPU 31분 |
+| 홀드아웃 로봇의 같은 프레임 (오차를 적는 데만) | `python -m wmgen.arm.frames --holdout --out C:/Dacon/WM_Shared/arm/holdout` | `arm/holdout`. 없으면 `wmgen.arm.learn` 이 멈춘다 | CPU 몇 분 |
 | 학습 로봇의 카메라 맞추기 | `python -m wmgen.arm.fit cameras --out C:/Dacon/WM_Shared/arm/fits --part 0/2` (와 `1/2`), 이어서 `python -m wmgen.arm.fit table --fits C:/Dacon/WM_Shared/arm/fits --frames C:/Dacon/WM_Shared/arm/episodes C:/Dacon/WM_Shared/arm/holdout` | `configs/arm_fits.json` (저장소에 있음) | CPU, 로봇마다 약 1분 |
 | 점을 찾는 신경망, 첫 번째 | `python -m wmgen.arm.learn --frames C:/Dacon/WM_Shared/arm/episodes C:/Dacon/WM_Shared/arm/holdout --out C:/Dacon/WM_Shared/arm/finder/finder.pt` (8,000걸음, 시드 0, 커밋 `f6d4d48`) | `arm/finder/finder.pt` | GPU 55분 |
 | 점을 찾는 신경망, 두 번째 | `python -m wmgen.arm.learn --frames C:/Dacon/WM_Shared/arm/episodes C:/Dacon/WM_Shared/arm/holdout --start C:/Dacon/WM_Shared/arm/finder/finder.pt --out C:/Dacon/WM_Shared/arm/finder2/finder.pt --steps 4000 --lr 1e-4` (커밋 `4b2c098`) | `arm/finder2/finder.pt`, sha256 `f11acf7f95b5cbcddabd2c22b29b522034d73a06eea1ded7f8f97046bcdef413` | GPU 25분 |
@@ -49,7 +50,7 @@ python -m wmgen.arm.gen --adapter C:/Dacon/WM_Shared/arm/finder2/finder.pt --eva
 python -m wmgen.apply_anchor --pred C:/Dacon/WM_Shared/submissions/arm_r0_n1/raw/videos --eval-root open/data/eval --out C:/Dacon/WM_Shared/submissions/arm_r0_n1/anchor_t20/videos --threshold 20
 ```
 
-- 216클립에 거친 영상이 약 2분, 다시 그리기가 약 27분이다 (클립마다 7.5초, 30걸음, guidance 0, 시드 0). 추론의 한도는 1시간이다.
+- 216클립에 거친 영상이 약 3분, 다시 그리기가 약 26분이다 (클립마다 7.5초, 30걸음, guidance 0, 시드 0). 추론의 한도는 1시간이다.
 - 카메라를 믿을 수 없는 클립은 `submissions/sub5_newer` 의 영상을 쓰도록 되어 있다. 평가 216클립에는 그런 클립이 없었다. 그래서 `sub5_newer` 를 만든 모델(Cosmos-Predict2.5-2B)은 R0n 의 결과에 들어가지 않는다. 그 폴더가 없으면 `--fallback none` 을 준다.
 - 명령을 세는 방식이 새 LeRobot 인 클립은 `wmgen/conventions.py` 가 그 클립의 명령만 보고 알아내 바꾼다. 평가 입력에서 처음 알게 된 일이라 추론에만 있고 학습에는 들어가지 않는다 (STATUS 38, 40).
 
