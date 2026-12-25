@@ -16,7 +16,7 @@ R0n 은 이렇게 만든다. 첫 그림과 명령에서 카메라를 찾고, 첫
 |---|---|---|
 | `nvidia/Cosmos3-Nano` (커밋 `2cb71cf6eccc2a8146b1fe1de958835cdb6266d1`) | 영상을 그리는 모델과 그 VAE | OpenMDW 1.1 |
 | `timm/convnext_tiny.fb_in22k_ft_in1k` | 첫 그림에서 팔의 점을 찾는 신경망의 시작 | Apache 2.0 |
-| torchvision ResNet-18 (`IMAGENET1K_V1`) | 후보 P1 의 손실에만. R0n 에는 쓰지 않는다 | torchvision 저장소는 BSD 3-Clause. 가중치의 조건은 따로 적혀 있지 않아 P1 을 내기 전에 확인한다 |
+| torchvision ResNet-18 (`IMAGENET1K_V1`) | 후보 P1 의 손실과 신경망 J1 의 시작 (STATUS 48 커, 퍼). R0n 에는 쓰지 않는다 | torchvision 저장소는 BSD 3-Clause. 가중치의 조건은 따로 적혀 있지 않아 P1 이나 J1 을 쓴 후보를 내기 전에 확인한다 |
 
 제출킷과 그 안의 신경망(DINOv2-S/14, R3D-18, `action_extractor.ckpt`)은 배우거나 그리거나 고르는 데 쓰지 않는다. 4단계의 CSV 를 만들 때 `.venv-kit` 에서만 돌린다.
 
