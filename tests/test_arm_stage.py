@@ -17,14 +17,14 @@ USER = {i: f"u{k % 4}" for k, i in enumerate(IDS)}
 
 
 class ArmStageTest(unittest.TestCase):
-    def run_stage(self, what: str, gain: float, spread: float = 0.01, movement: float = 1.0, levels: tuple = (0, 0, 0),
+    def run_stage(self, what: str, gain: float, spread: float = 0.01, movement: float = 1.0, levels: tuple = (0, 0, 0, 0, 0, 0),
                   more: tuple = (), carried_by: tuple = ()) -> tuple[dict, list[str]]:
         """gain: how much lower the action error of the rough videos is in the windows that decide, in the others it is higher.
-        levels: the same for the three noise levels of `repaint`, on top of it. carried_by: uploaders u0 to u3 who alone have the gain,
-        so much larger that the mean is the same."""
+        levels: the same for the two models and three noise levels of `repaint`, on top of it. carried_by: uploaders u0 to u3 who alone
+        have the gain, so much larger that the mean is the same."""
         calls, rng = [], np.random.default_rng(0)
         decides = IDS[8:] if what == "gate" else SHOWN
-        again = {f"level{s}": g for s, g in zip(stage.LEVELS, levels)}
+        again = {f"{painter}_{s}": g for (painter, s), g in zip(((p, s) for p in stage.PAINTERS for s in stage.LEVELS), levels)}
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             for name, ids in (("full", IDS), ("sub64", SHOWN)):
@@ -49,7 +49,7 @@ class ArmStageTest(unittest.TestCase):
                 calls.append(module)
                 opts = dict(zip(args[::2], args[1::2]))
                 if module in (stage.GENERATOR, "wmgen.v5_run"):
-                    levels_made.append("--repaint 0.75" in " ".join(args))
+                    levels_made.append("--repaint 0.75 --painter n1" in " ".join(args))
                 if module in (stage.GENERATOR, "wmgen.apply_anchor"):
                     out = Path(opts["--out"])
                     out.mkdir(parents=True)
@@ -79,7 +79,7 @@ class ArmStageTest(unittest.TestCase):
                        "FALLBACKS": {"full": d / "arm" / "reference" / "videos"}}
             with mock.patch.multiple(stage, **changes), mock.patch("wmgen.v5_run.run", run), mock.patch.object(sys, "argv", argv):
                 if what == "repaint":  # works on what `look` has made
-                    with mock.patch.object(sys, "argv", ["stage", "look", *argv[2:]]):
+                    with mock.patch.object(sys, "argv", ["stage", "look", *argv[2:6]]):
                         stage.main()
                     calls.clear()
                 stage.main()
@@ -104,19 +104,21 @@ class ArmStageTest(unittest.TestCase):
         self.assertEqual((r["as_input"], r["as_candidate"]), (False, False))  # less than 0.015
 
     def test_repaint(self):
-        r, calls = self.run_stage("repaint", 0.10, levels=(-0.05, 0.05, 0.02))
-        self.assertEqual((r["level"], r["as_candidate"], len(calls)), (0.75, True, 3 * 4))
-        self.assertAlmostEqual(r["levels"]["0.75"]["T"]["mean"], -0.02, delta=0.006)
+        r, calls = self.run_stage("repaint", 0.10, levels=(-0.05, 0.03, 0.02, 0, 0.05, 0))
+        self.assertEqual((r["chosen"], r["as_candidate"], len(calls)), ("n1 0.75", True, 6 * 4))
+        self.assertAlmostEqual(r["ways"]["n1 0.75"]["T"]["mean"], -0.02, delta=0.006)
         self.assertAlmostEqual(r["reference"]["T"]["mean"], -0.06, delta=0.006)
-        for change in ({"levels": (0, 0.005, 0.005)}, {"levels": (0, 0.05, 0), "movement": 0.8}):  # little, less movement
+        for change in ({"levels": (0, 0.005, 0.005, 0, 0, 0)}, {"levels": (0, 0.05, 0, 0, 0, 0), "movement": 0.8}):  # little, less movement
             r, _ = self.run_stage("repaint", 0.10, spread=0.001, **change)
-            self.assertEqual((r["level"], r["as_candidate"]), (None, False), change)
-        self.assertEqual(self.run_stage("repaint", -0.03, levels=(0, 0.04, 0))[0]["as_candidate"], False)  # better than bad rough videos
+            self.assertEqual((r["best"][:4], r["chosen"], r["as_candidate"]), ("sub5", None, False), change)
+        self.assertEqual(self.run_stage("repaint", -0.03, levels=(0, 0.04, 0, 0, 0, 0))[0]["as_candidate"], False)  # better than bad rough videos
+        r, calls = self.run_stage("repaint", 0.10, levels=(0, 0.05, 0, 0, 0.09, 0), more=("--painters", "sub5"))
+        self.assertEqual((r["chosen"], len(calls)), ("sub5 0.75", 3 * 4))
 
     def test_gate(self):
         r, calls = self.run_stage("gate", 0.10)
         self.assertEqual((r["PASS"], r["without_camera"], calls[-1]), (True, ["w09"], "wmgen.v5_run"))
-        self.assertTrue(self.run_stage("gate", 0.10, more=("--level", "0.75"))[0]["PASS"])
+        self.assertTrue(self.run_stage("gate", 0.10, more=("--level", "0.75", "--painter", "n1"))[0]["PASS"])
         for change in ({"gain": 0.02}, {"gain": 0.10, "spread": 1.0}, {"gain": 0.10, "movement": 0.8}):  # little, not sure, less movement
             r, calls = self.run_stage("gate", **change)
             self.assertEqual((r["PASS"], calls[-1]), (False, "wmscore.score"), change)

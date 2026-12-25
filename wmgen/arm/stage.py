@@ -1,15 +1,16 @@
 """One job for each of the two tests of rough videos (docs/STATUS.md 48), both against submission 5's videos of the same windows.
 
 look: the 64 windows of holdout_v1_sub64. Do rough videos follow the commands well enough to be given to the video model?
-repaint: the same windows, with submission 5's model drawing the rough videos of `look` again from several noise levels.
-gate: the 192 windows. The 128 that `look` has not shown decide whether rough videos by themselves (or drawn again from noise level
-      --level) are a candidate. If so, wmgen.v5_run follows with its own gate and, on PASS, the eval videos and the submission kit CSV.
+repaint: the same windows, with video models drawing the rough videos of `look` again from several noise levels.
+gate: the 192 windows. The 128 that `look` has not shown decide whether rough videos by themselves (or drawn again by --painter from
+      noise level --level) are a candidate. If so, wmgen.v5_run follows with its own gate and, on PASS, the eval videos and the
+      submission kit CSV.
 A clip whose camera is not trusted keeps the video of wmgen.arm.gen's fallback. Resumable: finished steps are skipped.
 
 python -m wmgen.arm.stage look --finder C:/Dacon/WM_Shared/arm/finder/finder.pt --out C:/Dacon/WM_Shared/arm/look
 python -m wmgen.arm.stage repaint --finder C:/Dacon/WM_Shared/arm/finder/finder.pt --out C:/Dacon/WM_Shared/arm/look
 python -m wmgen.arm.stage gate --finder C:/Dacon/WM_Shared/arm/finder/finder.pt --out C:/Dacon/WM_Shared/arm_gates/r0 \
-    --submission C:/Dacon/WM_Shared/submissions/arm_r0 [--level 0.75]
+    --submission C:/Dacon/WM_Shared/submissions/arm_r0 [--level 0.75 --painter n1]
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from wmgen.arm.gen import FALLBACKS
+from wmgen.arm.gen import FALLBACKS, PAINTERS
 from wmgen.c2_gate import bootstrap_ci, cluster_ci, per_window
 from wmgen.c2_run import IDMS, run
 from wmgen.c3.stage import movement
@@ -109,27 +110,29 @@ def look(args: argparse.Namespace) -> dict:
 
 
 def repaint(args: argparse.Namespace) -> dict:
-    """Each noise level against the rough videos of `look` as they are, all with anchor t20. The best level is worth it only if T is
-    lower by more than MIN_BETTER and the arm still moves. as_candidate: the condition of `look` for the videos of that level."""
-    plain, ids, out = tables(args.out / "full_v5"), windows_of(SUB64), {}
-    moves = {None: movement(args.out / "full_v5_idm_v2.idm_pred.npz")}
+    """Each model and noise level against the rough videos of `look` as they are, all with anchor t20. The best is worth it only if T
+    is lower by more than MIN_BETTER and the arm still moves. as_candidate: the condition of `look` for these videos."""
+    plain, ids, out, moves = tables(args.out / "full_v5"), windows_of(SUB64), {}, {}
+    before = movement(args.out / "full_v5_idm_v2.idm_pred.npz")
     cameras = args.out / "full" / "raw" / "cameras.json"
-    for s in LEVELS:
-        folder = args.out / f"level{s}"
-        _, anchored = gen_anchor(GENERATOR, args.finder, SUB64, folder, [*FLAGS, "--repaint", str(s), "--cameras", str(cameras)])
+    for way in (f"{painter} {s}" for painter in args.painters for s in LEVELS):
+        painter, s = way.split()
+        folder = args.out / f"{painter}_{s}"
+        _, anchored = gen_anchor(GENERATOR, args.finder, SUB64, folder, [*FLAGS, "--repaint", s, "--painter", painter, "--cameras", str(cameras)])
         score(anchored, SUB64, folder / "scores")
-        moves[s] = movement(folder / "scores_idm_v2.idm_pred.npz")
-        out[s] = differences(tables(folder / "scores"), plain, moves[s], moves[None], ids)
+        moves[way] = movement(folder / "scores_idm_v2.idm_pred.npz")
+        out[way] = differences(tables(folder / "scores"), plain, moves[way], before, ids)
+        print(json.dumps({way: out[way]}), flush=True)
     usual = movement(FALLBACKS[FULL.name].parent / "reference_idm_v2.idm_pred.npz")
-    best = min(LEVELS, key=lambda s: out[s]["T"]["mean"])
-    against = differences(tables(args.out / f"level{best}" / "scores"), {m: baseline_full(m) for m in IDMS}, moves[best], usual, ids)
+    best = min(out, key=lambda way: out[way]["T"]["mean"])
+    against = differences(tables(args.out / best.replace(" ", "_") / "scores"), {m: baseline_full(m) for m in IDMS}, moves[best], usual, ids)
     worth = out[best]["T"]["mean"] < -MIN_BETTER and against["movement"] >= MIN_MOVEMENT
-    return {"levels": out, "level": best if worth else None, "reference": against,
+    return {"ways": out, "best": best, "chosen": best if worth else None, "reference": against,
             "as_candidate": worth and against["T"]["mean"] <= -MIN_GAIN and surely_lower(against["T"])}
 
 
 def gate(args: argparse.Namespace) -> dict:
-    flags = [*FLAGS, *(["--repaint", str(args.level)] if args.level else [])]
+    flags = [*FLAGS, *(["--repaint", str(args.level), "--painter", args.painter] if args.level else [])]
     settings = {"soup": str(args.finder), "gen_flags": " ".join(flags), "generator": GENERATOR, "true_angles": True}  # those of wmgen.v5_run
     claim(args.submission, settings, write=False)
     claim(args.out, settings)
@@ -149,6 +152,9 @@ def main() -> None:
         if name == "gate":
             p.add_argument("--submission", type=Path, required=True)
             p.add_argument("--level", type=float, default=0.0, help="what `repaint` has chosen (0: the rough videos as they are)")
+            p.add_argument("--painter", choices=PAINTERS, default="sub5")
+        if name == "repaint":
+            p.add_argument("--painters", choices=PAINTERS, nargs="+", default=list(PAINTERS))
     args = ap.parse_args()
     assert args.finder.exists(), args.finder
     result = {"look": look, "repaint": repaint, "gate": gate}[args.what](args)

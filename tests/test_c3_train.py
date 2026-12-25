@@ -136,8 +136,9 @@ class TrainAndGenerateTest(unittest.TestCase):
         camera = [-0.105, 1.74, 0.95, -0.6, -0.05, 0.02, 0.8]  # looks at the robot from above
         table = self.root / "cameras.npz"
         np.savez(table, names=["u/d0", "u/d1"], dataset=[0, 1], episode=[0, 1], camera=[camera, camera], zero=[[0, 1.0, 0, 0, 0, 0], [0.0] * 6], share=[0.9, 0.3])
-        load = cameras.load_table
-        for m in (mock.patch.object(cameras, "load_table", lambda: load(table)),):
+        load, val_cameras = cameras.load_table, self.root / "val_cameras.json"
+        val_cameras.write_text(json.dumps({"hold_000001": {"camera": camera, "zero": [0] * 6, "used": 7}}))  # none for the first window
+        for m in (mock.patch.object(cameras, "load_table", lambda: load(table)), mock.patch.object(train, "VAL_CAMERAS", val_cameras)):
             m.start()
             self.addCleanup(m.stop)
         out = self.root / "rough"
@@ -146,7 +147,8 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [8])
         val = next(r["val"] for r in log if "val" in r)
         self.assertEqual({k.split("_")[0] for k in val}, {"act", "noact", "bare", "rough"})
-        self.assertEqual(len({val[f"{k}_1.0"] for k in ("act", "noact", "bare", "rough")}), 4)
+        errors = {tuple(val[f"{k}_{s}"] for s in train.VAL_SIGMAS) for k in ("act", "noact", "bare", "rough")}  # rounded, so all levels
+        self.assertEqual(len(errors), 4)
         state = torch.load(out / "adapter_0000016.pt", weights_only=False)
         layer = state["ema"]["rough_in.weight"]
         self.assertEqual(tuple(layer.shape), (64, guide.NUMBERS))
@@ -157,6 +159,28 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [8, 16])
         with self.assertRaisesRegex(SystemExit, "rough"):
             self.train(out, 32)
+
+        # against the run without rough videos, on the same windows; the camera is looked for once in every first picture
+        asked = []
+
+        class Looker:
+            def __init__(self, path, device):
+                self.path = path
+
+            def __call__(self, picture, q):
+                asked.append((self.path.name, picture.shape))
+                return {"camera": torch.tensor(camera), "zero": torch.zeros(6), "cost": torch.tensor(1.0), "used": torch.ones(9) * (len(asked) == 1)}
+
+        for folder, adapter, more in (("plain", "adapter_0000008.pt", ()), ("rough", "adapter_0000016.pt", ("--against", "plain"))):
+            argv = ["follow", "--adapter", str(self.root / folder / adapter), "--windows", str(self.root / "windows.csv"), "--out", str(self.root / "check"),
+                    "--batch", "2", "--snapshot", str(self.root / "snap"), "--train-root", str(self.root / "data"), "--device", "cpu", *more]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(guide.look, "Looker", Looker):
+                follow.main()
+        self.assertEqual(asked, [("finder.pt", (H, W, 3))] * 2)
+        rows = pd.read_csv(self.root / "check" / "errors_rough.csv").pivot_table(index="clip", columns="motion", values="all")
+        self.assertTrue(bool((rows["own"] != rows["reversed"]).all()))
+        self.assertEqual({k: v["used"] for k, v in json.loads((self.root / "check" / "cameras_rough.json").read_text()).items()}, {"0": 9, "1": 0})
+        self.assertEqual(json.loads((self.root / "check" / "verdict.json").read_text())["runs"], ["plain", "rough"])
 
         # videos: with the cameras of a file, one clip without
         given = {f"sample_{i}": {"camera": camera, "zero": [0] * 6, "used": 9 if i else 0} for i in range(3)}

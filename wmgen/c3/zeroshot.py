@@ -115,14 +115,17 @@ def set_way(model: tw.GenModel, read, way: Way, texts: dict) -> None:
 
 
 @torch.no_grad()
-def errors(model: tw.GenModel, x0: torch.Tensor, feats: torch.Tensor, noise: torch.Tensor, sigma: float, batch: int) -> np.ndarray:
-    """(clips, 2): velocity error over the whole picture, and over the places that change in the clip."""
+def errors(model: tw.GenModel, x0: torch.Tensor, feats: torch.Tensor, noise: torch.Tensor, sigma: float, batch: int,
+           rough: torch.Tensor | None = None) -> np.ndarray:
+    """(clips, 2): velocity error over the whole picture, and over the places that change in the clip. rough: what a model that
+    takes rough videos gets of them (wmgen.c3.guide.numbers)."""
     device, out = model.text_k.device, []
-    for x, f, e in zip(x0.split(batch), feats.split(batch), noise.split(batch)):
+    for i, (x, f, e) in enumerate(zip(x0.split(batch), feats.split(batch), noise.split(batch))):
         x, e = x.to(device), e.to(device)
         xt = (1 - sigma) * x + sigma * e
         xt[:, :, 0] = x[:, :, 0]
-        v = model.velocity(xt, torch.full((len(x),), sigma, device=device), f.to(device)).float()
+        more = {} if rough is None else {"rough": rough[i * batch :][: len(x)].to(device)}
+        v = model.velocity(xt, torch.full((len(x),), sigma, device=device), f.to(device), **more).float()
         err = (v - (e - x)[:, :, 1:]).pow(2).mean(dim=1)
         moves = (x[:, :, 1:] - x[:, :, :1]).pow(2).mean(dim=1)
         out.append(torch.stack([err.mean(dim=(1, 2, 3)), (err * moves).sum(dim=(1, 2, 3)) / moves.sum(dim=(1, 2, 3))], dim=1).cpu())

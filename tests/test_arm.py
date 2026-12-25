@@ -358,13 +358,22 @@ class FinderTest(unittest.TestCase):
                 self.assertEqual((last.shape, bool(last.std() < 1)), ((240, 320, 3), plain))
                 stats = json.loads((data / "made" / "gen_stats.json").read_text())
                 self.assertEqual((stats["not_trusted"], stats["finished"], stats["n"]), (["one"] if plain else [],) * 2 + (1,))
-                again, calls = data / f"again{used}", []
-                argv[argv.index("--out") + 1] = str(again / "videos")
-                with mock.patch.object(sys, "argv", [*argv, "--repaint", "0.75"]), mock.patch.object(gen, "run", lambda *a: calls.append(a)):
-                    gen.main()  # the rough video is only the start of the model's own, which nobody makes here
-                self.assertEqual([(again / d / "one.mp4").exists() for d in ("videos", "rough")], [plain, not plain])
-                self.assertEqual((calls[0][0], calls[0][calls[0].index("--repaint") + 1], calls[0][calls[0].index("--jump") + 1]),
-                                 ("wmgen.gen_cosmos_ac", str(again / "rough"), "0.75"))
+                for painter, program, folder, level in (("sub5", "wmgen.gen_cosmos_ac", "--repaint", "--jump"), ("n1", "wmgen.c3.gen", "--rough", "--rough-level")):
+                    again, calls = data / f"{painter}{used}", []
+                    argv[argv.index("--out") + 1] = str(again / "videos")
+
+                    def run(*a):  # the rough video is only the start of the model's own, which nobody makes here
+                        calls.append(a)
+                        drawn = Path(a[a.index("--out") + 1])
+                        self.assertEqual((drawn / "one.mp4").exists(), plain)
+                        (drawn.parent / "gen_stats.json").write_text("{}")  # as the model's program does
+                        self.assertEqual(json.loads((again / "gen_stats.json").read_text())["finished"], ["one"] if plain else [])
+
+                    with mock.patch.object(sys, "argv", [*argv, "--repaint", "0.75", "--painter", painter]), mock.patch.object(gen, "run", run):
+                        gen.main()
+                    self.assertEqual([(again / d / "one.mp4").exists() for d in ("videos", "rough")], [plain, not plain])
+                    self.assertEqual((calls[0][0], calls[0][calls[0].index(folder) + 1], calls[0][calls[0].index(level) + 1]),
+                                     (program, str(again / "rough"), "0.75"))
 
     def test_errors_of_a_found_camera(self):
         q, camera = measured(commands()), camera_above()

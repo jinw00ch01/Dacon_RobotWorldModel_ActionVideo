@@ -24,7 +24,6 @@ from PIL import Image
 
 from wmgen.arm import body, finder, fit
 from wmgen.c3.pose import measured
-from wmgen.conventions import looks_newer, to_older
 from wmgen.mirrored import MIRRORED_AT, looks_mirrored, turn_round
 
 # roll in degrees, zoom, mirror: changes of a picture that are exact whatever its camera is
@@ -104,6 +103,8 @@ def turned(q: torch.Tensor, roll: float) -> torch.Tensor:
 
 def commands_of(path: Path) -> torch.Tensor:
     """(16, 6) commands of a clip in the way of counting that the arm's geometry needs, as wmgen.c3.gen reads them."""
+    from wmgen.conventions import looks_newer, to_older  # for inference only, and the trainings import this module too
+
     a = np.load(path)
     if looks_newer(a):
         a = to_older(a)
