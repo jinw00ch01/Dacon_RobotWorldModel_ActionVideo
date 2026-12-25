@@ -21,6 +21,7 @@ from tools.verify import verify_stage as vs
 from wmgen.arm import finder, gen, learn, paint, rough, stage
 from wmgen.c3.pose import measured
 from wmgen.conventions import to_older
+from wmgen.mirrored import turn_round
 from wmgen.video_io import write_mp4
 
 IDS = [f"hold_{i:06d}" for i in range(192)]
@@ -252,6 +253,53 @@ class RulesTest(unittest.TestCase):
             for taken, used in ((True, vr.SECOND), (False, vr.FINDER)):
                 (Path(d) / "rough_finder.json").write_text(json.dumps({"verdict": {"taken": taken}}))
                 self.assertEqual(vr.the_finder(), used)
+
+    def test_which_of_two_arms(self):
+        robots = [vr.TWO_ARMS[1]] + [f"u/{k}" for k in range(11)]
+
+        def judge(far=20, right=10, wrong=0, lost=0, trusted=True, **changed):
+            """100 frames of each robot. Of the first robot so many far answers, of which the second look puts so many right; of the next
+            ones so many that it puts wrong, and of the last ones without a trusted answer so many that get a far one."""
+            t = pd.DataFrame({"robot": np.repeat(robots, 100), "px1": 10.0, "points1": 9, "score1": 0.5, "px2": 300.0, "points2": 2, "score2": 9.0})
+            t.loc[: far - 1, "px1"] = 400.0
+            t.loc[: right - 1, ["px2", "points2", "score2"]] = [15.0, 5, 1.51]
+            t.loc[100 : 99 + wrong, ["points2", "score2"]] = [5, 1.51]
+            t.loc[1190 : 1189 + lost, ["px1", "points1", "points2"]] = [400.0, 4, 5]
+            for k, v in changed.items():
+                t.loc[: right - 1, k] = v
+            return vr.judge_match(t, trusted)
+
+        out = judge()
+        self.assertEqual((out["right_arm"], out["far_to_near"], out["to_far"], out["second_used"], out["frames"]), ([20, 10], 10, 0, 10, 1200))
+        self.assertTrue(out["taken"])
+        self.assertEqual(judge(right=9)["conditions"], [False, True, True])
+        self.assertEqual(judge(wrong=2)["conditions"], [True, True, True])
+        self.assertEqual(judge(wrong=3)["conditions"], [True, False, True])
+        self.assertEqual(judge(wrong=2, lost=1)["conditions"], [True, False, True])  # nobody would have used what it replaces
+        self.assertEqual(judge(far=60, right=30, wrong=5)["conditions"], [True, True, True])  # 0.45 points of eleven robots together
+        self.assertEqual(judge(far=60, right=30, wrong=6)["conditions"], [True, True, False])
+        self.assertEqual(judge(far=0, right=0)["conditions"], [True, False, True])  # it has to put something right
+        self.assertEqual(judge(score2=1.5)["second_used"], 0)
+        self.assertEqual(judge(points2=4)["second_used"], 0)
+        self.assertEqual(judge(px1=np.nan)["frames"], 1190)  # no point of the arm is in the picture
+        self.assertEqual(judge(points1=4)["right_arm"], [10, 10])
+        self.assertEqual(judge(points1=4, trusted=False)["right_arm"], [20, 10])
+
+    def test_the_judge_has_the_registered_training(self):
+        self.assertEqual((vr.RULE["far"], vr.RULE["surer"], vr.RULE["sure_points"]), (100, 1.0, 5))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(vs, "FULL", d):
+            table = Path(vs.REPO) / "configs" / "arm_fits.json"
+            for name, text in (("windows.csv", b"a\n1\n"), ("copy.csv", b"a\r\n1\r\n"), ("other.csv", b"a\n2\n")):
+                (Path(d) / name).write_bytes(text)
+
+            def problems(step=6000, windows="copy.csv", **changed):
+                torch.save({"step": step, "args": {**vr.JUDGED, "fits": str(table), "windows": str(Path(d) / windows), **changed}}, Path(d) / "judge.pt")
+                return vr.check_judge(Path(d) / "judge.pt")
+
+            self.assertEqual(problems(), [])
+            self.assertEqual(len(problems(windows="other.csv")), 1)
+            self.assertEqual(len(problems(step=5000)), 1)
+            self.assertEqual(len(problems(lr="0.0001", seed="1")), 2)
 
     @mock.patch.object(vr, "DRAWS", 20000)
     def test_windows_of_one_robot_are_not_independent(self):
@@ -488,6 +536,16 @@ class VideosTest(unittest.TestCase):
 
     TRAINED = {"action_input": "pose", "pose_dropout": 0.1, "fix_mirrored": True, "fix_wrist": True}
 
+    def test_shifted_commands(self):
+        """In the set with shifted commands the generator takes some for commands written in another way. Its videos have to follow that."""
+        i, root = "hold_000001", self.d / "root"
+        a = np.load(root / "actions" / f"{i}.npy")
+        with mock.patch.object(vs, "D1", str(root)):
+            self.assertEqual(len(self.problems(newer=[i])), 1)
+            self.draw(i, np.asarray(Image.open(root / "images" / f"{i}.png")), to_older(a))
+            self.assertEqual(self.problems(newer=[i]), [])
+            self.assertEqual(len(self.problems()), 1)
+
     def test_drawn_again(self):
         """A model's videos made from the rough ones, with a record of their own."""
         raw = self.d / "set" / "raw"
@@ -596,6 +654,9 @@ class CommandsTest(unittest.TestCase):
             np.save(Path(root) / "actions" / "x.npy", a)
             with mock.patch.object(vs, "written_newer", return_value=True):
                 np.testing.assert_array_equal(vr.commands(root, "x")[0], to_older(a))
+                np.testing.assert_array_equal(vr.commands(root, "x", None)[0], a)
+            for way, want in (("newer", to_older(a)), ("turned", turn_round(a))):
+                np.testing.assert_array_equal(vr.commands(root, "x", way)[0], want)
 
 
 class InputTest(unittest.TestCase):

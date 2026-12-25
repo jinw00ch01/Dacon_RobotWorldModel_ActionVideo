@@ -7,6 +7,7 @@ here from the text, not from wmgen.arm.stage; the scores are our own (tools/veri
   python tools/verify/verify_rough.py finder     is the second training of the network that finds the arm taken? The gate needs the answer
   python tools/verify/verify_rough.py draw       a small network draws the arm of the rough videos: is one of its four ways worth a gate, and
                                                  does the video model get its videos instead of the rough ones?
+  python tools/verify/verify_rough.py match      where two arms are to be seen, may another network say which one the commands are for?
   python -m wm_ops job start --kind cpu --timeout 216000 --name verify-r0 -- <py> tools/verify/verify_rough.py gate [--drawer p1] [--level 0.75 --painter n1]
       Waits for the gate of the candidate and, if it passed, for its CSV. The eval videos are never scored. A candidate that a network has
       drawn also needs --gate and --submission, is compared with the candidate before it, and has a report of its own.
@@ -39,7 +40,8 @@ TWO_ARMS = ("frk2/so100large", "bensprenger/right_arm_p_brick_in_box_with_y_nois
 NAME, DRAWS = "rough", 20000  # of our files in verify_scores; random draws for the 95% ranges
 CODING = 1.0  # by which a network's video may differ from what it draws here, the mean of 0..255: coding (0.3) and half precision (0.6 to 0.9)
 RULE = {"gain": 0.015, "followed": 0.9, "sure_points": 5, "levels": (0.9, 0.75, 0.6), "better": 0.005, "like": 1.5,
-        "sure": 2.5, "unseen_robots": 0.7}  # of a network that draws: standard errors against the candidate before it; see judge_input
+        "sure": 2.5, "unseen_robots": 0.7,  # of a network that draws: standard errors against the candidate before it; see judge_input
+        "far": 100, "surer": 1.0, "right_arm": 0.5, "helped": 4, "other_robots": 0.005}  # of the judge; see chosen and judge_match
 PAINTERS = {  # who draws rough videos again: the model, its options, and what its own gen_stats.json has to say at noise level s
     "sub5": (os.path.join(vs.SH, "cosmos_ac", "runs", "v2_long", "adapter_016000.pt"),  # as sub5_newer was made
              ["--guidance", "3", "--steps", "30", "--seed", "0", "--abs-mode", "auto", "--convert-newer"], "repaint",
@@ -51,6 +53,8 @@ PAINTERS = {  # who draws rough videos again: the model, its options, and what i
 WAYS = [f"{painter} {s}" for painter in PAINTERS for s in RULE["levels"]]
 FURTHER = "n1 0.9"  # a second candidate next to the rough videos as they are, which `repaint` did not choose (STATUS 48 (어))
 R0N, FIRST = os.path.join(vs.SH, "arm_gates", "r0_n1"), "gate_" + FURTHER.replace(" ", "_")  # its gate, and the name of our report on it
+JUDGE = os.path.join(ARM, "match", "judge.pt")  # says which of two arms is bent like the readings (STATUS 48 (퍼)), and its registered training
+JUDGED = {"steps": "6000", "batch": "40", "lr": "0.0003", "cut": "0.7", "most": "300", "seed": "0"}
 DRAWERS = {"p1": os.path.join(ARM, "paint1", "paint.pt")}  # networks that draw the arm of the rough videos (STATUS 48 (커)),
 DRAWN = {"p1": {"first": 0, "clips": 48000, "batch": 3, "frames": 6, "lr": 3e-4, "warmup": 200, "ema": 0.999, "seed": 0, "size": [256, 320],  # and
                 "widths": [32, 64, 128, 256, 384], "features": 0.1, "share": 0.002, "reach": 4, "recolour": 0.5,  # their registered
@@ -208,15 +212,17 @@ def better_anchor(scores):
     return ("raw" if all(g < -vs.RULE["ANCHOR_MARGIN"] for g in gain.values()) else "t20"), gain
 
 
-def commands(root, clip):
-    """The clip's commands in the way of counting that the geometry needs (docs/STATUS.md 29, 31 and 40)."""
+def commands(root, clip, way="?"):
+    """The clip's commands in the way of counting that the geometry needs (docs/STATUS.md 29, 31 and 40), and the way they are written in.
+    way: take them for this one (newer, turned or None)."""
     from wmgen.mirrored import looks_mirrored, turn_round
 
     a = np.load(os.path.join(root, "actions", clip + ".npy"))  # changed in the file's own precision, as the generator does: the last
-    if vs.written_newer(root, clip):  # digit of a joint can decide which pixels GrabCut takes for the arm (12% of them in an eval clip)
+    if way == "?":  # digit of a joint can decide which pixels GrabCut takes for the arm (12% of them in an eval clip)
+        way = "newer" if vs.written_newer(root, clip) else "turned" if looks_mirrored(a, vs.MIRRORED_AT) else None
+    if way == "newer":
         a[:, 1], a[:, 2], a[:, 4] = 90 - a[:, 1], a[:, 2] + 90, -a[:, 4]
-        return a.astype(float), "newer"
-    return (turn_round(a).astype(float), "turned") if looks_mirrored(a, vs.MIRRORED_AT) else (a.astype(float), None)
+    return (turn_round(a) if way == "turned" else a).astype(float), way
 
 
 def height(camera):
@@ -302,8 +308,13 @@ def check_set(folder, finder, root, way=None, draw=True, cameras_from=None):
     g, cameras = (vs.read_json(folder, "raw", f) for f in ("gen_stats.json", "cameras.json"))
     ids, made = clips(root), os.path.join(folder, "raw", "rough" if way else "videos")
     drawer, painter, level = parts(way)
-    read = {i: commands(root, i) for i in ids}
-    ways = {w: [i for i in ids if read[i][1] == w] for w in ("newer", "turned")} if root != vs.D1 else {}  # there the shifts confuse the rule
+    if root == vs.D1:  # the shifts that this set puts on the commands confuse the rule for how they are written; its videos follow its answers
+        told, ways = {i: w for w in ("newer", "turned") for i in g[w]}, {}
+        read = {i: commands(root, i, told.get(i)) for i in ids}
+        print(f"{folder}: {sum(commands(root, i)[1] != told.get(i) for i in ids)} of {len(ids)} clips are read in another way than they are written")
+    else:
+        read = {i: commands(root, i) for i in ids}
+        ways = {w: [i for i in ids if read[i][1] == w] for w in ("newer", "turned")}
     lost = [i for i in ids if cameras[i]["used"] < RULE["sure_points"]]
     want = {"n": len(ids), **ways, "not_trusted": lost, "sure_points": RULE["sure_points"], "finished": lost,
             **({"flags": PAINTERS[painter][1]} if painter else {}), "repaint": level or None, "drawer_sha256": sha256(DRAWERS[drawer]) if drawer else None}
@@ -428,6 +439,89 @@ def judge_finder(first, second):
     out = {"far": all(second["far"][k] < first["far"][k] / 2 for k in TWO_ARMS), "near": all(second["median"][k] < 40 for k in TWO_ARMS),
            "others": ratio, "told": [float(np.mean(x["told"])) for x in (first, second)]}
     return {**out, "taken": out["far"] and out["near"] and ratio <= 1.1 and out["told"][1] > out["told"][0]}
+
+
+def check_judge(path):
+    """-> problems: the network that chooses between two arms must have the registered training."""
+    import torch
+
+    s = torch.load(path, map_location="cpu", weights_only=False)
+    bad = [f"the judge was trained with {k} {s['args'].get(k)}, registered {v}" for k, v in JUDGED.items() if s["args"].get(k) != v]
+    for k, v in (("fits", os.path.join(vs.REPO, "configs", "arm_fits.json")), ("windows", os.path.join(vs.FULL, "windows.csv"))):
+        with open(s["args"][k], "rb") as f, open(v, "rb") as g:  # another copy of the repository has the same table
+            if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
+                bad.append(f"the judge was trained with another file of {k}: {s['args'][k]}")
+    if s["step"] != int(JUDGED["steps"]):
+        bad.append(f"these are not the last weights of the judge, but those after {s['step']} steps")
+    return bad
+
+
+def chosen(t):
+    """t: a row for each picture. Is the second answer used instead of the first?"""
+    return (t.points2 >= RULE["sure_points"]) & (t.score2 > t.score1 + RULE["surer"])
+
+
+def two_looks(judge, every=40, part=(0, 1), most=100):
+    """The frames that the judge is measured on (STATUS 48 (퍼)): of each holdout robot 100, at even distances among those from episodes that
+    have no window of the gate. -> problems, a table with the answer that the finder gives at once and the one that it gives without that
+    arm in the picture: the median distance in pixels of the arm's points from where the fitted camera sees them, how many points agree
+    with the answer, and what the judge says of it. early: from an episode of the 64 windows for which the second look was thought out."""
+    from pathlib import Path
+
+    import torch
+    from wmgen.arm import learn
+    from wmgen.arm import look as looking
+
+    w, table, rows, bad = pd.read_csv(os.path.join(vs.FULL, "windows.csv")), fits(), [], []
+    w, early = w.assign(robot=w.user + "/" + w.dataset), w.sample_id.isin(clips(vs.SUB64))
+    looker = looking.Looker(the_finder(), device="cpu", judge=judge)
+    net = looker.net  # takes the six views of a picture two at a time, for the memory
+    looker.net = lambda x, told: tuple(torch.cat(t) for t in zip(*(net(a, b) for a, b in zip(x.split(2), told.split(2)))))
+    keys = sorted(k for k, v in table.items() if v["episodes"] and v["split"] == "holdout")
+    assert set(keys) == set(w.robot)
+    for key in keys[part[0] :: part[1]]:
+        mine = w[w.robot == key]
+        gone, before = (set(mine[on].episode_index) for on in (~early[mine.index], early[mine.index]))
+        kept = {**table[key], "episodes": [e for e in table[key]["episodes"] if e not in gone]}
+        frames = learn.Frames([Path(ARM) / "holdout"], {key: kept}, [key], most=most)
+        with np.load(os.path.join(ARM, "holdout", key.replace("/", "__") + ".npz")) as z:
+            on = np.flatnonzero(np.isin(z["episode"], kept["episodes"]))
+            on = on[np.linspace(0, len(on) - 1, most).round().astype(int)] if len(on) > most else on
+            episodes, q = z["episode"][on], torch.from_numpy(z["q"][on])
+        if len(frames.jpg) != len(on) or not torch.equal(frames.q, q.float()):
+            bad.append(f"{key}: these are not the frames that the training takes")
+        for i, episode in enumerate(episodes):
+            picture = frames.read(i)[0]
+            first = looker.answer(picture, frames.q[i])
+            second = looker.answer(looking.wiped(picture, frames.q[i], first), frames.q[i])
+            scores = looker.judge(picture, frames.q[i], [first, second])
+            row = {"robot": key, "frame": int(on[i]), "episode": int(episode), "early": bool(episode in before)}
+            for n, (r, s) in enumerate(zip((first, second), scores), 1):
+                row |= {f"px{n}": off(frames.q[i][None].double(), r["camera"], r["zero"], table[key])[0], f"points{n}": int(r["used"].sum()), f"score{n}": s, f"cost{n}": float(r["cost"])}
+            rows.append(row)
+            if i % every == 0:  # the generator does all this in one call
+                whole, use = looker(picture, frames.q[i]), bool(chosen(pd.DataFrame([row]))[0])
+                if whole["second"] != use or np.abs(np.subtract(whole["scores"], scores)).max() > 1e-4 or not torch.allclose(whole["camera"], (second if use else first)["camera"]):
+                    bad.append(f"{key} frame {on[i]}: the generator would take another answer than the registered rule")
+        print(key, len(episodes), "frames", time.strftime("%H:%M:%S"), flush=True)
+    return bad, pd.DataFrame(rows)
+
+
+def judge_match(t, trusted=True):
+    """docs/STATUS.md 48 (퍼): may the network choose between two arms? An answer is far if enough points agree with it and yet it lies more
+    than 100 pixels away; one that too few points agree with is not used at all. trusted=False: every answer counts, whatever agrees."""
+    t = t[t.px1.notna() & t.px2.notna()]
+    use, sure = chosen(t), RULE["sure_points"] if trusted else 0
+    far, near = (lambda n: (t[f"points{n}"] >= sure) & (t[f"px{n}"] > RULE["far"])), (lambda n: (t[f"points{n}"] >= sure) & (t[f"px{n}"] <= RULE["far"]))
+    before, after = far(1), far(2).where(use, far(1))
+    good, right = before & near(2) & use, t.robot.str.startswith("bensprenger/right_arm")
+    out = {"frames": len(t), "second_used": int(use.sum()), "right_arm": [int(before[right].sum()), int(after[right].sum())],
+           "far_to_near": int(good.sum()), "to_far": int((after & ~before).sum()),
+           "other_robots": [float(before[~right].mean()), float(after[~right].mean())],
+           "by_robot": {k: [int(before[g].sum()), int(after[g].sum()), int(use[g].sum()), len(g)] for k, g in t.groupby("robot").groups.items()}}
+    ok = [out["right_arm"][1] <= RULE["right_arm"] * out["right_arm"][0], out["far_to_near"] >= max(1, RULE["helped"] * out["to_far"]),
+          out["other_robots"][1] - out["other_robots"][0] <= RULE["other_robots"] + 1e-9]
+    return {**out, "conditions": ok, "taken": all(ok)}
 
 
 def the_finder():
@@ -631,6 +725,27 @@ def finder(report, args):
     report["verdict"] = judge_finder(*report["ours"].values())
 
 
+def match(report, args):
+    """Only after the training has ended, as `finder`. A frame takes 7 seconds, and more threads do not help: --part 0/3, 1/3 and 2/3 look at
+    a third of the robots each (1 GiB each), then a call without --part judges."""
+    import torch
+
+    report["problems"] += check_judge(JUDGE)
+    if args.part:
+        torch.set_num_threads(1)
+        bad, t = two_looks(JUDGE, part=args.part)
+        report["problems"] += bad
+        t.to_csv(os.path.join(vs.SCORES, f"{NAME}_match_frames_{args.part[0]}.csv"), index=False)
+        return
+    parts_ = [vs.read_json(vs.SCORES, f"{NAME}_match_part{k}.json") for k in range(3)]
+    report["problems"] += [p for r in parts_ for p in r["problems"]] + [f"part {k} is {r['state']}" for k, r in enumerate(parts_) if r["state"] != "done"]
+    t = pd.concat([pd.read_csv(os.path.join(vs.SCORES, f"{NAME}_match_frames_{k}.csv")) for k in range(3)], ignore_index=True)
+    if (n := t.groupby("robot").size()).size != 12 or (n != 100).any():
+        report["problems"].append(f"not 100 frames of 12 robots: {n.to_dict()}")
+    report["verdict"] = judge_match(t)
+    report["left_out"] = {"every answer counts": judge_match(t, trusted=False), "without the episodes of the 64 windows": judge_match(t[~t.early])}
+
+
 def gate(report, args):
     done = lambda: glob.glob(os.path.join(args.gate, "verdict.json")) or (os.path.exists(os.path.join(args.gate, "gate.json")) and not vs.read_json(args.gate, "gate.json")["PASS"])
     args.save("waiting for the gate")
@@ -707,17 +822,18 @@ def gate(report, args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=["look", "look2", "repaint", "finder", "draw", "gate"])
+    ap.add_argument("what", choices=["look", "look2", "repaint", "finder", "match", "draw", "gate"])
     ap.add_argument("--drawer", choices=DRAWERS, help="gate: the network that draws the arm of the rough videos")
     ap.add_argument("--level", type=float, default=0.0, help="gate: what `repaint` or `draw` has chosen (0: the videos as they are)")
     ap.add_argument("--painter", choices=PAINTERS, default="sub5", help="gate: and who draws from that level")
     ap.add_argument("--sure-points", type=int, default=RULE["sure_points"], help="if docs/STATUS.md has another number, set after `look`")
+    ap.add_argument("--part", type=lambda s: tuple(map(int, s.split("/"))), help="match: 0/3, 1/3 and 2/3, then once without")
     ap.add_argument("--gate", default=GATE)
     ap.add_argument("--submission", default=SUBMISSION)
     args = ap.parse_args()
     RULE["sure_points"] = args.sure_points
     way = " ".join(([args.drawer] if args.drawer else []) + ([args.painter, str(args.level)] if args.level else [])) or None
-    what = f"{args.what}_{way.replace(' ', '_')}" if way else args.what
+    what = f"{args.what}_{way.replace(' ', '_')}" if way else args.what + (f"_part{args.part[0]}" if args.part else "")
     report = {"what": what, "way": way, "rule": RULE, "state": "waiting", "problems": []}
 
     def save(state):
@@ -727,7 +843,7 @@ def main():
         print(state, "| problems:", report["problems"], flush=True)
 
     args.save = save
-    {"look": look, "look2": look, "repaint": repaint, "finder": finder, "draw": draw, "gate": gate}[args.what](report, args)
+    {"look": look, "look2": look, "repaint": repaint, "finder": finder, "match": match, "draw": draw, "gate": gate}[args.what](report, args)
     save("done")
     print(json.dumps({k: v for k, v in report.items() if k not in ("state", "problems")}, indent=1))
     return 1 if report["problems"] else 0
