@@ -180,7 +180,9 @@ def build_envelope(wrist: bool = False) -> dict:
     files = sorted((route.HOLDOUT / "actions").glob("*.npy"))
     clips = [np.load(p) for p in files]
     z_clip = np.stack([route.mean_z(turn_round(c) if looks_mirrored(c) else c) for c in clips])
-    for delta in route.DELTAS:
+    # A wider range of the wrist must not narrow the margin of the other joints, whose range has not changed (docs/STATUS.md 43)
+    least = route.load_envelope(route.ENVELOPE_TURNED_PATH)["delta"] if wrist else 0.0
+    for delta in (d for d in route.DELTAS if d >= least):
         routed = ((z_clip < np.array(env["lo"]) - delta) | (z_clip > np.array(env["hi"]) + delta)).any(1)
         if routed.mean() <= route.MAX_HOLDOUT_FRACTION:
             break
