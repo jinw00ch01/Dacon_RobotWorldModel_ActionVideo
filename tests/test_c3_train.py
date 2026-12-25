@@ -20,7 +20,8 @@ from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
 from PIL import Image
 
 from tools.analysis import compare_runs
-from wmgen.c3 import average, carry_on, choose, encode, follow, gen, n1, pose, reader, train, weights, zeroshot
+from wmgen.arm import cameras, finder
+from wmgen.c3 import average, carry_on, choose, encode, follow, gen, guide, n1, pose, reader, train, weights, zeroshot
 from wmgen import mirrored
 from wmgen.video_io import read_mp4
 from wmscore.idm import InverseDynamics
@@ -128,6 +129,56 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual(torch.load(self.root / "x" / "resume.pt", weights_only=False)["seen"], 16)
 
         self.generate(moved / "adapter_0000020.pt")
+
+    def test_rough_videos_as_an_input(self):
+        """From a run without them: the same clips and noise, one robot with a camera and one without, then videos."""
+        self.train(self.root / "plain", 8)
+        camera = [-0.105, 1.74, 0.95, -0.6, -0.05, 0.02, 0.8]  # looks at the robot from above
+        table = self.root / "cameras.json"
+        table.write_text(json.dumps({"u/d0": {"use": True, "camera": camera, "zero": [0, 1, 0, 0, 0, 0]}, "u/d1": {"use": False, "camera": camera, "zero": [0] * 6}}))
+        load = cameras.load_table
+        for m in (mock.patch.object(cameras, "load_table", lambda: load(table)),):
+            m.start()
+            self.addCleanup(m.stop)
+        out = self.root / "rough"
+        log = self.train(out, 16, "--rough", "--init-adapter", str(self.root / "plain" / "adapter_0000008.pt"), "--first-sample", "8",
+                         "--save-latents", str(self.root / "latents"))
+        self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [8])
+        val = next(r["val"] for r in log if "val" in r)
+        self.assertEqual({k.split("_")[0] for k in val}, {"act", "noact", "bare"})
+        self.assertNotEqual(val["act_1.0"], val["bare_1.0"])
+        state = torch.load(out / "adapter_0000016.pt", weights_only=False)
+        layer = state["ema"]["rough_in.weight"]
+        self.assertEqual(tuple(layer.shape), (64, guide.NUMBERS))
+        self.assertGreater(float(layer[:, guide.LATENTS :].abs().max()), 0)  # the hints have been learned
+
+        # resumed, with the latents of the first pass read back: only the first picture is decoded
+        log = self.train(out, 24, "--rough", "--read-latents", str(self.root / "latents"))
+        self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [8, 16])
+        with self.assertRaisesRegex(SystemExit, "rough"):
+            self.train(out, 32)
+
+        # videos: with the cameras of a file, one clip without
+        given = {f"sample_{i}": {"camera": camera, "zero": [0] * 6, "used": 9 if i else 0} for i in range(3)}
+        (self.root / "given.json").write_text(json.dumps(given))
+        with self.assertRaisesRegex(SystemExit, "needs --finder"):
+            with mock.patch.object(sys, "argv", ["gen", "--snapshot", str(self.root / "snap"), "--adapter", str(out / "adapter_0000016.pt"),
+                                                 "--eval-root", str(self.root), "--out", str(self.root / "none"), "--device", "cpu"]):
+                gen.main()
+        self.generate(out / "adapter_0000016.pt", 16, "--cameras", str(self.root / "given.json"))
+        self.assertEqual(json.loads((self.root / "a" / "gen_stats.json").read_text())["without_camera"], ["sample_0"])
+
+    def test_numbers_of_a_rough_video(self):
+        """Every token gets the numbers of its own place and time."""
+        latents, hints = torch.zeros(1, 48, 5, 4, 6), torch.zeros(1, 17, 8, 12, 9)
+        latents[0, 7, 0], latents[0, 7, 3, 2, 5] = 9, 2.0  # third latent frame after the first: frames 9 to 12
+        hints[0, 10, 5, 9, 4] = 1.0
+        x = guide.tokens(latents, hints)
+        self.assertEqual(tuple(x.shape), (1, 5 * 2 * 3, guide.NUMBERS))
+        token = 3 * 6 + 1 * 3 + 2
+        self.assertEqual(x[0, :, : guide.LATENTS].nonzero().tolist(), [[token, (0 * 2 + 1) * 48 + 7]])
+        self.assertEqual(x[0, :, guide.LATENTS : -1].nonzero().tolist(), [[token, ((1 * 4 + 1) * 4 + 1) * 9 + 4]])
+        self.assertTrue(bool((x[..., -1] == 1).all()))
 
     def test_carry_on(self):
         """A run goes on elsewhere with its own settings and comes back; only one machine trains it at a time."""

@@ -1,0 +1,215 @@
+"""Arm geometry, cameras, rough videos and the network that finds the arm (CPU, no data)."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import cv2
+import numpy as np
+import torch
+
+from wmgen.arm import body, cameras, finder, learn, look, rough
+from wmgen.c3.pose import measured
+
+REST = torch.tensor([10.0, 100.0, 95.0, 60.0, -10.0, 20.0], dtype=torch.float64)
+
+
+def camera_above(azimuth: float = 40, height: float = 45, distance: float = 0.8) -> torch.Tensor:
+    """A camera that looks at a place 15 cm before the robot."""
+    a, e = np.radians(azimuth), np.radians(height)
+    away = np.array([np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)])
+    x = np.array([-np.sin(a), np.cos(a), 0.0])
+    r = np.stack([x, np.cross(-away, x), -away])
+    move = np.array([0, 0, distance]) - r @ np.array([0.15, 0, 0.05])
+    return torch.from_numpy(np.concatenate([[np.log(0.9)], cv2.Rodrigues(r)[0][:, 0], move]))
+
+
+def commands(turn: float = 40.0) -> torch.Tensor:
+    """16 commands: the arm turns by `turn` degrees and bends a little."""
+    t = torch.linspace(0, 1, 16, dtype=torch.float64)[:, None]
+    return REST + t * torch.tensor([turn, -10.0, -10.0, 0.0, 20.0, 10.0])
+
+
+def painted(camera: torch.Tensor, q: torch.Tensor, h: int = 480, w: int = 640) -> np.ndarray:
+    """A picture of the capsules, each part in its own colour, on a chequered table."""
+    v, u = np.mgrid[:h, :w]
+    im = np.where(((u // 40 + v // 40) % 2 == 0)[..., None], (200, 190, 170), (120, 130, 150)).astype(np.uint8)
+    a, b = (body.to_camera(camera, x)[None] for x in body.capsules(q))
+    part, miss, _, _ = rough.surface(rough.View(camera, h, w).rays(), a, b, body.RADIUS.double())
+    colours = np.array([(250, 40, 40), (40, 200, 40), (40, 60, 250), (240, 220, 30), (230, 40, 230), (30, 230, 230)], np.uint8)
+    on = (miss < 0).reshape(h, w).numpy()
+    im[on] = colours[body.PART[part].reshape(h, w).numpy()[on]]
+    return im
+
+
+class BodyTest(unittest.TestCase):
+    def test_parts_carry_their_points(self):
+        """Every named point keeps its place in the part that it belongs to, whatever the joints do."""
+        q = torch.stack([REST, REST + torch.tensor([30.0, -20, 15, -25, 40, 0]), REST * 0.5])
+        turn, origin = body.parts(q)
+        p = body.points(q)
+        for name, part in (("lift", 0), ("corner", 1), ("elbow", 1), ("wrist", 2), ("body", 3), ("tip", 4), ("hinge", 4), ("moving", 5)):
+            local = torch.einsum("tji,tj->ti", turn[:, part], p[name] - origin[:, part])
+            self.assertLess(float((local - local[:1]).abs().max()), 1e-9, name)
+            self.assertLess(float((torch.linalg.det(turn[:, part]) - 1).abs().max()), 1e-9, name)
+
+    def test_a_mirror_turns_y_round(self):
+        x, y = body.marks(REST), body.marks(body.mirrored(REST))
+        self.assertLess(float((x[:7] * torch.tensor([1.0, -1, 1]) - y[:7]).abs().max()), 1e-9)
+
+    def test_projection(self):
+        u, depth = body.project(camera_above(), torch.tensor([[0.15, 0, 0.05], [0.15, 0, 0.15]], dtype=torch.float64))
+        self.assertLess(float(u[0].abs().max()), 1e-9)
+        self.assertAlmostEqual(float(depth[0]), 0.8, places=9)
+        self.assertLess(float(u[1, 1]), 0)  # higher in the room is higher in the picture
+
+
+class RoughVideoTest(unittest.TestCase):
+    def test_the_arm_moves_with_the_commands(self):
+        camera, q = camera_above(), measured(commands())
+        first, last = painted(camera, q[0]), painted(camera, q[-1])
+        video, marks = rough.rough_video(first, q, camera, (240, 320))
+        self.assertEqual((tuple(video.shape), tuple(marks.shape)), ((17, 240, 320, 3), (17, 240, 320)))
+        small = cv2.resize(first, (320, 240), interpolation=cv2.INTER_AREA)
+        np.testing.assert_array_equal(video[0].numpy(), small)
+        true = cv2.resize(last, (320, 240), interpolation=cv2.INTER_AREA).astype(float)
+        changed = np.abs(true - small).max(-1) > 40
+        self.assertGreater(changed.sum(), 3000)
+        error, still = (np.abs(x.astype(float) - true).mean(-1)[changed].mean() for x in (video[-1].numpy(), small))
+        self.assertLess(error, 0.3 * still)
+        kinds = [int((marks[-1] == k).sum()) for k in (rough.KEPT, rough.MOVED, rough.PAINTED, rough.FILLED)]
+        self.assertTrue(all(k > 20 for k in kinds), kinds)
+
+    def test_hints_show_the_parts(self):
+        camera, q = camera_above(), measured(commands())
+        picture = painted(camera, q[0])
+        video, marks = rough.rough_video(picture, q, camera, (256, 320))
+        hints = rough.hints(q, camera, marks)
+        self.assertEqual(tuple(hints.shape), (17, 32, 40, rough.HINTS))
+        self.assertTrue(bool(((hints >= 0) & (hints <= 1)).all()))
+        self.assertEqual(float(hints[0, ..., body.PARTS :].sum()), 0)  # nothing has moved in the first frame
+        u, _ = body.project(camera, body.marks(q)[-1])
+        tip = u[body.MARKS.index("tip")] * 0.97 + u[body.MARKS.index("body")] * 0.03
+        col, row = int((tip[0] + 0.5) * 40), int((tip[1] / 0.75 + 0.5) * 32)
+        self.assertGreater(float(hints[-1, row, col, 3:6].sum()), 0.3)  # the gripper
+
+    def test_without_an_arm_in_the_picture(self):
+        camera = camera_above()
+        camera[4] += 5  # far to the side
+        video, marks = rough.rough_video(np.full((480, 640, 3), 90, np.uint8), measured(commands()), camera, (64, 96))
+        self.assertTrue(bool((video == 90).all()) and int(marks.max()) == 0)
+
+
+class CameraTest(unittest.TestCase):
+    def test_solving_a_camera_from_its_points(self):
+        """Also with a wrong second peak for every point, one point found on another arm and errors of the zero points."""
+        camera, zero = camera_above(), torch.tensor([0, 3.0, -2.0, 4.0, 0, 0], dtype=torch.float64)
+        q = REST
+        u, _ = body.project(camera, body.marks(q + zero))
+        rng = torch.Generator().manual_seed(0)
+        wrong = u + 0.3 * torch.randn(u.shape, generator=rng, dtype=torch.float64)
+        places = torch.stack([u + 0.002 * torch.randn(u.shape, generator=rng, dtype=torch.float64), wrong], 1)
+        mass = torch.tensor([0.6, 0.4], dtype=torch.float64).expand(9, 2).clone()
+        mass[7] = torch.tensor([0.0, 1.0])
+        found = finder.solve(q, places, torch.full((9, 2), 0.005, dtype=torch.float64), mass)
+        others = measured(commands())
+        a, b = (body.project(c, body.marks(others + z))[0] for c, z in ((camera, zero), (found["camera"], found["zero"])))
+        self.assertLess(float((a - b).norm(dim=-1).median()) * 640, 8)
+        self.assertGreaterEqual(int(found["used"].sum()), 7)
+        self.assertFalse(bool(found["used"][7]))
+        # several views of the same picture weigh as much as one
+        many = finder.solve(q, places.expand(3, -1, -1, -1), torch.full((3, 9, 2), 0.005, dtype=torch.float64), mass.expand(3, -1, -1))
+        self.assertAlmostEqual(float(many["cost"]), float(found["cost"]), places=3)
+
+    def test_disturbed_cameras_repeat_and_stay_near(self):
+        camera, zero = camera_above(), torch.zeros(6, dtype=torch.float64)
+        errors = []
+        for k in range(12):
+            c, z = cameras.disturbed(REST, camera, zero, np.random.default_rng([0, k]))
+            again, _ = cameras.disturbed(REST, camera, zero, np.random.default_rng([0, k]))
+            self.assertTrue(torch.equal(c, again))
+            a, b = body.project(camera, body.marks(REST))[0], body.project(c, body.marks(REST + z))[0]
+            errors.append(float((a - b).norm(dim=-1).mean()) * 640)
+        self.assertGreater(np.median(errors), 0.5)
+        self.assertLess(np.median(errors), 15)
+
+
+class FinderTest(unittest.TestCase):
+    def test_targets_and_peaks(self):
+        u = torch.tensor([[-0.4, 0.3], [0.7, -0.6], [3.0, 0.0], *[[0.0, 0.0]] * 6])[None]
+        t = finder.targets(u)
+        self.assertLess(float((t.sum(-1) - 1).abs().max()), 1e-5)
+        self.assertEqual(float(t[0, 2, -1]), 1)  # not on the canvas
+        places, errors, mass = finder.modes(t[0].clamp_min(1e-12).log(), 1)
+        self.assertLess(float((places[:2, 0] - u[0, :2]).abs().max()), 1e-3)
+        self.assertAlmostEqual(float(errors[0, 0]), finder.CELL / finder.W, delta=1e-3)
+
+    def test_labels_follow_the_changed_pictures(self):
+        """A dot at the true place of a point is still under the point after a change of the camera."""
+        q, camera = REST.float()[None].expand(8, -1), camera_above().float()[None].expand(8, -1)
+        ch = learn.Changes(torch.device("cpu"), 0)
+        c, points = ch.camera(8), body.marks(q)
+        u, _ = body.project(camera[0], points[0])
+        k = body.MARKS.index("tip")
+        dot = torch.zeros(8, 1, 240, 320)
+        v, h = torch.meshgrid(torch.arange(240) + 0.5, torch.arange(320) + 0.5, indexing="ij")
+        dot[:, 0] = (-((h - 160 - 320 * u[k, 0]) ** 2 + (v - 120 - 320 * u[k, 1]) ** 2) / 18).exp()
+        seen, inside = ch.look(dot, camera[:, 0].exp(), c, "zeros")
+        places = ch.places(points, camera, c)[:, k] * 320 + torch.tensor([160.0, 128.0])
+        checked = 0
+        for i in range(8):
+            x, y = places[i].tolist()
+            if 5 < x < 315 and 5 < y < 251 and seen[i].max() > 0.5:
+                row, col = divmod(int(seen[i, 0].argmax()), 320)
+                self.assertLess(abs(col + 0.5 - x) + abs(row + 0.5 - y), 3)
+                checked += 1
+        self.assertGreater(checked, 3)
+
+    def test_training_and_use(self):
+        """A few steps on painted frames: the files of a training, and a camera from the saved network."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            (data / "frames").mkdir()
+            table, rng = {}, np.random.default_rng(0)
+            for name, split in (("a__x", "train"), ("b__y", "train"), ("c__z", "holdout")):
+                camera = camera_above(rng.uniform(0, 90))
+                q = REST[None] + torch.from_numpy(rng.normal(size=(6, 6)) * 8)
+                jpg = [cv2.imencode(".jpg", cv2.resize(painted(camera, x, 240, 320), (320, 240))[:, :, ::-1])[1] for x in q]
+                np.savez(data / "frames" / f"{name}.npz", jpg=np.concatenate(jpg), size=[len(j) for j in jpg], q=q.float().numpy())
+                table[name.replace("__", "/")] = {"split": split, "use": True, "camera": camera.tolist(), "zero": [0.0] * 6}
+            (data / "cameras.json").write_text(json.dumps(table))
+            argv = ["learn", "--data", str(data), "--cameras", str(data / "cameras.json"), "--out", str(data / "finder.pt"), "--steps", "2",
+                    "--batch", "2", "--backbone", "resnet18", "--device", "cpu"]
+            make = finder.timm.create_model
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(finder.timm, "create_model", lambda n, pretrained, **k: make(n, pretrained=False, **k)):
+                learn.main()
+                state = torch.load(data / "finder.pt", weights_only=False)
+                self.assertEqual((state["datasets"], state["log"][-1]["step"]), (["a/x", "b/y"], 2))
+                seer = look.Looker(data / "finder.pt", "cpu", views=2)
+            r = seer(painted(camera_above(), REST), REST)
+            self.assertEqual((tuple(r["camera"].shape), tuple(r["used"].shape)), ((7,), (9,)))
+            self.assertTrue(bool(torch.isfinite(r["camera"]).all()))
+
+    def test_views_are_carried_back(self):
+        """Peaks found in a turned, zoomed or mirrored picture land at the same place of the given picture."""
+        seer = look.Looker.__new__(look.Looker)
+        seer.device, seer.views = torch.device("cpu"), look.VIEWS
+        v, h = np.mgrid[:240, :320] + 0.5
+        im = np.repeat((255 * np.exp(-((h - 200.5) ** 2 + (v - 90.5) ** 2) / 72)).astype(np.uint8)[..., None], 3, -1)
+
+        def net(x, st):  # finds the bright spot for every point
+            g = torch.zeros(len(x), finder.CH, finder.CW)
+            g[:, finder.CH // 4 : 3 * finder.CH // 4, finder.CW // 4 : 3 * finder.CW // 4] = torch.nn.functional.avg_pool2d(x.mean(1), finder.CELL)
+            p = torch.cat([g.flatten(1) ** 2, torch.full((len(x), 1), 1e-6)], 1)
+            return (p / p.sum(1, keepdim=True)).clamp_min(1e-12).log()[:, None].expand(-1, 9, -1), None
+
+        seer.net = net
+        places, _, _ = seer.peaks(im, REST)
+        want = torch.tensor([(200.5 - 160) / 320, (90.5 - 120) / 320], dtype=torch.float64)
+        self.assertLess(float((places[:, :, 0] - want).abs().max()) * 320, 0.1)
+
+
+if __name__ == "__main__":
+    unittest.main()

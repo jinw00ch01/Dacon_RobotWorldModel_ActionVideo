@@ -30,6 +30,7 @@ from torch.utils.data import DataLoader, Subset
 
 from wmgen.c3 import byhand
 from wmgen.c3 import clips as cl
+from wmgen.c3 import guide
 from wmgen.c3 import reader as rd
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
@@ -57,7 +58,7 @@ def groups(model: tw.GenModel) -> dict[str, list[tuple[str, torch.nn.Parameter]]
     out = {"lora": [], "small": [], "action": []}
     for n, p in model.named_parameters():
         if p.requires_grad:
-            out["lora" if n.startswith("lora.") else "action" if n.startswith("act_") else "small"].append((n, p))
+            out["lora" if n.startswith("lora.") else "action" if n.startswith(("act_", "rough_")) else "small"].append((n, p))
     return out
 
 
@@ -84,8 +85,9 @@ def pack(named) -> dict[str, torch.Tensor]:
 
 
 def load_trainable(model: tw.GenModel, state: dict[str, torch.Tensor]) -> None:
-    """The output projection of the actions exists only in joint training: sampling leaves it out, a new one starts at zero."""
-    own = {n: p for n, p in model.named_parameters() if n in state or p.requires_grad and not n.startswith("act_out.")}
+    """The output projection of the actions exists only in joint training: sampling leaves it out, a new one starts at zero. An
+    adapter that has not seen rough videos leaves their input layer as it is."""
+    own = {n: p for n, p in model.named_parameters() if n in state or p.requires_grad and not n.startswith(("act_out.", "rough_in."))}
     state = {n: t for n, t in state.items() if n in own or not n.startswith("act_out.")}
     if set(own) != set(state):
         raise ValueError(f"adapter does not fit this model: {sorted(set(own) ^ set(state))[:6]}")
@@ -258,7 +260,7 @@ class Mirror:
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
           "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored", "fix_wrist",
-          "skip_frozen", "ema", "seed")
+          "skip_frozen", "rough", "rough_dropout", "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -348,7 +350,8 @@ def layers_that_fit(model: tw.GenModel, opt, batch: int, tokens: int, reserve_gi
 
 
 class Validation:
-    """Velocity error on fixed holdout clips and noise, with the actions and with the actions removed.
+    """Velocity error on fixed holdout clips and noise, with the actions and with the actions removed. With rough videos the actions
+    include them, and a third pass ("bare") has the actions without the rough video.
 
     skill = 1 - error of the clean-latent estimate at sigma 1 / error of repeating the first latent frame: how much of
     the coming motion the model knows from the image and the actions alone. With a judge also the error of the motion
@@ -356,15 +359,20 @@ class Validation:
     """
 
     def __init__(self, vae: wt.Vae, rows: pd.DataFrame, train_root: Path, height: int, width: int, count: int, batch: int,
-                 action_input: ActionInput, judge: MotionJudge | None = None):
+                 action_input: ActionInput, judge: MotionJudge | None = None, rough: bool = False):
         rows = rows.iloc[np.unique(np.linspace(0, len(rows) - 1, count).astype(int))]
-        lat, act = [], []
-        for r in rows.itertuples():
+        lat, act, self.rough = [], [], None
+        names = [f"{r.user}/{r.dataset}" for r in rows.itertuples()]
+        scenes = guide.Scenes(names, Corrections(names), (height, width), seed=1) if rough else None
+        for i, r in enumerate(rows.itertuples()):
             a = wdata.read_actions(Path(train_root) / r.parquet)
             s = max(0, min(int(r.start_frame), len(a) - cl.CLIP))
             frames = wdata.decode_frames((Path(train_root) / r.video).resolve(), range(s, s + cl.CLIP))
             lat.append(vae.encode(torch.from_numpy(cl.resize_clip(frames, height, width))[None]).cpu())
             act.append(torch.from_numpy(a[s : s + cl.STEPS]))
+            if rough:
+                one = guide.together([scenes(i, i, frames[0], act[-1])])
+                self.rough = [*(self.rough or []), guide.numbers(one, vae.encode, vae.device).cpu()]
         self.x0, self.feats = torch.cat(lat), action_input.features(torch.stack(act))
         self.noise = torch.randn(self.x0.shape, generator=torch.Generator().manual_seed(1234))
         self.still = float((self.x0[:, :, 1:] - self.x0[:, :, :1]).pow(2).mean())
@@ -375,14 +383,16 @@ class Validation:
     @torch.no_grad()
     def run(self, model: tw.GenModel) -> dict:
         device, out = model.text_k.device, {}
-        for name, keep in (("act", 1.0), ("noact", 0.0)):
+        passes = [("act", 1.0, True), ("noact", 0.0, False), *([("bare", 1.0, False)] if self.rough else [])]
+        for name, keep, seen in passes:
             for s in VAL_SIGMAS:
                 err, moved = [], []
                 for i, (x0, noise, feats) in enumerate(zip(*(t.split(self.batch) for t in (self.x0, self.noise, self.feats)))):
                     x0, noise = x0.to(device), noise.to(device)
                     xt = (1 - s) * x0 + s * noise
                     xt[:, :, 0] = x0[:, :, 0]
-                    v = model.velocity(xt, torch.full((len(x0),), s, device=device), feats.to(device) * keep)
+                    rough = torch.cat(self.rough[i * self.batch :][: self.batch]).to(device) if self.rough and seen else None
+                    v = model.velocity(xt, torch.full((len(x0),), s, device=device), feats.to(device) * keep, rough=rough)
                     err.append((v.float() - (noise - x0)[:, :, 1:]).pow(2).mean(dim=(1, 2, 3, 4)).cpu())
                     if self.judge is not None:
                         part = slice(i * self.batch, i * self.batch + len(x0))
@@ -432,6 +442,10 @@ def parser() -> argparse.ArgumentParser:
                     help="the same for the training robots that count the wrist roll in their own way or were filmed in a mirror (wmgen.wrist)")
     ap.add_argument("--skip-frozen", action="store_true",
                     help="clips of videos that stand still although the commands move (configs/frozen_videos.json) do not count")
+    ap.add_argument("--rough", action="store_true",
+                    help="the rough video of a clip as a further input (wmgen.c3.guide), for the robots in configs/arm_cameras.json")
+    ap.add_argument("--rough-dropout", type=float, default=0.1, help="share of these clips that do without; those without actions always do")
+    ap.add_argument("--rough-start", type=float, default=0.1, help="how strongly a new input layer lets the rough video in, see wmgen.c3.guide.start")
     ap.add_argument("--view", choices=["third_person_view", "ego_view"], default=wt.VIEW, help="camera sentence of the prompt")
     ap.add_argument("--joint-prob", type=float, default=0.0,
                     help="share of clips whose actions are noised like the video and have to be predicted too")
@@ -520,7 +534,7 @@ def main() -> None:
     if args.val_every:
         val_judge = MotionJudge(args.val_reader, device, 0.3, 0.3, vars(args)) if args.val_reader is not None else None
         val = Validation(vae, pd.read_csv(VAL_WINDOWS), args.train_root, height, width, args.val_clips, args.batch, action_input,
-                         val_judge)
+                         val_judge, args.rough)
     if args.motion_loss and args.motion_reader is None:
         raise SystemExit("--motion-loss needs --motion-reader")
     if args.joint_prob and action_input.robot:
@@ -530,10 +544,15 @@ def main() -> None:
     store = wt.pick_store(device) if args.store == "auto" else args.store
     lora = tw.LoraSet(tw.C3Config.from_json(args.snapshot / "transformer" / "config.json"), args.rank)
     model = wt.load_model(args.snapshot, height, width, device, store, lora, action_input, train_small=True,
-                          slots=args.slots, cache_dir=args.out, joint=args.joint_prob > 0, view=args.view)
+                          slots=args.slots, cache_dir=args.out, joint=args.joint_prob > 0, view=args.view,
+                          rough_numbers=guide.NUMBERS if args.rough else 0)
     model.by_hand &= not args.autograd
     if args.init_adapter is not None:
         load_trainable(model, torch.load(args.init_adapter, map_location="cpu", weights_only=False)["ema"])
+    if args.rough:  # an adapter that knows rough videos keeps its layer
+        known = args.init_adapter is not None and bool(model.rough_in.weight.any())
+        if not known:
+            guide.start(model, args.rough_start)
     g = groups(model)
     lrs = {"lora": args.lr, "small": args.small_lr, "action": args.action_lr}
     opt = torch.optim.AdamW([{"params": [p for _, p in g[k]], "lr": 0.0, "peak": lrs[k]} for k in g], betas=(0.9, 0.99),
@@ -557,7 +576,9 @@ def main() -> None:
          "datasets": len(plan["names"]), "from_clip": seen, "commit": args.commit,
          "trainable_m": {k: round(sum(p.numel() for _, p in g[k]) / 1e6, 2) for k in g}})
 
-    data = cl.PlannedClips(plan, args.train_root, height, width)
+    corrected = Corrections(plan["names"], args.fix_mirrored, args.fix_wrist)
+    scenes = guide.Scenes(plan["names"], corrected, (height, width), args.seed) if args.rough else None
+    data = cl.PlannedClips(plan, args.train_root, height, width, scenes)
     last = max(seen, min(args.samples, len(data)))
     kept = SavedLatents(args.read_latents)
     data.without_video = kept.whole_batches(seen, last, args.batch)
@@ -569,13 +590,12 @@ def main() -> None:
     grid = wt.make_scheduler(30, args.shift).sigmas[:-1].float()
     latents = LatentLog(args.save_latents)
     rms = torch.tensor(FEATURE_RMS, device=device)
-    corrected = Corrections(plan["names"], args.fix_mirrored, args.fix_wrist)
     frozen = torch.from_numpy(cl.frozen_clips(plan)) if args.skip_frozen else None
     start = saved = mark = time.time()
     mark_seen, waited, losses, bins, joint_losses, motion_losses, rows = seen, 0.0, [], {}, [], [], []
     before, end, paces = seen, planned or args.samples, []  # clips seen at the last optimizer step, where the run is to end, its speed
     fetch = time.time()
-    for micro, (frames, actions, clips) in enumerate(loader, 1):
+    for micro, (frames, actions, clips, *scene) in enumerate(loader, 1):
         waited += time.time() - fetch
         rng = torch.Generator(device).manual_seed(args.seed * 1_000_003 + seen)  # the noise depends only on the position
         encode = frames.numel() > 0
@@ -604,6 +624,10 @@ def main() -> None:
             told = used if noisy is None else used & ~noisy
         if args.pose_dropout and action_input.robot:  # the last draw, so that all others stay those of a run without it
             feats[torch.rand(b, device=device, generator=rng) < args.pose_dropout, :, :POSE_NUMBERS] = 0
+        rough = None
+        if args.rough:
+            scene[0]["known"] &= (used & (torch.rand(b, device=device, generator=rng) >= args.rough_dropout)).cpu()
+            rough = guide.numbers(scene[0], vae.encode, device)
         errors, counts = [], None if frozen is None else (~frozen[clips]).float().to(device)
 
         def loss_fn(v: torch.Tensor, v_act: torch.Tensor | None = None) -> torch.Tensor:
@@ -619,7 +643,7 @@ def main() -> None:
                 e = e + args.motion_loss * e_motion
             return (e if counts is None else e * counts).mean() / args.accum
 
-        model.loss_backward(xt, sigma, feats, loss_fn, keep=keep, noisy=noisy)
+        model.loss_backward(xt, sigma, feats, loss_fn, keep=keep, noisy=noisy, rough=rough)
         seen += b
         if encode:
             latents.add(clips, x0, recorded)
