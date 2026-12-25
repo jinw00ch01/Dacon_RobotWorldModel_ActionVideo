@@ -195,14 +195,14 @@ class FlowTest(unittest.TestCase):
                     "chosen": "n1 0.75", "as_candidate": True, "reference": differences(against)}
             score = lambda prefix, holdout, arms: {(a, m): better.get(a.replace("_", " "), rough)[m].loc[IDS[:64]] for a in arms for m in vs.IDMS}
         else:
-            told = {"anchor": "t20", **differences(ours), **(vr.judge_look(ours) if what == "look" else {"PASS": vr.judge_unseen(ours)})}
+            told = {"anchor": "t20", **differences(ours), **({"PASS": vr.judge_unseen(ours)} if what == "gate" else vr.judge_look(ours))}
         told.update(lead or {})
-        out = d / ("gate" if what == "gate" else "look")
-        for folder in (out / "full" / "raw", d / "sub" / "raw" / "videos", d / "sub" / "anchor_t20" / "videos", d / "kept"):
-            folder.mkdir(parents=True)
-        (out / "look.json").write_text(json.dumps({"as_input": True, "as_candidate": first}))
-        (out / "repaint.json").write_text(json.dumps({"chosen": way, "as_candidate": way is not None}))
-        (out / f"{what}.json").write_text(json.dumps(told))
+        out = d / {"repaint": "look2"}.get(what, what)
+        for folder in {d / "look", d / "look2", out / "full" / "raw", d / "sub" / "raw" / "videos", d / "sub" / "anchor_t20" / "videos", d / "kept"}:
+            folder.mkdir(parents=True, exist_ok=True)
+        (d / "look" / "look.json").write_text(json.dumps({"as_input": True, "as_candidate": first}))
+        (d / "look2" / "repaint.json").write_text(json.dumps({"chosen": way, "as_candidate": way is not None}))
+        (out / f"{'look' if what == 'look2' else what}.json").write_text(json.dumps(told))
         cameras = {i: {"camera": [0.0] * 7, "zero": [0.0] * 6, "used": 9} for i in IDS[:64]}
         (out / "full" / "raw" / "cameras.json").write_text(json.dumps(cameras))
         (out / "run_args.json").write_text(json.dumps({"generator": "wmgen.arm.gen", "true_angles": True,
@@ -220,7 +220,7 @@ class FlowTest(unittest.TestCase):
         argv = ["verify_rough.py", what, *(["--gate", str(out), "--submission", str(d / "sub")] if what == "gate" else []),
                 *(["--painter", *way.replace(" ", " --level ").split()] if way else []), "--sure-points", "6"]
         with mock.patch.multiple(vs, SCORES=str(d), score=score, baselines=lambda: bases, check_eval=lambda sub, anchor, how: (how(sub), {})), \
-                mock.patch.multiple(vr, LOOK=str(out), check_set=lambda *a, **k: [], check_finder=lambda p: [], check_reference=lambda: [], windows=lambda: WHO,
+                mock.patch.multiple(vr, LOOK=str(d / "look"), AGAIN=str(d / "look2"), check_set=lambda *a, **k: [], check_finder=lambda p: [], check_reference=lambda: [], windows=lambda: WHO,
                                     clips=lambda root: some.get(root, IDS[:64]), reference=lambda: (base, usual), readings=lambda *names: usual,
                                     camera_errors=lambda *a: errors), \
                 mock.patch.dict(vr.FALLBACK, {vs.EVAL: str(d / "kept")}), mock.patch.dict(vr.RULE), mock.patch("time.sleep"), \
@@ -232,8 +232,9 @@ class FlowTest(unittest.TestCase):
         return report
 
     def test_look(self):
-        r = self.run_check("look")
-        self.assertEqual((r["problems"], r["state"], r["verdict"]), ([], "done", {"anchor": "t20", "as_input": True, "as_candidate": True}))
+        for what in ("look", "look2"):
+            r = self.run_check(what)
+            self.assertEqual((r["problems"], r["state"], r["verdict"]), ([], "done", {"anchor": "t20", "as_input": True, "as_candidate": True}))
         self.assertEqual(len(self.run_check("look", lead={"as_input": False, "T": {"mean": -0.01, "se": 0.0}})["problems"]), 2)
 
     def test_repaint(self):
@@ -286,12 +287,12 @@ class VideosTest(unittest.TestCase):
         video, _ = rough.rough_video(picture, measured(torch.from_numpy(a))[:16] + zero, camera, picture.shape[:2], source=1)
         write_mp4(video.numpy(), self.d / "set" / "raw" / "videos" / f"{i}.mp4")
 
-    def problems(self, way=None, **changed):
-        (self.d / "set" / "raw" / "gen_stats.json").write_text(json.dumps({**self.stats, **changed}))
-        (self.d / "set" / "raw" / "cameras.json").write_text(json.dumps(self.cameras))
+    def problems(self, way=None, folder="set", **changed):
+        (self.d / folder / "raw" / "gen_stats.json").write_text(json.dumps({**self.stats, **changed}))
+        (self.d / folder / "raw" / "cameras.json").write_text(json.dumps(self.cameras))
         root = str(self.d / "root")
         with mock.patch.dict(vr.FALLBACK, {root: str(self.d / "fallback")}), mock.patch.object(vs, "trained_with", lambda path: self.TRAINED):
-            return vr.check_set(str(self.d / "set"), str(self.d / "finder.pt"), root, way)
+            return vr.check_set(str(self.d / folder), str(self.d / "finder.pt"), root, way)
 
     def test_what_is_right_passes(self):
         self.assertEqual(self.problems(), [])
@@ -299,6 +300,17 @@ class VideosTest(unittest.TestCase):
     def test_other_settings(self):
         for change in ({"sure_points": 4}, {"not_trusted": []}, {"finished": []}, {"newer": ["hold_000001"]}, {"adapter": "other.pt"}, {"fallback": "elsewhere"}, {"cameras": "older.json"}):
             self.assertEqual(len(self.problems(**change)), 1, change)
+
+    def test_a_camera_below_the_desk(self):
+        """The first test on the 64 windows had some, later sets must not."""
+        i, a = "hold_000001", np.load(self.d / "root" / "actions" / "hold_000001.npy")
+        self.assertAlmostEqual(vr.height([-0.1, np.pi, 0, 0, 0, 0, 0.9]), 0.9)  # straight above, looking down
+        self.cameras[i] = {**self.cameras[i], "camera": [-0.1, 0.5, 0.0, 0.0, -0.1, 0.0, 0.9]}
+        self.draw(i, np.asarray(Image.open(self.d / "root" / "images" / f"{i}.png")), a)
+        self.assertIn("1 cameras look through the desk", self.problems()[0])
+        with mock.patch.object(vr, "LOOK", str(self.d)):
+            (self.d / "set").rename(self.d / "full")
+            self.assertEqual(self.problems(folder="full"), [])
 
     def test_other_videos(self):
         i, a = "hold_000001", np.load(self.d / "root" / "actions" / "hold_000001.npy")
@@ -333,7 +345,7 @@ class VideosTest(unittest.TestCase):
             write = lambda **kw: (raw / "repainted" / "gen_stats.json").write_text(json.dumps({**record, **kw}))
             write()
             self.assertEqual(self.problems(**top), [])
-            self.assertEqual(self.problems(**top, cameras=str(Path(vr.LOOK) / "full" / "raw" / "cameras.json")), [])
+            self.assertEqual(self.problems(**top, cameras=str(Path(vr.AGAIN) / "full" / "raw" / "cameras.json")), [])
             for change in ({"seed": 1}, {"abs_mode": "keep"}, {"newer": ["hold_000001"]}, {source: "elsewhere"}, {"adapter": "other.pt"}, {"guidance": 2.0}):
                 write(**change)
                 self.assertEqual(len(self.problems(**top)), 1, (painter, change))
