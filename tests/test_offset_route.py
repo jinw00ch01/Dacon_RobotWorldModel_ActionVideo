@@ -76,6 +76,7 @@ class RoutingTest(unittest.TestCase):
         old, new = (json.loads((REPO / "configs" / f"offset_envelope{n}.json").read_text()) for n in ("_turned", "_wrist"))
         self.assertEqual(old["turned_round"], new["turned_round"])
         self.assertEqual(new["wrist_corrected"], sorted(wrist.load_table()))
+        self.assertEqual((new["delta"], old["delta"]), (0.75, 0.75))
         for end in ("lo", "hi"):
             self.assertLessEqual({j for j in range(6) if old[end][j] != new[end][j]}, {wrist.ROLL})
         self.assertLessEqual(len(new["holdout_routed"]) / new["holdout_windows"], 0.05)

@@ -15,7 +15,7 @@
   3.4003,
   1.8619
  ],
- "delta": 0.5,
+ "delta": 0.75,
  "n_train_datasets": 116,
  "turned_round": [
   "paszea/so100_lego_2cam",
@@ -65,14 +65,7 @@
  ],
  "holdout_routed": [
   "hold_000003",
-  "hold_000004",
-  "hold_000006",
-  "hold_000079",
-  "hold_000085",
-  "hold_000091",
-  "hold_000108",
-  "hold_000145",
-  "hold_000180"
+  "hold_000085"
  ],
  "holdout_windows": 192,
  "holdout_flagged": [],
