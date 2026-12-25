@@ -11,6 +11,7 @@ python -m wmgen.arm.match_check --finder C:/Dacon/WM_Shared/arm/finder2/finder.p
 
 --model names a model that takes rough videos as an input (wmgen.c3.train). It has never been shown one in which two arms move. After the
 rule has been accepted this model makes the clips in which they do both ways too, and it uses the rule only if its T is not higher.
+With --rough-only it does so without the numbers of the commands, as its gate will (wmgen.c3.stage).
 """
 from __future__ import annotations
 
@@ -79,16 +80,17 @@ def read(windows: pd.DataFrame, gains: dict[str, pd.Series]) -> dict:
     return {**out, "checks": checks, "accepted": all(checks.values())}
 
 
-def with_model(adapter: Path, judge: str, windows: Path, out: Path) -> dict:
+def with_model(adapter: Path, judge: str, windows: Path, out: Path, rough_only: bool = False) -> dict:
     """The videos that this model makes of the clips in which two arms move, with the first arm alone and with both."""
-    t = {}
+    t, flags = {}, [*FLAGS, "--guidance", "0", *(["--rough-only"] if rough_only else [])]
     for way, more in (("first", []), ("both", ["--judge", judge])):
-        _, videos = gen_anchor("wmgen.c3.gen", adapter, windows, out / way, [*FLAGS, "--guidance", "0", *more])
+        _, videos = gen_anchor("wmgen.c3.gen", adapter, windows, out / way, [*flags, *more])
         score(videos, windows, out / way / "scores")
         t[way] = {m: x["T"] for m, x in tables(out / way / "scores").items()}
     d = {m: t["both"][m] - t["first"][m] for m in IDMS}
     both = sum(d.values()) / len(d)
-    return {"adapter": str(adapter), "judge": judge, "windows": len(both), "T": {way: {m: float(x.mean()) for m, x in by.items()} for way, by in t.items()},
+    return {"adapter": str(adapter), "judge": judge, "rough_only": rough_only, "windows": len(both),
+            "T": {way: {m: float(x.mean()) for m, x in by.items()} for way, by in t.items()},
             "both - first": {"mean": float(both.mean()), "se": float(both.sem()), **{m: float(x.mean()) for m, x in d.items()}}, "uses it": bool(both.mean() <= 0)}
 
 
@@ -100,12 +102,15 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--model", type=Path, default=None, help="adapter of a model with rough videos as an input, once the rule is accepted")
+    ap.add_argument("--rough-only", action="store_true", help="give this model the actions as numbers only where the camera is not known")
     args = ap.parse_args()
+    if args.rough_only and not args.model:
+        raise SystemExit("--rough-only is for --model")
     if args.model:
         if not json.loads((args.out / "check.json").read_text(encoding="utf-8"))["accepted"]:
             raise SystemExit("the rule was not accepted")
         out = args.out / f"{args.model.parent.name}_{args.model.stem}"
-        result = with_model(args.model, args.judge, args.out / "changed", out)
+        result = with_model(args.model, args.judge, args.out / "changed", out, args.rough_only)
         (out / "check.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
         return print(json.dumps(result, indent=1), flush=True)
     clips, both, first = (args.out / n for n in ("clips", "both", "first"))
