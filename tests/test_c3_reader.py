@@ -62,6 +62,20 @@ class SteerTest(unittest.TestCase):
             self.assertAlmostEqual(float(x.std()), rest[0] / ((1 - rest[0]) ** 2 + rest[0] ** 2) ** 0.5, delta=0.05)
         self.assertLess(len(asked), 8)
 
+    def test_the_long_step_has_its_own_guidance(self):
+        """The commanded clip is all ones and the one without commands all zeros: the first answer is 1 + g."""
+        class Told:
+            def velocity(self, lat, sigma, feats):
+                clean = feats.flatten(1).amax(1).view(-1, 1, 1, 1, 1)
+                return (lat[:, :, 1:] - clean) / sigma.view(-1, 1, 1, 1, 1)
+
+        first, feats = torch.zeros(1, 48, 1, 4, 4), torch.ones(1, 16, 18)
+        one_step = lambda **kw: gen.sample(Told(), first, feats, 30, 5.0, 3.0, 0, jump=0.01, **kw)[:, :, 1:].mean().item()
+        self.assertAlmostEqual(one_step(), 4.0, places=2)
+        self.assertAlmostEqual(one_step(first_guidance=0.0), 1.0, places=2)
+        whole = gen.sample(Told(), first, feats, 30, 5.0, 3.0, 0, jump=0.5, first_guidance=0.0)[:, :, 1:].mean().item()
+        self.assertAlmostEqual(whole, gen.sample(Told(), first, feats, 30, 5.0, 3.0, 0)[:, :, 1:].mean().item(), places=1)
+
     def test_push_is_limited_and_only_in_range(self):
         steer = gen.Steer(None, 100.0, limit=0.5, low=0.2, high=0.99)
         lat, v = torch.randn(2, 48, 5, 4, 4), torch.randn(2, 48, 4, 4, 4)
@@ -83,7 +97,7 @@ class SteerTest(unittest.TestCase):
                 return [x[:3, :1, :1, :1].expand(3, 17, 32, 32) for x in lat]
 
         images = [np.zeros((48, 64, 3), np.uint8)] * 2
-        fake = lambda model, first, feats, steps, shift, guidance, seed, steer, want, jump: torch.full((2, 48, 5, 2, 2), seed * 0.5 - 0.5)
+        fake = lambda model, first, feats, steps, shift, guidance, seed, steer, want, jump, first_guidance: torch.full((2, 48, 5, 2, 2), seed * 0.5 - 0.5)
         errors = {0: [0.3, 0.1], 1: [0.2, 0.4], 2: [0.5, 0.2]}
         score = lambda reader, x, want: torch.tensor(errors[int((float(x[0, 0, 0, 0, 0]) + 0.5) * 2)])
         notes = []

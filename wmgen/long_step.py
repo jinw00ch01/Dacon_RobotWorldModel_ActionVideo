@@ -5,6 +5,10 @@ that mean early, for one of these videos that the noise picks. A first step stra
 what the model is unsure about (where the arm will be), and the steps after it still draw the details from the noise. The
 score compares with the one true video, and on average the middle of the possible ones is nearer to it than a random one.
 It also saves the steps in between. After a jump far down the details stay blurred, so the level has to be tried out.
+
+With action guidance g the first answer is not that mean but mean + g (mean - mean without commands): the motion drawn (1 + g)
+times as large. A long step leaves the share 1 - jump of it in the state, so the first step can have a guidance of its own
+(--first-guidance).
 """
 from __future__ import annotations
 

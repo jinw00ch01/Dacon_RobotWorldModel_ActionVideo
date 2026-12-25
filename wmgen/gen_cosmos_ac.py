@@ -54,7 +54,7 @@ def base_embedding(device):
 def generate(transformer, embedder, vae, mean, inv_std, text, scheduler, image: np.ndarray, actions: np.ndarray,
              height: int, width: int, steps: int, guidance: float, seed: int, device,
              rel_joints: np.ndarray | None = None, null: str = "zero", auto_guidance: float = 0.0, base=None,
-             jump: float = 0.0) -> np.ndarray:
+             jump: float = 0.0, first_guidance: float | None = None) -> np.ndarray:
     feats = action_features(actions, rel_joints)[None].to(device, torch.bfloat16)
     act_D, act_3D = embedder(feats)
     if null == "hold":  # null = hold the first commanded pose for all 16 steps
@@ -70,7 +70,7 @@ def generate(transformer, embedder, vae, mean, inv_std, text, scheduler, image: 
                     generator=torch.Generator().manual_seed(seed), guidance=guidance, null_D=null_D, null_3D=null_3D,
                     action_tok=embedder.tokens(feats), null_tok=embedder.tokens(null_feats),
                     auto_guidance=auto_guidance, base_D=None if base is None else base[0],
-                    base_3D=None if base is None else base[1], jump=jump)
+                    base_3D=None if base is None else base[1], jump=jump, first_guidance=first_guidance)
     frames = ca.decode_latents(vae, mean, inv_std, lat)[0, :, :NUM_FRAMES]
     frames = F.interpolate(frames.permute(1, 0, 2, 3), size=image.shape[:2], mode="bicubic", align_corners=False)
     frames = ((frames.clamp(-1, 1) + 1) * 127.5).round().byte().permute(0, 2, 3, 1).cpu().numpy()
@@ -99,6 +99,7 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--guidance", type=float, default=0.0)
     ap.add_argument("--jump", type=float, default=0.0, help="noise level that the first step reaches (0: the sampler's own steps)")
+    ap.add_argument("--first-guidance", type=float, default=None, help="guidance of that long first step (default: as the others)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--abs-mode", choices=["keep", "auto", "liftlo", "rel"], default="keep",
@@ -156,7 +157,8 @@ def main() -> None:
         t0 = time.time()
         cands = [generate(transformer, embedder, vae, mean, inv_std, text, scheduler, image, actions,
                           args.height, args.width, args.steps, args.guidance, args.seed + 997 * j, device, rel_joints,
-                          null=args.null, auto_guidance=args.auto_guidance, base=base, jump=args.jump)
+                          null=args.null, auto_guidance=args.auto_guidance, base=base, jump=args.jump,
+                          first_guidance=args.first_guidance)
                  for j in range(max(args.navg, args.best_of))]
         if args.navg > 1:
             frames = np.mean(np.stack(cands).astype(np.float32), axis=0).round().astype(np.uint8)
@@ -173,7 +175,7 @@ def main() -> None:
         times.append(time.time() - t0)
         write_mp4(frames, out)
     stats = {"adapter": str(args.adapter), "adapter_step": state["step"], "steps": args.steps,
-             "guidance": args.guidance, **({"jump": args.jump} if args.jump else {}), "null": args.null, "auto_guidance": args.auto_guidance, "seed": args.seed,
+             "guidance": args.guidance, **({"jump": args.jump, "first_guidance": args.first_guidance} if args.jump else {}), "null": args.null, "auto_guidance": args.auto_guidance, "seed": args.seed,
              "abs_mode": args.abs_mode, "envelope": str(env_path) if env_path else None, "routed": routed,
              "convert_newer": args.convert_newer, "newer": newer,
              "navg": args.navg, "best_of": args.best_of, "select_idm": str(args.select_idm) if args.best_of > 1 else None,
