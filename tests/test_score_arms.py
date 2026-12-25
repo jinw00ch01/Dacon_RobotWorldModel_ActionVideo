@@ -2,11 +2,14 @@ import os
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import torch
 
-from tools.verify.score_arms import finished, merge, refuse_eval
+from tools.verify.score_arms import finished, merge, refuse_eval, true_features
+from wmgen.video_io import write_mp4
 
 
 class ScoreArmsTest(unittest.TestCase):
@@ -27,6 +30,26 @@ class ScoreArmsTest(unittest.TestCase):
             self.assertFalse(finished([part, os.path.join(d, "other.csv")], d))
             os.utime(video, (1e9, 1e9))  # the video was generated again after it had been scored
             self.assertFalse(finished([part], d))
+
+    def test_the_features_of_a_true_video_are_computed_once(self):
+        class Scorer:
+            asked = 0
+
+            def feats(self, frames):
+                self.asked += 1
+                x = torch.tensor([float(np.mean(f)) for f in frames])
+                return x[:, None], x[:2]
+
+        with tempfile.TemporaryDirectory() as d:
+            paths, scorer = [os.path.join(d, f"{c}.mp4") for c in "abc"], Scorer()
+            for path, grey in zip(paths, (40, 40, 200)):
+                write_mp4(np.full((16, 48, 64, 3), grey, np.uint8), Path(path))
+            first, same, other = (true_features(scorer, p, d) for p in paths)
+            self.assertEqual(scorer.asked, 2)  # b holds the same video as a under another name
+            self.assertTrue(all(torch.equal(x, y) for x, y in zip(first, same)))
+            self.assertEqual([tuple(x.shape) for x in first], [(16, 1), (2,)])
+            self.assertGreater(float((other[0] - first[0]).min()), 100)
+            self.assertFalse([f for f in os.listdir(d) if ".tmp" in f])
 
     def test_parts_merge_only_when_all_are_there(self):
         with tempfile.TemporaryDirectory() as d:
