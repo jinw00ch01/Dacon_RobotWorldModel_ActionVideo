@@ -1,4 +1,6 @@
 """The Cosmos3 trainer and generator end to end on a tiny random model and two synthetic episodes (CPU)."""
+import contextlib
+import io
 import json
 import os
 import re
@@ -315,6 +317,11 @@ class TrainAndGenerateTest(unittest.TestCase):
             for pool in (0, 4):
                 call(reader, "--latents", ahead, "--plan", out / "plan.npz", "--clips", 0, 10, "--val-latents", self.root / "holdout.pt",
                      "--steps", 3, "--batch", 4, "--width", 16, "--dim", 64, "--log-every", 2, "--pool", pool, "--out", self.root / "r.pt")
+            held = io.StringIO()
+            with mock.patch.object(reader.cl, "frozen_clips", lambda plan: np.arange(len(plan["episode"])) < 7), contextlib.redirect_stdout(held):
+                call(reader, "--latents", ahead, "--plan", out / "plan.npz", "--clips", 0, 10, "--val-latents", self.root / "holdout.pt",
+                     "--steps", 1, "--batch", 2, "--width", 16, "--dim", 64, "--skip-frozen", "--out", self.root / "r2.pt")
+            self.assertEqual(json.loads(held.getvalue().splitlines()[0])["train"], 3)  # clips 7, 8 and 9 of the ten
         net = reader.load(self.root / "r.pt", "cpu")
         self.assertEqual(net(b[:3].float(), torch.zeros(3))[0].shape, (3, 16, 6))
 

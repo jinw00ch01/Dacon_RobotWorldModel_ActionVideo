@@ -9,6 +9,7 @@ import torch
 
 from wmgen.c3 import gen, pose
 from wmgen.c3 import reader as rd
+from wmgen.c3 import weights as wt
 from wmgen.mirrored import MIRRORED
 
 TAU = 0.5  # noise of the measured "action" in the Gaussian example
@@ -44,6 +45,23 @@ class SteerTest(unittest.TestCase):
                 self.assertAlmostEqual(float(x.mean()), a / (1 + TAU**2), delta=0.05)
                 self.assertAlmostEqual(float(x.std()), (TAU**2 / (1 + TAU**2)) ** 0.5, delta=0.05)
 
+    def test_a_long_first_step_stays_nearer_to_the_mean(self):
+        first, feats, asked = torch.zeros(1, 48, 1, 16, 20), torch.zeros(1, 16, 18), []
+
+        class World(GaussianWorld):
+            def velocity(self, lat, sigma, feats):
+                asked.append(float(sigma[0]))
+                return super().velocity(lat, sigma, feats)
+
+        for jump in (0.9, 0.5):
+            asked.clear()
+            x = gen.sample(World(), first, feats, 30, 5.0, 0.0, 0, jump=jump)[:, :, 1:]
+            levels = wt.make_scheduler(30, 5.0).sigmas[:-1].tolist()
+            rest = [s for s in levels if s <= jump]
+            self.assertTrue(np.allclose(asked, [levels[0], *rest], atol=1e-3), asked)
+            self.assertAlmostEqual(float(x.std()), rest[0] / ((1 - rest[0]) ** 2 + rest[0] ** 2) ** 0.5, delta=0.05)
+        self.assertLess(len(asked), 8)
+
     def test_push_is_limited_and_only_in_range(self):
         steer = gen.Steer(None, 100.0, limit=0.5, low=0.2, high=0.99)
         lat, v = torch.randn(2, 48, 5, 4, 4), torch.randn(2, 48, 4, 4, 4)
@@ -65,7 +83,7 @@ class SteerTest(unittest.TestCase):
                 return [x[:3, :1, :1, :1].expand(3, 17, 32, 32) for x in lat]
 
         images = [np.zeros((48, 64, 3), np.uint8)] * 2
-        fake = lambda model, first, feats, steps, shift, guidance, seed, steer, want: torch.full((2, 48, 5, 2, 2), seed * 0.5 - 0.5)
+        fake = lambda model, first, feats, steps, shift, guidance, seed, steer, want, jump: torch.full((2, 48, 5, 2, 2), seed * 0.5 - 0.5)
         errors = {0: [0.3, 0.1], 1: [0.2, 0.4], 2: [0.5, 0.2]}
         score = lambda reader, x, want: torch.tensor(errors[int((float(x[0, 0, 0, 0, 0]) + 0.5) * 2)])
         notes = []

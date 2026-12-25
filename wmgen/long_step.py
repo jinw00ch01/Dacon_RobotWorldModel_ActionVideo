@@ -1,0 +1,22 @@
+"""A long first step for the flow samplers of wmgen.cosmos_ac and wmgen.c3.gen (--jump).
+
+From pure noise the model predicts the mean of all videos that fit the image and the commands. The usual small steps leave
+that mean early, for one of these videos that the noise picks. A first step straight to noise level `jump` keeps the mean in
+what the model is unsure about (where the arm will be), and the steps after it still draw the details from the noise. The
+score compares with the one true video, and on average the middle of the possible ones is nearer to it than a random one.
+It also saves the steps in between. After a jump far down the details stay blurred, so the level has to be tried out.
+"""
+from __future__ import annotations
+
+
+def landing(scheduler, jump: float) -> int:
+    """Index of the scheduler's first noise level at or below `jump` (0: no long step; below its last step: one step in all)."""
+    return next(i for i, s in enumerate(scheduler.sigmas.tolist()) if s <= jump) if jump else 0
+
+
+def step(scheduler, i: int, land: int, v, t, x):
+    """What scheduler.step does, except that step 0 ends at level `land`. The caller leaves out the steps between the two."""
+    if i >= land:
+        return scheduler.step(v, t, x, return_dict=False)[0]
+    scheduler.set_begin_index(land)
+    return x + float(scheduler.sigmas[land] - scheduler.sigmas[0]) * v
