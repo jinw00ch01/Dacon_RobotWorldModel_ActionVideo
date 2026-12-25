@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -128,6 +129,24 @@ class CameraTest(unittest.TestCase):
         many = finder.solve(q, places.expand(3, -1, -1, -1), torch.full((3, 9, 2), 0.005, dtype=torch.float64), mass.expand(3, -1, -1))
         self.assertAlmostEqual(float(many["cost"]), float(found["cost"]), places=3)
 
+    def test_no_camera_looks_through_the_desk(self):
+        """The arm bends in a plane, so a camera behind it and below the desk sees nearly the same picture."""
+        q = torch.tensor([0, 40, 70, 30, 0, 10], dtype=torch.float64)
+        camera, middle, flip = camera_above(35, 45, 1.0), body.marks(q).mean(0), torch.diag(torch.tensor([1.0, 1.0, -1.0], dtype=torch.float64))
+        turn = flip @ body.rotation(camera[1:4]) @ torch.diag(torch.tensor([1.0, -1.0, 1.0], dtype=torch.float64))  # the arm's plane has y = 0
+        below = torch.cat([camera[:1], finder.rotation_vector(turn), body.to_camera(camera, middle) - turn @ middle])
+        height = lambda c: float(-(body.rotation(c[1:4]).T @ c[4:7])[2])
+        self.assertLess(height(below), -0.3)
+        u, _ = body.project(camera, body.marks(q))
+        self.assertLess(float((body.project(below, body.marks(q))[0] - u).norm(dim=-1).median()) * 640, 15)
+        seen = u[:, None], torch.full((9, 1), 0.01, dtype=torch.float64), torch.ones(9, 1, dtype=torch.float64)
+        start = torch.nn.functional.pad(below, (0, 4))[None]
+        free = finder.solve(q, *seen, replace(finder.Prior(), height=-9.0), start=start)
+        self.assertLess(height(free["camera"]), -0.2)
+        self.assertGreaterEqual(int(free["used"].sum()), 8)
+        self.assertGreater(height(finder.solve(q, *seen, start=start)["camera"]), 0)
+        self.assertAlmostEqual(height(finder.solve(q, *seen)["camera"]), height(camera), delta=0.1)
+
     def test_cameras_of_a_dataset_that_was_filmed_from_two_sides(self):
         a, b, rng = camera_above(), camera_above(200, 60, 1.0), np.random.default_rng(0)
         q, episode, u = [], [], []
@@ -157,17 +176,20 @@ class CameraTest(unittest.TestCase):
                          {"names": (len(t["names"]),), "dataset": (n,), "episode": (n,), "camera": (n, 7), "zero": (n, 6), "share": (n,)})
         self.assertLessEqual({str(x) for x in t["names"]}, set(json.loads((REPO / "configs" / "arm_fits.json").read_text(encoding="utf-8"))))
 
-    def test_disturbed_cameras_repeat_and_stay_near(self):
+    def test_disturbed_cameras_repeat_and_most_stay_near(self):
         camera, zero = camera_above(), torch.zeros(6, dtype=torch.float64)
         errors = []
-        for k in range(12):
+        for k in range(40):
             c, z = cameras.disturbed(REST, camera, zero, np.random.default_rng([0, k]))
             again, _ = cameras.disturbed(REST, camera, zero, np.random.default_rng([0, k]))
             self.assertTrue(torch.equal(c, again))
             a, b = body.project(camera, body.marks(REST))[0], body.project(c, body.marks(REST + z))[0]
             errors.append(float((a - b).norm(dim=-1).mean()) * 640)
-        self.assertGreater(np.median(errors), 0.5)
-        self.assertLess(np.median(errors), 15)
+        self.assertGreater(np.median(errors), 5)
+        self.assertLess(np.median(errors), 30)
+        self.assertGreater(np.quantile(errors, 0.95), 80)  # some belong to something else than the arm
+        c = cameras.wrong(REST, camera, np.random.default_rng(1))
+        self.assertGreater(body.to_camera(c, body.marks(REST))[:, 2].min(), 0.05)  # still in front of the camera
 
 
 class FitTest(unittest.TestCase):

@@ -146,6 +146,7 @@ class Prior:
     focal: tuple[float, float] = (math.log(0.9), 0.12)  # log of the focal length in picture widths
     zero: tuple[float, ...] = (4.0, 4.0, 4.0, 5.0)  # standard deviations of lift, elbow, wrist flex, wrist roll in degrees
     least: float = 3 / 640  # no point is trusted to be better than this
+    height: float = 0.05  # meters above the robot's foot: a camera does not look through the desk
 
 
 def first_cameras() -> torch.Tensor:
@@ -180,7 +181,9 @@ def solve(q: torch.Tensor, places: torch.Tensor, errors: torch.Tensor, mass: tor
     start from again}.
 
     Levenberg-Marquardt from cameras all around. At every step each point is compared with that of its peaks that fits best, so
-    points found on another arm do not count.
+    points found on another arm do not count. The nine points nearly lie in one plane, the one in which the arm bends, so a single
+    picture has almost the same answer twice: a camera in front of the arm and above it, and one behind it and below it. Only the
+    desk tells them apart (Prior.height).
     """
     q, places, errors, mass = (t.double().cpu() for t in (q, places, errors, mass))
     if places.dim() == 3:
@@ -203,11 +206,12 @@ def solve(q: torch.Tensor, places: torch.Tensor, errors: torch.Tensor, mass: tor
 
     def residuals(v, u, s, w):  # (S, 11) against the peaks (S, pictures, views, 9, ...) -> (S, R)
         p, z = seen(v)
+        height = middle[2:] - (body.rotation(v[:, 1:4])[:, :, 2] * v[:, 4:7]).sum(1, keepdim=True)
         r = (p[:, :, None] - u) / s[..., None]
         n = (r.pow(2).sum(-1) + 1e-12).sqrt()
         robust = torch.where(n < 2, torch.ones_like(n), (2 * (2 * n - 2).clamp_min(1e-6)).sqrt() / n)  # Huber
         return torch.cat([(r * (robust * (w * weight).sqrt())[..., None]).flatten(1), (F.softplus((0.08 - z) * 40) / 4).flatten(1),
-                          ((v[:, :1] - prior.focal[0]) / prior.focal[1]), v[:, 7:] / spread], 1)
+                          F.softplus((prior.height - height) * 100), ((v[:, :1] - prior.focal[0]) / prior.focal[1]), v[:, 7:] / spread], 1)
 
     def nearest(v):  # for every point its peak that fits best to the cameras v
         far = (seen(v)[0][:, :, None, :, None] - places).pow(2).sum(-1) / errors**2
