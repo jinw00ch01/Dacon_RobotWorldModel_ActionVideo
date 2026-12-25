@@ -161,6 +161,24 @@ class TrainAndGenerateTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "rough"):
             self.train(out, 32)
 
+        # a copy of its end goes on in a new folder with a motion loss, as R3 does with R1
+        longer, net = self.root / "longer", reader.Reader(48, width=16, dim=64, blocks=1, layers=1, grid=(1, 2))
+        with torch.no_grad():
+            net.head[1].weight.normal_(0, 0.1)
+        torch.save({"ema": net.state_dict(), "config": net.config}, self.root / "reader.pt")
+        for folder in (longer, self.root / "as_before"):
+            shutil.copytree(out, folder)
+        more = ["--rough", "--motion-reader", str(self.root / "reader.pt"), "--motion-loss", "0.1"]
+        with self.assertRaisesRegex(SystemExit, "motion_loss"):
+            self.train(longer, 32, *more)
+        log = self.train(longer, 32, *more, "--change-settings")
+        self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [8, 16, 24])
+        self.train(self.root / "as_before", 32, "--rough")
+        a, b, start = (torch.load(d / "resume.pt", weights_only=False) for d in (longer, self.root / "as_before", out))
+        self.assertEqual((a["step"], a["seen"], a["fresh_at"]), (start["step"] + 2, 32, start["fresh_at"]))
+        self.assertEqual((b["step"], b["seen"]), (a["step"], a["seen"]))
+        self.assertGreater(max(float((a["params"][n] - b["params"][n]).abs().max()) for n in a["params"]), 0)  # the loss counts
+
         # against the run without rough videos, on the same windows; the camera is looked for once in every first picture
         asked = []
 
