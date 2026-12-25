@@ -278,20 +278,11 @@ class RulesTest(unittest.TestCase):
     def test_two_arms_move_only_where_that_was_measured(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(vs, "SCORES", d), mock.patch.object(vr, "JUDGE", str(Path(d) / "judge.pt")):
             Path(vr.JUDGE).write_text("weights")
-            model = str(Path("runs") / "r1" / "adapter_0064000.pt")
-            write = lambda name, **kw: (Path(d) / f"rough_{name}.json").write_text(json.dumps({"state": "done", "sha256": vr.sha256(vr.JUDGE), **kw}))
-            asked = lambda: [len(vr.may_move_both(judge, m)) for judge, m in (("j1", None), ("j1", model), (None, model))]
-            self.assertEqual(asked(), [1, 1, 0])
-            write("both", verdict={"accepted": True})
-            self.assertEqual(asked(), [0, 1, 1])  # this model has not looked yet: then nobody knows, with the option or without it
-            write("both_r1_adapter_0064000", state="videos checked")
-            self.assertEqual(asked(), [0, 1, 1])
-            for uses, problems in ((False, [0, 1, 0]), (True, [0, 0, 1])):
-                write("both_r1_adapter_0064000", verdict={"uses_it": uses})
-                self.assertEqual(asked(), problems)
-            for other in ({"verdict": {"accepted": False}}, {"verdict": {"accepted": True}, "state": "waiting"}, {"verdict": {"accepted": True}, "sha256": "x"}):
-                write("both", **other)
-                self.assertEqual(asked(), [1, 1, 0])
+            self.assertEqual(len(vr.may_move_both()), 1)
+            for change, problems in (({}, 0), ({"verdict": {"accepted": False}}, 1), ({"state": "waiting"}, 1), ({"sha256": "x"}, 1)):
+                report = {"state": "done", "sha256": vr.sha256(vr.JUDGE), "verdict": {"accepted": True}, **change}
+                (Path(d) / "rough_both.json").write_text(json.dumps(report))
+                self.assertEqual(len(vr.may_move_both()), problems, change)
 
     def test_rows_of_clips_with_the_same_video(self):
         with tempfile.TemporaryDirectory() as d:
@@ -510,9 +501,9 @@ class FlowTest(unittest.TestCase):
         for judged in ({"verdict": {"accepted": False}}, {"state": "waiting"}, {"sha256": "x"}):
             self.assertIn("what was measured says no", self.run_check("gate", way=way, two_arms=good, judged=judged)["problems"][0])
 
-    def both(self, uses=None, lead=None, **wrong):
-        """The check of the rule for two arms, or of the look of a model at it (uses: does it use it?), with the videos and the scores replaced.
-        lead: what the lead's check.json has instead. wrong: {file in the lead's folder: what is in it}"""
+    def both(self, lead=None, **wrong):
+        """The check of the rule for two arms, with the videos and the scores replaced. lead: what the lead's check.json has instead.
+        wrong: {file in the lead's folder: what is in it}"""
         with tempfile.TemporaryDirectory() as tmp:
             d, w, asked = Path(tmp), pd.read_csv(vr.TRIED), []
             w.insert(0, "sample_id", [f"arm_{i:06d}" for i in range(288)])
@@ -523,28 +514,22 @@ class FlowTest(unittest.TestCase):
                     (d / folder / part).mkdir(parents=True)
                     for i in names:
                         (d / folder / part / f"{i}.{end}").write_text(i)
-            gain = {m: pd.Series(np.linspace(-0.05, 0.01, len(some)) + (uses is False) * 0.04, some) for m in vs.IDMS}
+            gain = {m: pd.Series(np.linspace(-0.05, 0.01, len(some)), some) for m in vs.IDMS}
             told = match_check.read(w.set_index("sample_id"), gain)
-            if uses is not None:
-                both = {"mean": float(gain["idm_v1"].mean()), "se": float(gain["idm_v1"].sem()), "idm_v1": float(gain["idm_v1"].mean())}
-                told = {"windows": len(some), "rough_only": True, "both - first": both, "uses it": uses}
-            model = str(d / "r1" / "adapter_0064000.pt")
             files = {"clips/windows.csv": w.to_csv(index=False), "both/cameras.json": json.dumps(found), "check.json": json.dumps({**told, **(lead or {})}),
-                     "first/known.json": json.dumps({i: {**found[i], "second": None} for i in some}), "judge.pt": "weights",
-                     "r1/log.jsonl": json.dumps({"clip": 64000, "val": {"act_0.3": 0.2, "rough_0.3": 0.1}})}
+                     "first/known.json": json.dumps({i: {**found[i], "second": None} for i in some}), "judge.pt": "weights"}
             for name, text in {**files, **wrong}.items():
-                (d / (vr.own_look(model) if uses is not None and name == "check.json" else "") / name).parent.mkdir(parents=True, exist_ok=True)
-                (d / (vr.own_look(model) if uses is not None and name == "check.json" else "") / name).write_text(text)
+                (d / name).parent.mkdir(parents=True, exist_ok=True)
+                (d / name).write_text(text)
             table = lambda x: pd.DataFrame({"T": x})
             score = lambda prefix, holdout, arms: asked.append((prefix, holdout, arms)) or {
                 **{("first", m): table(0 * gain[m]) for m in vs.IDMS}, **{("both", m): table(gain[m]) for m in vs.IDMS}}
             sets = lambda *a, **k: asked.append((a, k)) or []
-            argv = ["verify_rough.py", "both", *(["--model", model] if uses is not None else [])]
-            with mock.patch.multiple(vs, SCORES=str(d), score=score, check_settings=sets, trained_with=lambda path: {"rough": True}), \
+            with mock.patch.multiple(vs, SCORES=str(d), score=score), \
                     mock.patch.multiple(vr, BOTH=str(d), JUDGE=str(d / "judge.pt"), check_set=sets, check_judge=lambda p: [], the_finder=lambda: "finder.pt"), \
-                    mock.patch("time.sleep"), mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+                    mock.patch("time.sleep"), mock.patch.object(sys, "argv", ["verify_rough.py", "both"]), contextlib.redirect_stdout(io.StringIO()):
                 code = vr.main()
-            report = json.loads((d / f"rough_both{'_r1_adapter_0064000' if uses is not None else ''}.json").read_text())
+            report = json.loads((d / "rough_both.json").read_text())
             self.assertEqual((code, report["state"], report["sha256"]), (int(bool(report["problems"])), "done", vr.sha256(d / "judge.pt")))
             return report, [(tuple(str(x).replace(str(d), "") for x in a), k) if isinstance(a, tuple) else a for a, *_, k in asked]
 
@@ -558,13 +543,6 @@ class FlowTest(unittest.TestCase):
         for lead, n in (({"accepted": False}, 1), ({"two arms move in": 47}, 1), ({"T, others": 0.5}, 1), ({"T, robots with another arm": {"windows": 191, "upper": 0.0}}, 2),
                         ({"without what was known": {"T, robots with another arm": {"idm_v1": 1.0}, "T, others": 1.0}}, 2)):
             self.assertEqual(len(self.both(lead=lead)[0]["problems"]), n, lead)
-
-    def test_the_look_of_a_model_at_two_arms(self):
-        for uses in (True, False):
-            r, asked = self.both(uses=uses)
-            self.assertEqual((r["problems"], r["verdict"]["uses_it"], r["verdict"]["windows"], len(asked)), ([], uses, 48, 3))
-        for lead in ({"windows": 47}, {"uses it": False}, {"both - first": {"mean": 1.0}}, {"rough_only": False}):
-            self.assertEqual(len(self.both(uses=True, lead=lead)[0]["problems"]), 1, lead)
 
     def test_what_the_gate_got_wrong(self):
         self.assertIn("PASS is True", self.run_check("gate", gain=0.01, lead={"PASS": True}, verdict={"PASS": False})["problems"][0])
@@ -759,26 +737,29 @@ class VideosTest(unittest.TestCase):
         one = lambda scores=(0.0, -0.5), **kw: kept(camera, scores=list(scores), second=None, **kw)
         two = lambda other=moved, points=9, scores=(0.0, 0.5): kept(camera, scores=list(scores), second=kept(other, used=points))
 
-        def problems(cameras, scores=(0.0, 0.5), points=9, times=1):
-            """-> number of problems, of clips in which two arms move, and of pictures that we have looked at"""
+        def problems(cameras, better=0.5, points=9, times=1):
+            """better: by how much our judge prefers the second answer, or what it says when it is asked several times
+            -> number of problems, of clips in which two arms move, and of pictures that we have looked at"""
             looked, answer = [], lambda camera, points=9: {"camera": camera, "zero": zero, "used": torch.ones(points)}
-            look_again = lambda looker, picture, q: looked.append(1) or (answer(camera), answer(moved, points), list(scores))
+            look_again = lambda looker, picture, q: looked.append(1) or (answer(camera), answer(moved, points), np.atleast_1d(better))
             (made / "cameras.json").write_text(json.dumps(cameras))
             with mock.patch.multiple(vr, careful=lambda *a: None, two_answers=look_again, the_finder=lambda: "finder.pt", LOOKED={}), contextlib.redirect_stdout(io.StringIO()):
                 for _ in range(times):
                     bad, second = vr.two_arms(str(self.d / "set"), str(root), "judge.pt")
             return len(bad), len(second), len(looked)
 
-        self.assertEqual(problems({i: one() for i in ids}, scores=(0.0, -0.5)), (0, 0, 3))  # every 8th
+        self.assertEqual(problems({i: one() for i in ids}, better=-0.5), (0, 0, 3))  # every 8th
         self.assertEqual(problems({i: two() for i in ids}), (0, 20, 20))  # all with two arms
         self.assertEqual(problems({i: two() for i in ids}, times=3), (0, 20, 20))  # and only once
-        self.assertEqual(problems({i: two() for i in ids}, scores=(0.0, -0.1)), (1, 20, 20))  # the first answer is better
+        self.assertEqual(problems({i: two() for i in ids}, better=-0.1), (1, 20, 20))  # the first answer is better
+        self.assertEqual(problems({i: two() for i in ids}, better=[-0.1, -0.2, 0.1]), (0, 20, 20))  # nobody knows: rounding decides
         self.assertEqual(problems({i: two() for i in ids}, points=4), (1, 20, 20))
+        self.assertEqual(problems({i: two() for i in ids}, better=[-0.1, -0.2, 0.1], points=4), (1, 20, 20))
         self.assertEqual(problems({i: two(other=camera) for i in ids}), (1, 20, 20))  # another second arm
         self.assertEqual(problems({i: two(other=camera if i in ids[:2] else moved) for i in ids}), (0, 20, 20))
         self.assertEqual(problems({i: one((0.0, 0.5)) for i in ids}, points=4), (0, 0, 20))  # too few points must be the reason
         self.assertEqual(problems({i: one((0.0, 0.5)) for i in ids}), (1, 0, 20))
-        self.assertEqual(problems({i: one((0.0, 0.5), used=4) for i in ids}, scores=(0.0, -0.5)), (0, 0, 3))  # nobody uses this camera
+        self.assertEqual(problems({i: one((0.0, 0.5), used=4) for i in ids}, better=-0.5), (0, 0, 3))  # nobody uses this camera
         self.assertEqual(problems({i: two(points=4) if i == ids[0] else two() for i in ids}), (1, 20, 20))  # against the rule by its own record
         self.assertEqual(problems({i: two(scores=(0.5, 0.0)) if i == ids[0] else two() for i in ids}), (1, 20, 20))
         self.assertEqual(problems({i: kept(camera) for i in ids}), (1, 0, 0))  # made without the judge
@@ -885,7 +866,7 @@ class InputTest(unittest.TestCase):
         self.cameras[self.ids[3]]["used"] = 4
         self.before = json.loads(json.dumps(self.cameras))
 
-    def problems(self, val=None, clips=16, registered=None, **changed):
+    def problems(self, val=None, clips=16, **changed):
         val = {"act_0.3": 0.3, "act_1.0": 0.2, "act_skill": 0.5, "act_motion_0.3": 9.0, "rough_0.3": 0.31, "rough_1.0": 0.18, "bare_0.3": 0.1, **(val or {})}
         rows = [{"step": 1, "clip": 8, "val": {**val, "act_0.3": 0.1}}, {"step": 2, "clip": 16, "loss": 0.1}, {"step": 2, "clip": 16, "val": val}]
         (self.d / "log.jsonl").write_text("\n".join(map(json.dumps, rows)))
@@ -895,7 +876,7 @@ class InputTest(unittest.TestCase):
         (self.d / "before.json").write_text(json.dumps(self.before))
         root = str(self.d / "root")
         with mock.patch.object(vs, "expected_notes", lambda *a: {}), mock.patch.dict(vr.FOUND, {root: str(self.d / "before.json")}):
-            return vs.check_settings(str(self.d), str(self.d / "a.pt"), {"abs_mode": "auto", "judge": registered}, root, {"rough": True})
+            return vs.check_settings(str(self.d), str(self.d / "a.pt"), {"abs_mode": "auto"}, root, {"rough": True})
 
     def test_the_numbers_are_left_out_if_the_last_validation_says_so(self):
         self.assertEqual(self.problems(), [])
@@ -914,16 +895,7 @@ class InputTest(unittest.TestCase):
         self.before = {}  # nobody has looked at these pictures before
         self.assertEqual(self.problems(), [])
         self.cameras[self.ids[0]]["camera"] = [-0.1, 0.5, 0.0, 0.0, -0.1, 0.0, 0.9]
-        self.cameras[self.ids[1]]["second"] = {**self.cameras[self.ids[0]]}
-        self.assertIn("2 cameras look through the desk", self.problems()[0])
-
-    def test_two_arms(self):
-        judge = self.d / "judge.pt"
-        judge.write_text("weights")
-        made = {"judge": str(judge), "judge_sha256": vr.sha256(judge), "second": [self.ids[1]]}
-        with mock.patch.dict(vr.JUDGES, {"j1": str(judge)}), mock.patch.object(vr, "two_arms", lambda folder, root, judge, made: ([], [self.ids[1]])):
-            self.assertEqual((self.problems(registered="j1", **made), len(self.problems(registered="j1"))), ([], 3))
-            self.assertEqual([len(self.problems(registered="j1", **{**made, k: "x"})) for k in made], [1, 1, 1])
+        self.assertIn("1 cameras look through the desk", self.problems()[0])
 
 
 class FinderTest(unittest.TestCase):

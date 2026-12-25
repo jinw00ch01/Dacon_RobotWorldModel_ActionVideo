@@ -265,9 +265,8 @@ class WholeCheckTest(unittest.TestCase):
 
     STEPS = ("g0", "g1", "g2", "g3", "choice", "full", "shift", "rel", "newer", "verdict")  # as the gate writes them
 
-    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True, more=(), both=(None, None)):
-        """-> exit code, report, what was scored, the guidances and ways of reading that the sets were compared with. more: options of the check.
-        both: whether two arms may move, as measured without a model and with this one"""
+    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True):
+        """-> exit code, report, what was scored, the guidances and ways of reading that the sets were compared with"""
         with tempfile.TemporaryDirectory() as tmp:
             root, asked, compared, steps = Path(tmp), [], [], iter(self.STEPS)
             gate, sweep, run, sub = (root / n for n in ("c3_gates/r1", "c3_gates/r1_guidance", "runs/r1", "sub"))
@@ -276,10 +275,6 @@ class WholeCheckTest(unittest.TestCase):
             (run / "finder.pt").write_text(finder)
             (root / "finder.pt").write_text("accepted")
             (sub / "submission_x.csv").write_text("x")
-            (root / "judge.pt").write_text("weights")
-            for name, verdict in (("rough_both", {"accepted": both[0]}), ("rough_both_r1_a", {"uses_it": both[1]})):
-                if None not in verdict.values():
-                    (root / f"{name}.json").write_text(json.dumps({"state": "done", "sha256": verify_rough.sha256(root / "judge.pt"), "verdict": verdict}))
             for folder, text in ((root / "best", "the same"), (sub / "raw" / "videos", "another")):
                 folder.mkdir(parents=True)
                 for i in range(3):
@@ -311,13 +306,13 @@ class WholeCheckTest(unittest.TestCase):
                 return {(a, m): scores(n).set_index("sample_id").drop(columns="user").assign(T=self.T.get(a, 0), visual=0.1) for a in arms for m in vs.IDMS}
 
             base = {p: {m: scores(n).set_index("sample_id").drop(columns="user").assign(T=0.2, visual=0.1) for m in vs.IDMS} for p, n in (("full", 192), ("shift", 64), ("rel", 64))}
-            settings = lambda folder, model, want, *_: compared.append((want["guidance"], want["abs_mode"], want.get("judge", want["adapter_clips"]))) or []
+            settings = lambda folder, model, want, *_: compared.append((want["guidance"], want["abs_mode"], want["adapter_clips"])) or []
             command = ["verify_stage.py", "--gate", str(gate), "--submission", str(sub), "--adapter", str(run / "a.pt"), "--sweep", str(sweep), "--net-blowups",
-                       "--expect", "size=[256, 320]", "shift=5.0", "adapter_clips=64000", "--trained", *(f"{k}={json.dumps(v)}" for k, v in self.TRAINED.items()), *more]
+                       "--expect", "size=[256, 320]", "shift=5.0", "adapter_clips=64000", "--trained", *(f"{k}={json.dumps(v)}" for k, v in self.TRAINED.items())]
             trained = {**self.TRAINED, "action_input": "pose:bridge_orig_lerobot:scaled:-90"}
             with mock.patch.multiple(vs, SH=tmp, SCORES=tmp, BEST=str(root / "best"), score=score, baselines=lambda: base, trained_with=lambda _: trained, check_settings=settings,
                                      check_eval=lambda sub, anchor, how_made: (how_made(sub), {"anchor": anchor})), \
-                    mock.patch.multiple(verify_rough, JUDGE=str(root / "judge.pt"), the_finder=lambda: str(root / "finder.pt"), beside=lambda found, name: {"name": name}), \
+                    mock.patch.multiple(verify_rough, the_finder=lambda: str(root / "finder.pt"), beside=lambda found, name: {"name": name}), \
                     mock.patch.object(vs.time, "sleep", lambda s: works(s) if s == 60 else None), mock.patch.object(vs.sys, "argv", command), \
                     mock.patch("builtins.print"):
                 code = vs.main()
@@ -347,18 +342,10 @@ class WholeCheckTest(unittest.TestCase):
 
     def test_a_generator_that_ran_in_another_way(self):
         for change, n in (({"flags": self.FLAGS + " --finder other.pt"}, 1), ({"flags": self.FLAGS.replace("2", "3")}, 1), ({"finder": "another"}, 1),
+                          ({"flags": self.FLAGS + " --judge j1"}, 1),  # two arms do not move in the videos of such a model
                           ({"numbers": False}, 1), ({"numbers": False, "flags": self.FLAGS + " --rough-only"}, 0)):
             code, report, *_ = self.check(**change)
             self.assertEqual((code, len(report["problems"])), (min(n, 1), n), (change, report["problems"]))
-
-    def test_two_arms(self):
-        """They move only with both options, and only if this has been measured without a model and with this one."""
-        flags = {"flags": self.FLAGS + " --judge j1"}
-        code, report, _, compared = self.check(**flags, more=["--judge", "j1"], both=(True, True))
-        self.assertEqual((code, report["problems"], {judge for *_, judge in compared}, len(compared)), (0, [], {"j1"}, 9))
-        for n, change in ((0, {"both": (True, False)}), (0, {"both": (False, None)}), (1, {"both": (True, True)}), (1, {"both": (True, None)}), (1, flags),
-                          (1, {**flags, "more": ["--judge", "j1"], "both": (True, False)}), (2, {**flags, "both": (True, True)})):
-            self.assertEqual(len(self.check(**change)[1]["problems"]), n, change)
 
 
 class SoupTest(unittest.TestCase):

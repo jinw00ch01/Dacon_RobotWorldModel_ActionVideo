@@ -285,40 +285,35 @@ def expected_notes(root, mode, trained, converts, last=None, without=()):
 def check_settings(folder, model, want, root=None, trained=None, made="raw", without=()):
     """-> problems: what gen_stats.json says about the videos in folder against the registered settings, and against the
     reading of the commands in root. trained, without: see expected_notes; trained is None for v5, whose generator converts only
-    when told to. made: the folder in it with that file. want["judge"], for a model that takes rough videos as an input: the network that says
-    when two arms move, see verify_rough.JUDGES."""
+    when told to. made: the folder in it with that file."""
     g = {"newer": [], **read_json(folder, made, "gen_stats.json")}
     if root:
         converts = trained is not None or bool(want.get("convert_newer"))
         want = {**want, **expected_notes(root, want["abs_mode"], trained or {}, converts, g["n"], without)}
     bad = []
     if (trained or {}).get("rough"):  # its generator finds the cameras itself
-        from tools.verify.verify_rough import JUDGES, check_cameras, numbers_left_out, sha256, two_arms
+        from tools.verify.verify_rough import check_cameras, numbers_left_out
 
         bad, lost = check_cameras(folder, root, made)
-        judge = JUDGES.get(want.get("judge"))
-        more, second = two_arms(folder, root, judge, made) if judge else ([], None)
-        bad += more
-        want = {**want, "without_camera": lost, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": judge,
-                "judge_sha256": judge and sha256(judge), "second": second}
+        want = {**want, "without_camera": lost, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None}
     bad += [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
         bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
     return bad
 
 
-def check_run(gate, model, guidance, judge=None):
+def check_run(gate, model, guidance):
     """-> problems of a gate for a model that takes rough videos as an input: the generator must have run with the registered options alone,
-    and with the network that finds the cameras which was accepted. The sets themselves do not say which one it was. judge: with it two arms
-    may move, which has to be what the tests of that say."""
-    from tools.verify.verify_rough import may_move_both, same_bytes, the_finder
+    and with the network that finds the cameras which was accepted. The sets themselves do not say which one it was. With the option --judge
+    two arms could move, which was decided against before the first video of such a model (docs/VERIFY_C3_GATE.md 9)."""
+    from tools.verify.verify_rough import same_bytes, the_finder
 
     run, made = read_json(gate, "run_args.json"), read_json(gate, "full", "raw", "gen_stats.json")
     want = {"generator": "wmgen.c3.gen", "true_angles": True,
-            "gen_flags": f"--guidance {guidance} --steps 30 --seed 0 --abs-mode auto" + " --rough-only" * bool(made["rough_only"]) + (f" --judge {judge}" if judge else "")}
+            "gen_flags": f"--guidance {guidance} --steps 30 --seed 0 --abs-mode auto" + " --rough-only" * bool(made["rough_only"])}
     bad = [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in want.items() if run.get(k) != v]
     beside, finder = os.path.join(os.path.dirname(model), "finder.pt"), the_finder()
-    return bad + may_move_both(judge, model) + ([] if same_bytes(beside, finder) else [f"{beside} is not the accepted network {finder}"])
+    return bad + ([] if same_bytes(beside, finder) else [f"{beside} is not the accepted network {finder}"])
 
 
 def check_eval(sub, anchor, how_made):
@@ -378,14 +373,13 @@ def main():
     ap.add_argument("--adapter", help="instead of --run and --step: the one checkpoint that is judged")
     ap.add_argument("--sweep", help="folder of the sub64 videos (g0 to g3 or g4) that chose the guidance")
     ap.add_argument("--net-blowups", action="store_true", help="registered for this candidate, as in wmgen.v5_gate")
-    ap.add_argument("--judge", help="for a model that takes rough videos as an input: the network that says when two arms move, as j1")
     ap.add_argument("--expect", nargs="*", default=[], metavar="KEY=JSON", help=f"registered settings other than {SETTINGS}")
     ap.add_argument("--trained", nargs="*", default=[], metavar="KEY=JSON", help="with --adapter: registered settings of its training")
     args = ap.parse_args()
     os.environ.setdefault("OMP_NUM_THREADS", "3")  # a training may need the other cores
     sys.path.insert(0, REPO)
     tag = os.path.relpath(args.gate, SH).replace(os.sep, "_")
-    want = {**SETTINGS, **settings(args.expect), **({"judge": args.judge} if args.judge else {})}
+    want = {**SETTINGS, **settings(args.expect)}
     if args.adapter:
         model, sources = args.adapter, []
     else:
@@ -441,7 +435,7 @@ def main():
     if (trained or {}).get("rough"):
         from tools.verify.verify_rough import beside
 
-        report["problems"] += check_run(args.gate, model, want["guidance"], args.judge)
+        report["problems"] += check_run(args.gate, model, want["guidance"])
         report["beside"] = beside({m: sets["full"][arm, m] for m in IDMS}, f"{tag}_full_{arm}")
     gates = [g for g in ("G1", "G2", "G3") if g in ours]
     report["lead"] = {"anchor": lead["anchor_choice"]["anchor"], **{g: lead.get(g, {}).get("pass") for g in gates}, "PASS": lead["PASS"],
