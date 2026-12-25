@@ -1,0 +1,98 @@
+"""The rough video of a clip (wmgen.arm) as an input of the video model.
+
+A token of the video stands for 32 x 32 pixels of four frames (the first ones for the given image alone). To every token a linear
+layer adds what NUMBERS numbers say about the same place and time: the latents of the rough video, how much of the place each
+part of the arm covers, what the rough video shows there (moved, painted, filled in), and a one. A clip whose camera is not
+known has zeros instead, so the same model works with and without a rough video.
+"""
+from __future__ import annotations
+
+import re
+
+import numpy as np
+import torch
+
+from wmgen.arm import cameras, rough
+from wmgen.c3 import tower as tw
+from wmgen.c3.clips import CLIP
+from wmgen.c3.pose import Corrections, measured
+
+TOKEN = 32  # pixels
+CELLS = TOKEN // rough.HINT_CELL
+LATENTS = 4 * 48
+NUMBERS = LATENTS + tw.TEMPORAL * CELLS**2 * rough.HINTS + 1
+
+
+def scene(picture: np.ndarray, commands: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, size: tuple[int, int]) -> dict[str, torch.Tensor]:
+    """What `numbers` needs of one clip: its first picture (H, W, 3) uint8 in full size, (16, 6) commands, the camera (7,) and the
+    errors of the joints' zero points (6,)."""
+    q = measured(torch.as_tensor(commands).double()) + zero
+    return {"known": torch.tensor(True), "q": q.float(), "camera": camera.float(), **rough.still(picture, q[0], camera, size)}
+
+
+def nothing(size: tuple[int, int]) -> dict[str, torch.Tensor]:
+    """The same for a clip whose camera is not known."""
+    black = np.zeros((*size, 3), np.uint8)
+    empty = rough.still(black, torch.zeros(6), torch.zeros(7), size, mask=np.zeros(size, bool))
+    return {"known": torch.tensor(False), "q": torch.zeros(CLIP, 6), "camera": torch.zeros(7), **empty}
+
+
+class Scenes:
+    """The scenes of the clips of a plan (wmgen.c3.clips). The camera of an episode is known better than one picture tells, so it is
+    used with such errors as a camera found in a single picture has (wmgen.arm.cameras.disturbed); these depend only on the
+    clip's place in the order."""
+
+    def __init__(self, plan: dict, corrected: Corrections, size: tuple[int, int], seed: int = 0, table: dict | None = None):
+        table = cameras.load_table() if table is None else table
+        self.robot, self.episode = plan["dataset"], plan["episode"]
+        name = dict(zip(self.episode.tolist(), self.robot.tolist()))  # of the dataset of every episode that the plan uses
+        number = [int(re.search(r"episode_(\d+)", str(v))[1]) for v in plan["video"]]
+        self.known = [table.get((str(plan["names"][name[e]]), n)) if e in name else None for e, n in enumerate(number)]
+        self.corrected, self.size, self.seed = corrected, tuple(size), seed
+
+    def __call__(self, clip: int, picture: np.ndarray, commands: torch.Tensor) -> dict[str, torch.Tensor]:
+        known = self.known[int(self.episode[clip])]
+        if known is None:
+            return nothing(self.size)
+        commands = self.corrected(commands[None], [int(self.robot[clip])])[0]
+        camera, zero = cameras.disturbed(measured(commands.double())[0], known["camera"], known["zero"], np.random.default_rng([self.seed, clip]))
+        return scene(picture, commands, camera, zero, self.size)
+
+
+def tokens(latents: torch.Tensor, hints: torch.Tensor) -> torch.Tensor:
+    """Latents (B, 48, T, h, w) of the rough videos and their hints (B, 4 T - 3, 2 h, 2 w, HINTS) -> (B, T h w / 4, NUMBERS)."""
+    b, _, t, h, w = latents.shape
+    latents = latents.clone()
+    latents[:, :, 0] = 0  # the given image, which the model has
+    frames = [0] * (tw.TEMPORAL - 1) + list(range(hints.shape[1]))  # the first latent frame holds one frame
+    x = hints[:, frames].reshape(b, t, tw.TEMPORAL, h // 2, CELLS, w // 2, CELLS, rough.HINTS)
+    x = x.permute(0, 1, 3, 5, 2, 4, 6, 7).reshape(b, t * h * w // 4, -1)
+    return torch.cat([tw.patchify(latents, 2), x.to(latents), torch.ones_like(x[..., :1]).to(latents)], -1)
+
+
+@torch.no_grad()
+def numbers(scenes: dict[str, torch.Tensor], encode, device) -> torch.Tensor:
+    """A batch of scenes -> (B, N, NUMBERS). encode: uint8 videos (B, T, H, W, 3) -> latents (B, 48, T', h, w)."""
+    b, height, width = scenes["small"].shape[:3]
+    out = torch.zeros(b, (1 + (CLIP - 1) // tw.TEMPORAL) * (height // TOKEN) * (width // TOKEN), NUMBERS, device=device)
+    videos, hints, known = [], [], scenes["known"].nonzero()[:, 0].tolist()
+    for i in known:
+        one = {k: v[i].to(device, non_blocking=True) for k, v in scenes.items()}
+        video, marks = rough.render(one, one["q"], one["camera"])
+        videos.append(video)
+        hints.append(rough.hints(one["q"], one["camera"], marks))
+    if known:
+        out[known] = tokens(encode(torch.stack(videos)).to(device), torch.stack(hints))
+    return out
+
+
+def together(scenes: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
+    return {k: torch.stack([s[k] for s in scenes]) for k in scenes[0]}
+
+
+@torch.no_grad()
+def start(model: tw.GenModel, share: float) -> None:
+    """The layer of a new training: the latents of the rough video enter like the noisy ones, `share` times as strong; the hints
+    not at all. At a high noise level that looks to the model like a trace of the video that it has to find."""
+    model.rough_in.weight.zero_()
+    model.rough_in.weight[:, :LATENTS] = share * model.s("proj_in.weight")

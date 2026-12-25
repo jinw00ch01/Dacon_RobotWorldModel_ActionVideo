@@ -1,0 +1,27 @@
+Chojins/chess_game_000_white_red  several cameras
+Chojins/chess_game_001_blue_stereo  several cameras
+Chojins/chess_game_001_red_stereo  several cameras
+FsqZ/so100_1  the gripper beside the drawn one
+Jiafei1224/so100_pa222per  the drawn arm too small
+Jiangeng/so100_413  wrong when the arm is stretched out
+LemonadeDai/so100_coca  the gripper beside the drawn one
+Loki0929/so100_duck  the arm beside the drawn one
+Odog16/so100_cube_drop_pick_v1  the arm beside the drawn one
+ZGGZZG/so100_drop0  the arm is hardly in the picture
+ganker5/so100_dataline_0328  the gripper beside the drawn one
+ganker5/so100_push_20250328  the gripper beside the drawn one
+ganker5/so100_push_20250331  the gripper beside the drawn one
+lirislab/fold_bottom_right  the arm beside the drawn one
+lirislab/guess_who_so100  the camera is on the wrist
+lirislab/open_top_drawer_teabox  the arm beside the drawn one
+lirislab/put_coffee_cap_teabox  the gripper beside the drawn one
+liuhuanjim013/so100_th  the arm beside the drawn one
+nbaron99/so100_pick_and_place4  the drawn arm too small
+paszea/so100_whale_2  wrong when the arm comes near the camera
+pietroom/actualeasytask  the drawn arm beside and too small
+pietroom/holdthis  the arm beside the drawn one
+pranavsaroha/so100_carrot_5  the gripper beside the drawn one
+pranavsaroha/so100_onelego3  the arm beside the drawn one in some pictures
+therarelab/so100_pick_place_2  two scenes
+tkc79/so100_lego_box_1  the arm beside the drawn one
+triton7777/so100_dataset_mix  several scenes

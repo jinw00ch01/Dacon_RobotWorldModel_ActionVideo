@@ -30,16 +30,17 @@ class StageTest(unittest.TestCase):
     def test_sweep_then_gate_with_the_chosen_guidance(self):
         """The commands of a whole run, with the GPU steps replaced by empty files. The videos get better and move more with
         every step of the guidance: 3 wins, so 4 is made as well, and it wins or not by the movement of the true videos."""
-        for true, best in ((0.45, 4), (0.32, 3)):
-            choice, first, calls = self.whole_run(true)
+        for true, best, more in ((0.45, 4, []), (0.32, 3, ["--rough-only"])):
+            choice, first, calls = self.whole_run(true, *more)
             self.assertEqual((choice["guidance"], choice["true"], len(choice["T"])), (best, true, 5))
             made = [stage.GENERATOR, "wmgen.apply_anchor", "wmscore.score"]
             self.assertEqual([m for m, _ in calls[:first]], ["wmscore.score", *made * 5, "wmgen.v5_run"])
             self.assertEqual(len(calls), first + 1)  # resumed: only the gate is called again
             flags = calls[-1][1][calls[-1][1].index("--gen-flags") + 1]
-            self.assertEqual(flags, f"--guidance {best} --steps 30 --seed 0 --abs-mode auto")
+            self.assertEqual(flags, " ".join([f"--guidance {best} --steps 30 --seed 0 --abs-mode auto", *more]))
+            self.assertTrue(all(("--rough-only" in a) == bool(more) for m, a in calls if m == stage.GENERATOR))
 
-    def whole_run(self, true: float) -> tuple[dict, int, list]:
+    def whole_run(self, true: float, *more: str) -> tuple[dict, int, list]:
         calls = []
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
@@ -68,7 +69,7 @@ class StageTest(unittest.TestCase):
                     pd.DataFrame({"sample_id": ["a", "b"], "dino": 0.2 - 0.01 * g, "r3d": 0.05, "action": 0.4, "user": "u"}).to_csv(
                         dst.with_suffix(".csv"), index=False)
 
-            argv = ["stage", "--adapter", str(adapter), "--out", str(d / "gates" / "n1"), "--submission", str(d / "sub")]
+            argv = ["stage", "--adapter", str(adapter), "--out", str(d / "gates" / "n1"), "--submission", str(d / "sub"), *more]
             with mock.patch.object(stage, "run", run), mock.patch.object(stage, "SUB64", d / "sub64"), \
                     mock.patch.object(stage, "per_window", lambda p: pd.read_csv(p).assign(T=lambda x: 0.3 * x.dino + 0.3 * x.r3d + 0.4 * x.action)), \
                     mock.patch("sys.argv", argv):
