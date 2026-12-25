@@ -20,6 +20,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from wmgen import long_step
+
 CKPT_GLOB = "~/.cache/huggingface/hub/models--nvidia--Cosmos-Predict2.5-2B/snapshots/*/robot/action-cond/*"
 SHARED = Path(os.environ.get("WM_SHARED", r"C:\Dacon\WM_Shared"))  # Colab sets this to a Drive folder
 OUT = SHARED / "cosmos_ac"
@@ -214,12 +216,13 @@ def velocity(transformer, latents, cond_latent, cond_mask, sigma, text, action_D
 
 @torch.no_grad()
 def sample(transformer, scheduler, cond_latent, text, action_D, action_3D, steps=35, generator=None, guidance=0.0,
-           null_D=None, null_3D=None, action_tok=None, null_tok=None, auto_guidance=0.0, base_D=None, base_3D=None):
+           null_D=None, null_3D=None, action_tok=None, null_tok=None, auto_guidance=0.0, base_D=None, base_3D=None,
+           jump=0.0):
     """Rectified-flow sampling as in diffusers' Cosmos2_5_PredictBasePipeline, with optional action guidance.
 
     auto_guidance w adds w * (v - v_base), where v_base is the released model (LoRA off) given base_D / base_3D, the
     released embedder's zero-action output: guidance away from the base model's still continuation (autoguidance as in
-    the second-place solution, which used w = 0.6 with no action guidance).
+    the second-place solution, which used w = 0.6 with no action guidance). jump: see wmgen.long_step.
     """
     b, c, t, h, w = cond_latent.shape
     latents = torch.randn((b, c, t, h, w), generator=generator, device="cpu").to(cond_latent.device)
@@ -227,7 +230,10 @@ def sample(transformer, scheduler, cond_latent, text, action_D, action_3D, steps
     cond_mask[:, :, :1] = 1
     gt_velocity = (latents - cond_latent) * cond_mask
     scheduler.set_timesteps(steps, device=cond_latent.device)
+    land = long_step.landing(scheduler, jump)
     for i, ts in enumerate(scheduler.timesteps):
+        if 0 < i < land:
+            continue
         sigma = scheduler.sigmas[i].expand(b).to(cond_latent.device, torch.float32)
         v = velocity(transformer, latents, cond_latent, cond_mask, sigma, text, action_D, action_3D,
                      action_tok=action_tok)
@@ -245,7 +251,7 @@ def sample(transformer, scheduler, cond_latent, text, action_D, action_3D, steps
                 transformer.enable_adapters()
             vb = gt_velocity + vb * (1 - cond_mask)
             v = v + auto_guidance * (v_cond - vb)
-        latents = scheduler.step(v, ts, latents, return_dict=False)[0]
+        latents = long_step.step(scheduler, i, land, v, ts, latents)
     return latents
 
 

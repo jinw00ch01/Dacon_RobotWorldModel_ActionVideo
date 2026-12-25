@@ -29,6 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from wmgen.c3 import clips as cl
 from wmgen.c3.pose import Corrections
 from wmscore.data import load_action_stats
 
@@ -264,6 +265,7 @@ def main() -> None:
     ap.add_argument("--holdout-users", type=float, default=0.2, help="share of the users whose clips only validate")
     ap.add_argument("--fix-mirrored", action="store_true", help="for a video model trained with this option")
     ap.add_argument("--fix-wrist", action="store_true", help="for a video model trained with this option")
+    ap.add_argument("--skip-frozen", action="store_true", help="leave out clips whose picture stands still while the commands move")
     ap.add_argument("--pool", type=int, default=0, help="clips held in RAM at a time (0: all)")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--val-clips", type=int, default=512)
@@ -278,7 +280,13 @@ def main() -> None:
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
     fixes = (args.fix_mirrored, args.fix_wrist)
-    inside = lambda clips: np.ones(len(clips), bool) if args.clips is None else (clips >= args.clips[0]) & (clips < args.clips[1])
+    frozen = cl.frozen_clips(dict(np.load(args.plan))) if args.skip_frozen else None
+
+    def inside(clips: np.ndarray) -> np.ndarray:
+        """Which of these plan positions may be used?"""
+        good = np.ones(len(clips), bool) if args.clips is None else (clips >= args.clips[0]) & (clips < args.clips[1])
+        return good if frozen is None else good & ~(frozen[clips] & (clips >= 0))  # -1: a clip without a plan position
+
     if args.val_latents is not None:
         val = Shards([args.val_latents], fixes=fixes)
         data = Shards(args.latents, args.plan, args.pool, use=lambda names, clips: inside(clips), seed=args.seed, fixes=fixes)

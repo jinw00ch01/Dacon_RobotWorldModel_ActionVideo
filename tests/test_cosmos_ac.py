@@ -1,7 +1,9 @@
 import unittest
+from unittest import mock
 
 import torch
 
+from wmgen import cosmos_ac
 from wmgen.cosmos_ac import ActionEmbedder, ActionTimeEmbed
 
 
@@ -25,6 +27,31 @@ class CosmosActionTest(unittest.TestCase):
         wrapped.action_D, wrapped.action_3D = torch.ones(2, 3, 8), torch.ones(2, 3, 24)
         temb, _ = wrapped(h, t)
         self.assertTrue(torch.allclose(temb, base(h, t)[0] + 1))
+
+    def test_a_long_first_step(self):
+        """Every latent number is N(0, 1): the model is known exactly, and so is how far from the mean the samples end."""
+        first, asked = torch.full((1, 16, 5, 30, 40), 0.7), []
+
+        def velocity(transformer, latents, cond_latent, cond_mask, sigma, *args, **kwargs):
+            s = float(sigma[0])
+            asked.append(s)
+            return (2 * s - 1) * latents / ((1 - s) ** 2 + s**2)
+
+        def draw(jump):
+            asked.clear()
+            return cosmos_ac.sample(None, cosmos_ac.make_scheduler(), first, None, None, None, steps=30,
+                                    generator=torch.Generator().manual_seed(0), jump=jump)
+
+        with mock.patch.object(cosmos_ac, "velocity", velocity):
+            usual = draw(0.0)
+            self.assertEqual(len(asked), 30)
+            self.assertAlmostEqual(float(usual[:, :, 1:].std()), 1.0, delta=0.05)
+            for jump, steps in ((0.9, 20), (0.75, 12), (0.51, 6), (0.01, 1)):
+                x = draw(jump)
+                self.assertEqual(len(asked), steps)
+                land = asked[1] if steps > 1 else 0.0
+                self.assertAlmostEqual(float(x[:, :, 1:].std()), land / ((1 - land) ** 2 + land**2) ** 0.5, delta=0.05)
+                self.assertTrue(torch.allclose(x[:, :, 0], first[:, :, 0], atol=1e-4))
 
 
 if __name__ == "__main__":

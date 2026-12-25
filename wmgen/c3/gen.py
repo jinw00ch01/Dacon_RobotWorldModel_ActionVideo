@@ -6,6 +6,7 @@ python -m wmgen.c3.gen --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0064000.
 --guidance g samples with v + g (v - v_null), where v_null sees zero action features (0: off), as in wmgen.gen_cosmos_ac.
 --reader names a motion reader (wmgen.c3.reader). --reader-weight w steers the sampler with the gradient of its log
 likelihood of the commanded motion, and --samples n makes n videos per image and keeps the one it reads best.
+--jump s goes from pure noise to noise level s in one step (wmgen.long_step).
 Without --adapter the untouched release makes the videos, with the actions as --action-input says (wmgen.c3.pose).
 """
 from __future__ import annotations
@@ -21,6 +22,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
+from wmgen import long_step
 from wmgen.c3 import reader as rd
 from wmgen.c3 import clips as cl
 from wmgen.c3 import tower as tw
@@ -96,14 +98,17 @@ class Steer:
 
 @torch.no_grad()
 def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: int, shift: float, guidance: float,
-           seed: int, steer: Steer | None = None, want: torch.Tensor | None = None) -> torch.Tensor:
+           seed: int, steer: Steer | None = None, want: torch.Tensor | None = None, jump: float = 0.0) -> torch.Tensor:
     """first (B, C, 1, h, w) clean latents of the given images -> (B, C, T, h, w). Every clip starts from the same noise.
-    want (B, 16, 6): the commanded relative actions in z units, for `steer`."""
+    want (B, 16, 6): the commanded relative actions in z units, for `steer`. jump: see wmgen.long_step."""
     b, c, _, h, w = first.shape
     noise = torch.randn(c, LATENT_FRAMES - 1, h, w, generator=torch.Generator().manual_seed(seed)).to(first)
     x = noise.expand(b, -1, -1, -1, -1)
     scheduler = wt.make_scheduler(steps, shift)
-    for t in scheduler.timesteps:
+    land = long_step.landing(scheduler, jump)
+    for i, t in enumerate(scheduler.timesteps):
+        if 0 < i < land:
+            continue
         lat = torch.cat([first, x], dim=2)
         sigma = torch.full((b,), float(t) / 1000, device=first.device)
         if guidance:
@@ -113,20 +118,20 @@ def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: 
             v = model.velocity(lat, sigma, feats).float()
         if steer is not None:
             v = v + steer.push(lat, sigma, want, v)
-        x = scheduler.step(v, t, x, return_dict=False)[0]
+        x = long_step.step(scheduler, i, land, v, t, x)
     return torch.cat([first, x], dim=2)
 
 
 @torch.no_grad()
 def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: torch.Tensor, height: int, width: int,
              steps: int, shift: float, guidance: float, seed: int, steer: Steer | None = None, want: torch.Tensor | None = None,
-             samples: int = 1, notes: list | None = None) -> list[np.ndarray]:
+             samples: int = 1, notes: list | None = None, jump: float = 0.0) -> list[np.ndarray]:
     """One 16-frame uint8 video per image; frame 0 is the image itself. Of several samples the one stays whose motion the
     reader finds closest to the commanded one. notes: receives the reader's error of every sample, one row per image."""
     small = torch.from_numpy(np.stack([cl.resize_clip(im[None], height, width) for im in images]))
     first = vae.encode(small)
     want = None if want is None else want.to(vae.device)
-    lats = [sample(model, first, feats.to(vae.device), steps, shift, guidance, seed + k, steer, want) for k in range(samples)]
+    lats = [sample(model, first, feats.to(vae.device), steps, shift, guidance, seed + k, steer, want, jump) for k in range(samples)]
     lat = lats[0]
     if steer is not None:
         errors = torch.stack([rd.error(steer.reader, x, want) for x in lats])  # samples, images
@@ -172,6 +177,7 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--shift", type=float, default=None, help="default: as trained")
     ap.add_argument("--guidance", type=float, default=0.0)
+    ap.add_argument("--jump", type=float, default=0.0, help="noise level that the first step reaches (0: the sampler's own steps)")
     ap.add_argument("--abs-mode", choices=["keep", "auto", "rel"], default="keep",
                     help="keep: absolute reading as trained; auto: relative for joints outside the training envelope "
                          "(wmgen.offset_route, sub5 rule); rel: relative for every joint; see read_commands")
@@ -220,14 +226,14 @@ def main() -> None:
             feats.append(action_input.features(commands, rel, hide))
             want.append(rd.relative_z(torch.from_numpy(commands)[None].float(), std)[0])
         videos = generate(model, vae, images, torch.stack(feats), height, width, args.steps, shift, args.guidance, args.seed,
-                          steer, torch.stack(want), args.samples, notes)
+                          steer, torch.stack(want), args.samples, notes, args.jump)
         for p, frames in zip(chunk, videos):
             write_mp4(frames, args.out / f"{p.stem}.mp4")
         if notes:
             with (args.out.parent / "reader_errors.jsonl").open("a", encoding="utf-8") as f:
                 f.writelines(json.dumps({"id": p.stem, "errors": [round(e, 4) for e in row]}) + "\n" for p, row in zip(chunk, notes))
     stats = {"adapter": str(args.adapter), "adapter_step": state["step"], "adapter_clips": state["seen"], "steps": args.steps,
-             "shift": shift, "guidance": args.guidance, "seed": args.seed, "abs_mode": args.abs_mode, "newer": counted["newer"],
+             "shift": shift, "guidance": args.guidance, **({"jump": args.jump} if args.jump else {}), "seed": args.seed, "abs_mode": args.abs_mode, "newer": counted["newer"],
              "routed": routed,
              **({"turned": counted["backwards"], "mirrored_at": MIRRORED_AT, "pose_hidden": hidden} if action_input.robot else {}),
              "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,
