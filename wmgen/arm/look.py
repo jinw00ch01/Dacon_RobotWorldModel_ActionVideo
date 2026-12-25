@@ -84,13 +84,17 @@ class Looker:
     def __call__(self, picture: np.ndarray, q: torch.Tensor) -> dict[str, torch.Tensor]:
         """picture (H, W, 3) uint8 RGB, q (6,) joint readings in it -> what `finder.solve` returns; with a judge also "scores", what it
         says of the first and of the second answer, and "second": is this the second one?"""
-        first = self.answer(picture, q)
         if self.judge is None:
-            return first
+            return self.answer(picture, q)
+        first, second, scores, other = self.both(picture, q)
+        return {**(second if other else first), "scores": scores, "second": other}
+
+    def both(self, picture: np.ndarray, q: torch.Tensor) -> tuple[dict, dict, list[float], bool]:
+        """The answer, the one for the picture without its arm, what the judge says of them, and: is the second one used?"""
+        first = self.answer(picture, q)
         second = self.answer(wiped(picture, q, first), q)
         scores = self.judge(picture, q, [first, second])
-        other = int(second["used"].sum()) >= SURE_POINTS and scores[1] > scores[0] + SURER
-        return {**(second if other else first), "scores": scores, "second": other}
+        return first, second, scores, int(second["used"].sum()) >= SURE_POINTS and scores[1] > scores[0] + SURER
 
     def answer(self, picture: np.ndarray, q: torch.Tensor) -> dict[str, torch.Tensor]:
         places, errors, masses = self.peaks(picture, q, sure=False)

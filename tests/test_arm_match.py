@@ -8,11 +8,12 @@ from unittest import mock
 
 import cv2
 import numpy as np
+import pandas as pd
 import torch
 import torchvision
 
 from tests.test_arm import REST, camera_above, painted
-from wmgen.arm import body, finder, learn, look, match
+from wmgen.arm import body, finder, learn, look, match, match_check
 
 OTHER = REST + torch.tensor([0, 45.0, 40.0, -50.0, 0, 0])
 
@@ -90,6 +91,35 @@ class SecondLookTest(unittest.TestCase):
         self.assertEqual(sorted(look.record(seer(picture, REST))), ["camera", "cost", "used", "zero"])
 
 
+class ConditionsTest(unittest.TestCase):
+    def table(self, fixed: int, broken: int, elsewhere: int = 0) -> dict:
+        """100 frames of the robot beside another arm, 20 of them far; `fixed` of these become right, `broken` others wrong."""
+        rows = [{"robot": "a/right_arm_x", "off first": 300.0 if i < 20 else 8.0, "off second": 300.0 if i >= 20 else 9.0,
+                 "used first": 5, "second": i < fixed or 20 <= i < 20 + broken} for i in range(100)]
+        rows += [{"robot": "b/y", "off first": 8.0, "off second": 200.0, "used first": 9, "second": i < elsewhere} for i in range(500)]
+        rows += [{"robot": "b/y", "off first": 300.0, "off second": 300.0, "used first": 4, "second": False}]  # far, but not trusted
+        rows += [{"robot": "b/y", "off first": float("nan"), "off second": 5.0, "used first": 9, "second": True}]
+        return match_check.read(pd.DataFrame(rows))
+
+    def test_conditions(self):
+        good = self.table(12, 2)
+        self.assertTrue(good["accepted"])
+        self.assertEqual((good["frames"], good["trusted"], good["fixed"], good["broken"], good["second used"]), (601, [600, 600], 12, 2, 14))
+        self.assertEqual(good["far, two arms"], [0.2, 0.1])
+        self.assertEqual(good["robots"]["b/y"], {"frames": 501, "far now": 0.0, "far then": 0.0, "second used": 0})
+        for case, *names in (((0, 0), "two arms", "right ones"), ((9, 0), "two arms"), ((16, 5), "right ones"), ((20, 0, 2),), ((20, 0, 3), "others")):
+            checks = self.table(*case)["checks"]
+            self.assertEqual([k for k, ok in checks.items() if not ok], names, case)
+
+    def test_how_far_an_answer_is(self):
+        camera, zero = camera_above(), torch.zeros(6, dtype=torch.float64)
+        self.assertLess(match_check.off({"camera": camera, "zero": zero}, REST, REST, camera), 1e-6)
+        shifted = camera + torch.tensor([0, 0, 0, 0, 0.1, 0, 0])  # 10 cm to the side at about 0.8 m
+        self.assertTrue(50 < match_check.off({"camera": shifted, "zero": zero}, REST, REST, camera) < 100)
+        away = camera + torch.tensor([0, 0, 0, 0, 5.0, 0, 0])
+        self.assertTrue(np.isnan(match_check.off({"camera": camera, "zero": zero}, REST, REST, away)))
+
+
 class TrainingTest(unittest.TestCase):
     def test_training_and_use(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -117,6 +147,15 @@ class TrainingTest(unittest.TestCase):
             self.assertTrue(np.isfinite(scores).all())
             state = torch.load(data / "judge.pt", weights_only=False)
             self.assertEqual((state["step"], state["steps"]), (2, 2))
+            net = finder.Finder("resnet18", pretrained=False)
+            torch.save({"backbone": "resnet18", "net": net.state_dict()}, data / "finder.pt")
+            argv = ["match_check", "--finder", str(data / "finder.pt"), "--judge", str(data / "judge.pt"), "--frames", str(data / "frames"), "--fits", str(data / "fits.json"),
+                    "--windows", str(data / "windows.csv"), "--out", str(data / "check"), "--workers", "1", "--device", "cpu", "--most", "2"]
+            with mock.patch.object(sys, "argv", argv):
+                match_check.main()
+            table = pd.read_csv(data / "check" / "frames.csv")
+            self.assertEqual((len(table), set(table["robot"])), (2, {"c/z"}))
+            self.assertEqual(json.loads((data / "check" / "check.json").read_text(encoding="utf-8"))["frames"], 2)
             torch.save({**state, "step": 1}, data / "judge.pt")
             with self.assertRaises(SystemExit):
                 match.Judge(data / "judge.pt", "cpu")
