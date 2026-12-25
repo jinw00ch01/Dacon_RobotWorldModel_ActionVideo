@@ -154,7 +154,7 @@ class TrainingTest(unittest.TestCase):
             with mock.patch.object(sys, "argv", argv):
                 match_check.main()
             table = pd.read_csv(data / "check" / "frames.csv")
-            self.assertEqual((len(table), set(table["robot"])), (2, {"c/z"}))
+            self.assertEqual((len(table), set(table["robot"]), table["episode"].isna().any()), (2, {"c/z"}, False))
             self.assertEqual(json.loads((data / "check" / "check.json").read_text(encoding="utf-8"))["frames"], 2)
             torch.save({**state, "step": 1}, data / "judge.pt")
             with self.assertRaises(SystemExit):
