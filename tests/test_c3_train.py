@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -212,6 +213,22 @@ class TrainAndGenerateTest(unittest.TestCase):
         used = {w.strip("\"'") for line in (*lines, *re.findall(r"END = .*", text)) for w in line.split() if w.startswith(("--", "'--"))}
         self.assertLessEqual({"--shared", "--mirror", "--out", "--samples", "--max-hours", "--finish-in-session"}, used)
         self.assertLessEqual(used - {"--shared"}, {o for a in train.parser()._actions for o in a.option_strings})
+
+    def test_a_new_training_in_the_notebook_has_the_settings_of_n1(self):
+        cells = json.loads((Path(__file__).parents[1] / "colab" / "train_cosmos3_nano.ipynb").read_text(encoding="utf-8"))["cells"]
+        text = "\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
+        first = int(re.search(r"(?m)^FIRST_CLIP = (\d+)", text)[1])
+        names = {"STARTED": False, "RUN": "/drive/n2", "HEIGHT": 256, "WIDTH": 320, "FIRST_CLIP": first, "DECIDED": n1.DECIDED}
+        exec("\n".join(re.findall(r"(?m)^(?:RECIPE|PROGRAM) = .*$", text)), names)
+        module, *flags = shlex.split(names["PROGRAM"])
+        got = train.parser().parse_args([*flags, "--out", "x", "--batch", "8", "--accum", "1"])
+        want = train.parser().parse_args(["--out", "x", *n1.DECIDED["flags"], *n1.DECIDED["input"], "--size", "256", "320"])
+        self.assertEqual((module, got.first_sample, got.batch * got.accum), ("wmgen.c3.train", n1.TOTAL, want.batch * want.accum))
+        self.assertEqual({k: getattr(got, k) for k in train.RECIPE}, {k: getattr(want, k) for k in train.RECIPE})
+        self.assertTrue(got.fix_wrist and got.skip_frozen)
+        names["STARTED"] = True
+        exec("\n".join(re.findall(r"(?m)^PROGRAM = .*$", text)), names)
+        self.assertEqual(shlex.split(names["PROGRAM"]), ["wmgen.c3.carry_on", "go", "--shared", "/drive/n2"])
 
     def test_the_notebook_looks_at_the_state_before_the_long_preparation(self):
         cells = json.loads((Path(__file__).parents[1] / "colab" / "train_cosmos3_nano.ipynb").read_text(encoding="utf-8"))["cells"]
