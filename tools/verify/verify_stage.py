@@ -1,8 +1,8 @@
 """Independent check of a weight candidate before anyone uploads it (rule: docs/STATUS.md 23, 25, 26, 31 and 46). Meant as a runner
 CPU job, since the gates end at night.
 
-1. Waits for the gate's verdict.json, then scores the same holdout videos on the CPU with our own code path
-   (tools/verify/score_arms.py, about 50 minutes) and applies the pre-registered rule again, written here from the text.
+1. Scores the gate's holdout videos on the CPU with our own code path (tools/verify/score_arms.py, 6 seconds for each) while the gate
+   still makes others, waits for its verdict.json and applies the pre-registered rule again, written here from the text.
 2. Checks that the gate used the registered limits, that every set was generated with the registered settings, and that
    the averaged model is the mean of the run's last checkpoints.
 3. If the gate passed, waits for the submission CSV and checks the eval videos, the generation settings and the CSV's
@@ -13,7 +13,8 @@ CPU job, since the gates end at night.
 Another backbone (STATUS 26), judged by one checkpoint: --adapter <file> instead of --run and --step, --net-blowups, the
 registered settings that differ from v5's, such as --expect "size=[256, 320]" adapter_clips=64000, --trained fix_wrist=true for
 what its training was registered with, and --sweep <folder> to repeat the choice of the guidance. For a model that takes rough
-videos as an input (STATUS 48) also the cameras are checked, and whether it had to get the actions as numbers too.
+videos as an input (STATUS 48) also the cameras are checked, the network that found them and whether the model had to get the
+actions as numbers too, and its windows are compared with those of submission 5 and of the candidate R0n for the hand-over.
 Writes C:/Dacon/WM_Shared/verify_scores/<gate folder, "/" as "_">.json after each part; exits non-zero on any problem.
 """
 import argparse, glob, hashlib, json, os, subprocess, sys, time
@@ -29,6 +30,7 @@ EVAL = os.path.join(REPO, "open", "data", "eval")
 EARLIER = os.path.join(SH, "submissions", "sub7")  # accepted by the board: reference for the anchor and the CSV format
 BASE = os.path.join(SH, "submissions", "sub5")  # what the candidate has to beat
 IDMS = ("idm_v2", "idm_v1")
+TRUE64 = os.path.join(SUB64, "gt_videos")
 D1 = os.path.join(SH, "holdout_v1_sub64_d1")  # SUB64 with shifted commands
 PARTS = {"full": (FULL, FULL, "auto"), "shift": (D1, SUB64, "keep"), "rel": (SUB64, SUB64, "rel")}  # gate folder: inputs, scoring targets, --abs-mode
 NEW64 = os.path.join(SH, "holdout_v1_sub64_newer")  # SUB64 with commands as newer LeRobot software writes them (STATUS 40)
@@ -86,6 +88,40 @@ def score(prefix, holdout, arms, threads=3, like=None):
     return {(a, m): table(final(a, m)) for a in arms for m in IDMS}
 
 
+def arms_of(folder):
+    return {"t20": os.path.join(folder, "anchor_t20", "videos"), "raw": os.path.join(folder, "raw", "videos")}
+
+
+def better_anchor(full):
+    """-> which videos count, and how much T changes without the anchor: raw only if T is lower by more than the margin with both IDMs"""
+    gain = {m: float(full["raw", m]["T"].mean() - full["t20", m]["T"].mean()) for m in IDMS}
+    return ("raw" if all(g < -RULE["ANCHOR_MARGIN"] for g in gain.values()) else "t20"), gain
+
+
+def score_part(gate, tag, part, full=None):
+    """Our scores of one set of a gate. full: those of its 192 windows, which decide what videos count in the other sets."""
+    arms = arms_of(os.path.join(gate, part))
+    return score(f"{tag}_{part}", POSE_PARTS[part][1], {a: arms[a] for a in ((better_anchor(full)[0],) if full else arms)})
+
+
+def score_ahead(gate, sweep, tag, parts, poll=60):
+    """Scores each set as soon as the gate has made it, until the verdict is there: together they take longer than the eval videos do. It
+    judges nothing. `score` finds these results again, and does those anew whose videos were made anew."""
+    todo, full = [*(f"g{g}" for g in range(5) if sweep), *parts], None
+    folder = lambda s: os.path.join(gate if s in parts else sweep, s)
+    while todo and not os.path.exists(os.path.join(gate, "verdict.json")):
+        now = next((s for s in todo if os.path.exists(os.path.join(folder(s), "anchor_t20", "anchor.json"))), None)  # written last
+        if now is None:
+            time.sleep(poll)
+            continue
+        if now in parts:
+            found = score_part(gate, tag, now, full)
+            full = found if now == "full" else full
+        else:
+            score(f"{tag}_sweep", SUB64, {now: arms_of(folder(now))["t20"], **({"true": TRUE64} if now == "g0" else {})})
+        todo.remove(now)
+
+
 def baselines():
     """{part: {idm: table}}: submission 5's model on the clean windows (its five routed windows included), and 16k on the
     offset windows and with every joint relative."""
@@ -103,8 +139,7 @@ def judge(sets, bases, net_blowups=False, pose=False):
     """The registered rule. sets: {part: {("t20" | "raw", idm): table}}, bases: {part: {idm: table}}; a missing part fails.
     pose: the model reads gripper poses (STATUS 31). Its G2 are the windows written the newer way, against its own videos of
     the same windows as recorded. The shifted and the relative windows must be there, but how good they are does not count."""
-    gain = {m: float(sets["full"]["raw", m]["T"].mean() - sets["full"]["t20", m]["T"].mean()) for m in IDMS}
-    arm = "raw" if all(g < -RULE["ANCHOR_MARGIN"] for g in gain.values()) else "t20"
+    arm, gain = better_anchor(sets["full"])
     out = {"anchor": "none" if arm == "raw" else "t20", "raw_minus_t20_T": gain}
     own = {m: sets["full"][arm, m] for m in IDMS}
     d = {p: {m: s[arm, m] - (own[m].reindex(s[arm, m].index) if p == "newer" else bases[p][m]) for m in IDMS} for p, s in sets.items()}
@@ -146,13 +181,13 @@ def check_sweep(root, prefix, model, want, trained):
         folders = {f"g{g}": os.path.join(root, f"g{g}") for g in guidances}
         for g, folder in zip(guidances, folders.values()):
             bad.extend(check_settings(folder, model, {**want, "guidance": g, "abs_mode": "auto"}, SUB64, trained))
-        scores = score(prefix, SUB64, {**{n: os.path.join(f, "anchor_t20", "videos") for n, f in folders.items()}, **more})
+        scores = score(prefix, SUB64, {**{n: arms_of(f)["t20"] for n, f in folders.items()}, **more})
         read = lambda arm: movement(os.path.join(SCORES, f"{prefix}_{arm}_idm_v2_cpu.pred.npz"))
         for g in guidances:
             t[g], moved[g] = float(scores[f"g{g}", "idm_v2"]["T"].mean()), read(f"g{g}")
         return {name: read(name) for name in more}
 
-    true = add(range(4), true=os.path.join(SUB64, "gt_videos"))["true"]
+    true = add(range(4), true=TRUE64)["true"]
     if choose_guidance(t, moved, true) == 3:
         if os.path.isdir(os.path.join(root, "g4")):
             add([4])
@@ -259,11 +294,24 @@ def check_settings(folder, model, want, root=None, trained=None, made="raw", wit
         from tools.verify.verify_rough import check_cameras, numbers_left_out
 
         bad, lost = check_cameras(folder, root, made)
-        want = {**want, "without_camera": lost, "rough_only": numbers_left_out(model, g["adapter_clips"])}
+        want = {**want, "without_camera": lost, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None}
     bad += [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
         bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
     return bad
+
+
+def check_run(gate, model, guidance):
+    """-> problems of a gate for a model that takes rough videos as an input: the generator must have run with the registered options alone,
+    and with the network that finds the cameras which was accepted. The sets themselves do not say which one it was."""
+    from tools.verify.verify_rough import same_bytes, the_finder
+
+    run, made = read_json(gate, "run_args.json"), read_json(gate, "full", "raw", "gen_stats.json")
+    want = {"generator": "wmgen.c3.gen", "true_angles": True,
+            "gen_flags": f"--guidance {guidance} --steps 30 --seed 0 --abs-mode auto" + " --rough-only" * bool(made["rough_only"])}
+    bad = [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in want.items() if run.get(k) != v]
+    beside, finder = os.path.join(os.path.dirname(model), "finder.pt"), the_finder()
+    return bad + ([] if same_bytes(beside, finder) else [f"{beside} is not the accepted network {finder}"])
 
 
 def check_eval(sub, anchor, how_made):
@@ -345,6 +393,11 @@ def main():
         print(state, "| problems:", report["problems"], flush=True)
 
     bases = baselines()  # fail now, not at night, if one is missing
+    trained = trained_with(model) if args.adapter else None
+    pose = trained is not None and trained.get("action_input", "joints") != "joints"
+    parts = POSE_PARTS if pose else PARTS
+    save("scoring what the gate has made")
+    score_ahead(args.gate, args.sweep, tag, parts)
     save("waiting for the gate")
     verdict = os.path.join(args.gate, "verdict.json")
     wait(lambda: os.path.exists(verdict))
@@ -355,10 +408,8 @@ def main():
         report["problems"].append(f"the gate judged {judged}, expected {model}")
     if sources:
         report["problems"] += check_soup(model, sources)
-    trained = trained_with(model) if args.adapter else None
     report["problems"] += [f"trained with {k} {(trained or {}).get(k)}, registered {v}" for k, v in settings(args.trained).items()
                            if (trained or {}).get(k) != v]
-    pose = trained is not None and trained.get("action_input", "joints") != "joints"
     rule = {**RULE, "net_blowups": args.net_blowups}
     report["problems"] += [f"the gate used {k} {lead['thresholds'].get(k)}, registered {v}" for k, v in rule.items()
                            if lead["thresholds"].get(k) != v]
@@ -369,15 +420,20 @@ def main():
         report["problems"] += bad
         want["guidance"] = report["guidance"]["guidance"]
     sets = {}
-    for part, (inputs, targets, abs_mode) in (POSE_PARTS if pose else PARTS).items():
+    for part, (inputs, _, abs_mode) in parts.items():
         folder = os.path.join(args.gate, part)
         if not os.path.isdir(folder):  # a gate started from older code
             report["problems"].append(f"the gate has no {part} set")
             continue
         report["problems"] += check_settings(folder, model, {**want, "abs_mode": abs_mode}, inputs, trained)
-        arms = {"t20": os.path.join(folder, "anchor_t20", "videos"), "raw": os.path.join(folder, "raw", "videos")}
-        sets[part] = score(f"{tag}_{part}", targets, arms)
+        sets[part] = score_part(args.gate, tag, part, sets.get("full"))
     ours = report["ours"] = judge(sets, bases, args.net_blowups, pose)
+    if (trained or {}).get("rough"):
+        from tools.verify.verify_rough import beside
+
+        report["problems"] += check_run(args.gate, model, want["guidance"])
+        arm, _ = better_anchor(sets["full"])
+        report["beside"] = beside({m: sets["full"][arm, m] for m in IDMS}, f"{tag}_full_{arm}")
     gates = [g for g in ("G1", "G2", "G3") if g in ours]
     report["lead"] = {"anchor": lead["anchor_choice"]["anchor"], **{g: lead.get(g, {}).get("pass") for g in gates}, "PASS": lead["PASS"],
                       **{f"{g}_dT": {m: lead[g][m]["dT"] for m in IDMS if m in lead[g]} for g in gates if g in lead}}
