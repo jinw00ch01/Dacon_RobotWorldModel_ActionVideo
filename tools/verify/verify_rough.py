@@ -40,6 +40,8 @@ PAINTERS = {  # who draws rough videos again: the model, its options, and what i
            ["--guidance", "0", "--steps", "30", "--seed", "0", "--abs-mode", "auto"], "rough",
            lambda s: {"steps": 30, "guidance": 0.0, "seed": 0, "size": [256, 320], "shift": 5.0, "adapter_clips": 16000, "rough_level": s, "rough_hold": 0.0})}
 WAYS = [f"{painter} {s}" for painter in PAINTERS for s in RULE["levels"]]
+FOUND = {**dict.fromkeys((vs.FULL, vs.SUB64, vs.NEW64), os.path.join(vs.REPO, "configs", "arm_val_cameras.json")),  # what the finder saw in the same
+         vs.EVAL: os.path.join(SUBMISSION, "raw", "cameras.json")}  # pictures before
 
 
 def fits():
@@ -263,6 +265,37 @@ def off(q, camera, zero, known):
     seen = (a[..., 0].abs() < 0.5) & (a[..., 1].abs() < 0.375) & (depth > 0.05)
     middle = lambda e, on: float(e.norm(dim=-1)[on].median()) * 640 if on.any() else float("nan")
     return middle(a - b, seen), middle((a[1:] - a[:1]) - (b[1:] - b[:1]), seen[1:] & seen[:1])
+
+
+def check_cameras(folder, root, made="raw"):
+    """-> problems, clips without a camera: what a model with rough videos as an input has found in the pictures. No trusted camera may
+    stand below the desk, and each has to be the one that the finder has found in the same picture before."""
+    import torch
+    from wmgen.c3.pose import measured
+
+    cameras = vs.read_json(folder, made, "cameras.json")
+    before = vs.read_json(FOUND[root]) if os.path.exists(FOUND.get(root, "")) else {}
+    lost = sorted(i for i, c in cameras.items() if c["used"] < RULE["sure_points"])
+    low = [i for i, c in cameras.items() if i not in lost and height(c["camera"]) < 0]
+    bad = [f"{folder}: {len(low)} cameras look through the desk from below, e.g. {low[:3]}"] if low else []
+    known = [i for i in cameras if i in before]
+    flips, far = [i for i in known if (before[i]["used"] < RULE["sure_points"]) != (i in lost)], []
+    for i in [i for i in known if i not in lost and i not in flips]:
+        c, z = (torch.tensor(cameras[i][k], dtype=torch.float64) for k in ("camera", "zero"))
+        if off(measured(torch.from_numpy(commands(root, i)[0]))[:1], c, z, before[i])[0] > 5:
+            far.append(i)
+    if len(flips + far) > 0.05 * len(known):  # two runs on the GPU differ by more than 5 of 640 pixels in 1 of 51 windows
+        bad.append(f"{folder}: {len(flips)} pictures have a camera in one run alone and {len(far)} another one than before, e.g. {(flips + far)[:3]}")
+    return bad, lost
+
+
+def numbers_left_out(adapter, clips):
+    """docs/STATUS.md 48 (바): where a camera is known such a model gets the rough video without the actions as numbers if this has the lower
+    mean error in the validation at the end of its training. None: there was no validation at this clip."""
+    with open(os.path.join(os.path.dirname(adapter), "log.jsonl"), encoding="utf-8") as f:
+        val = {r["clip"]: r["val"] for r in map(json.loads, f) if "val" in r}.get(clips)
+    mean = lambda kind: np.mean([v for k, v in val.items() if k.startswith(kind + "_") and k[len(kind) + 1 :].replace(".", "").isdigit()])
+    return None if val is None else bool(mean("rough") < mean("act"))
 
 
 def camera_errors(cameras, root, draws=4):

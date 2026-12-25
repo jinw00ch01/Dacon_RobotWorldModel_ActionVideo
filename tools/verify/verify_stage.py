@@ -12,7 +12,8 @@ CPU job, since the gates end at night.
       --gate C:/Dacon/WM_Shared/v5_gates_24k --submission C:/Dacon/WM_Shared/submissions/sub8 --run v5u --step 24000
 Another backbone (STATUS 26), judged by one checkpoint: --adapter <file> instead of --run and --step, --net-blowups, the
 registered settings that differ from v5's, such as --expect "size=[256, 320]" adapter_clips=64000, --trained fix_wrist=true for
-what its training was registered with, and --sweep <folder> to repeat the choice of the guidance.
+what its training was registered with, and --sweep <folder> to repeat the choice of the guidance. For a model that takes rough
+videos as an input (STATUS 48) also the cameras are checked, and whether it had to get the actions as numbers too.
 Writes C:/Dacon/WM_Shared/verify_scores/<gate folder, "/" as "_">.json after each part; exits non-zero on any problem.
 """
 import argparse, glob, hashlib, json, os, subprocess, sys, time
@@ -244,7 +245,13 @@ def check_settings(folder, model, want, root=None, trained=None, made="raw", wit
     if root:
         converts = trained is not None or bool(want.get("convert_newer"))
         want = {**want, **expected_notes(root, want["abs_mode"], trained or {}, converts, g["n"], without)}
-    bad = [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
+    bad = []
+    if (trained or {}).get("rough"):  # its generator finds the cameras itself
+        from tools.verify.verify_rough import check_cameras, numbers_left_out
+
+        bad, lost = check_cameras(folder, root, made)
+        want = {**want, "without_camera": lost, "rough_only": numbers_left_out(model, g["adapter_clips"])}
+    bad += [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
         bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
     return bad
