@@ -11,6 +11,7 @@ from wmgen.c3 import choose, gen, pose
 from wmgen.c3 import reader as rd
 from wmgen.c3 import weights as wt
 from wmgen.mirrored import MIRRORED
+from wmgen.video_io import write_mp4
 
 TAU = 0.5  # noise of the measured "action" in the Gaussian example
 
@@ -83,6 +84,46 @@ class SteerTest(unittest.TestCase):
                                   samples=3, repaint=0.75)
         self.assertEqual(seen, [(0, 0.0, None), (1, 0.0, None), (2, 0.0, None), (3, 0.75, 1.0)])
         self.assertEqual(videos[0].shape, (16, 48, 64, 3))
+
+    def test_a_rough_video_is_the_start(self):
+        """A model that changes nothing shows what the sampler does with the rough video: all of it at the start level, and at the
+        moved places again after every step down to the hold level."""
+        class Nothing:
+            def velocity(self, lat, sigma, feats):
+                asked.append((float(sigma[0]), lat[:, :, 1:].clone()))
+                return torch.zeros_like(lat[:, :, 1:])
+
+        first, feats, asked = torch.zeros(1, 48, 1, 2, 2), torch.zeros(1, 16, 18), []
+        begin, places = torch.full((1, 48, 5, 2, 2), 3.0), torch.zeros(1, 1, 4, 2, 2)
+        places[:, :, 2, 0, 1] = 1
+        noise = gen.sample(Nothing(), first, feats, 30, 5.0, 0.0, 0)[:, :, 1:]
+        asked.clear()
+        gen.sample(Nothing(), first, feats, 30, 5.0, 0.0, 0, jump=0.9, begin=begin, places=places, hold=0.6)
+        levels = [s for s in wt.make_scheduler(30, 5.0).sigmas[:-1].tolist() if s <= 0.9]
+        self.assertEqual([round(s, 2) for s, _ in asked], [round(s, 2) for s in levels])
+        there = places.expand_as(noise) == 1
+        for s, (_, x) in zip(levels, asked):
+            rough = (1 - s) * 3 + s * noise
+            self.assertEqual(torch.allclose(x[there], rough[there], atol=1e-4), s >= 0.6, s)
+            self.assertEqual(torch.allclose(x[~there], rough[~there], atol=1e-4), s == levels[0], s)
+
+    def test_moved_places_of_a_rough_video(self):
+        rough = torch.full((1, 17, 64, 64, 3), 100, dtype=torch.uint8)
+        rough[0, 6, 20:28, 36:44, 1] = 130  # frame 6 is in the second latent frame after the first
+        rough[0, 9, 0, 0] = 255  # a single pixel is noise
+        want = torch.zeros(1, 1, 4, 4, 4)
+        want[0, 0, 1, 1, 2] = 1
+        self.assertTrue(torch.equal(gen.moved_places(rough), want))
+
+    def test_rough_videos_get_the_size_of_the_model(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n, frames in (("a", 16), ("b", 17)):
+                v = np.zeros((frames, 48, 64, 3), np.uint8)
+                v[-1] = 200
+                write_mp4(v, Path(d) / f"{n}.mp4")
+            out = gen.rough_videos(Path(d), [Path("a.png"), Path("b.png")], 32, 32)
+        self.assertEqual(out.shape, (2, 17, 32, 32, 3))
+        self.assertEqual([[int(round(x / 10)) for x in v[14:].mean((1, 2, 3))] for v in out], [[0, 20, 20], [0, 0, 20]])
 
     def test_the_long_step_has_its_own_guidance(self):
         """The commanded clip is all ones and the one without commands all zeros: the first answer is 1 + g."""

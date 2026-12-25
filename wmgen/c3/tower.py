@@ -312,6 +312,13 @@ def build_text_cache(cfg: C3Config, read, input_ids: list[int], device, dtype) -
     return {"k": torch.stack(keys), "v": torch.stack(vals)}
 
 
+def patchify(x: torch.Tensor, p: int) -> torch.Tensor:
+    """(B, C, T, H, W) -> (B, T H W / p^2, p^2 C)."""
+    b, c, t, h, w = x.shape
+    x = x.view(b, c, t, h // p, p, w // p, p)
+    return torch.einsum("bcthpwq->bthwpqc", x).reshape(b, -1, p * p * c)
+
+
 class GenModel(nn.Module):
     """Velocity prediction for the noisy latent frames given a clean first latent frame and 16 action steps.
 
@@ -321,7 +328,7 @@ class GenModel(nn.Module):
 
     def __init__(self, cfg: C3Config, store, small: dict[str, torch.Tensor], text: dict[str, torch.Tensor], text_len: int,
                  action_features: int, lora: LoraSet | None, dtype=torch.bfloat16, train_small: bool = False,
-                 action_init: dict[str, torch.Tensor] | None = None, joint: bool = False):
+                 action_init: dict[str, torch.Tensor] | None = None, joint: bool = False, rough_numbers: int = 0):
         super().__init__()
         self.cfg, self.store, self.lora, self.dtype = cfg, store, lora, dtype
         self.by_hand = cfg.act == "silu"  # wmgen.c3.byhand; False: the same with autograd
@@ -341,6 +348,10 @@ class GenModel(nn.Module):
             self.act_out = nn.Linear(cfg.hidden, action_features)
             nn.init.zeros_(self.act_out.weight)
             nn.init.zeros_(self.act_out.bias)
+        self.rough_in = None  # for the numbers that wmgen.c3.guide gives for every video token
+        if rough_numbers:
+            self.rough_in = nn.Linear(rough_numbers, cfg.hidden, bias=False)
+            nn.init.zeros_(self.rough_in.weight)
         self._rope_key, self._rope = None, None
 
     def s(self, name: str) -> torch.Tensor:
@@ -367,19 +378,18 @@ class GenModel(nn.Module):
         return self._rope
 
     def patchify(self, x: torch.Tensor) -> torch.Tensor:
-        p = self.cfg.patch
-        b, c, t, h, w = x.shape
-        x = x.view(b, c, t, h // p, p, w // p, p)
-        return torch.einsum("bcthpwq->bthwpqc", x).reshape(b, -1, p * p * c)
+        return patchify(x, self.cfg.patch)
 
     def unpatchify(self, x: torch.Tensor, t: int, h: int, w: int) -> torch.Tensor:
         p, c = self.cfg.patch, self.cfg.latent_channels
         x = x.view(-1, t, h, w, p, p, c)
         return torch.einsum("bthwpqc->bcthpwq", x).reshape(-1, c, t, h * p, w * p)
 
-    def embed(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, noisy: torch.Tensor | None = None) -> torch.Tensor:
+    def embed(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, noisy: torch.Tensor | None = None,
+              rough: torch.Tensor | None = None) -> torch.Tensor:
         """Input tokens (B, N, D). xt: latents whose frame 0 is clean; sigma (B,) in 0..1; feats (B, 16, F); noisy (B,)
-        bool: clips whose feats carry noise at the same level as the video, which the timestep embedding tells the model."""
+        bool: clips whose feats carry noise at the same level as the video, which the timestep embedding tells the model;
+        rough (B, video tokens, numbers): see wmgen.c3.guide."""
         c, d = self.cfg, self.dtype
         t, h, w = xt.shape[2], xt.shape[3] // c.patch, xt.shape[4] // c.patch
         tok = F.linear(self.patchify(xt).to(d), self.s("proj_in.weight").to(d), self.s("proj_in.bias").to(d))
@@ -387,6 +397,8 @@ class GenModel(nn.Module):
         emb = F.silu(F.linear(emb, self.s("time_embedder.linear_1.weight").to(d), self.s("time_embedder.linear_1.bias").to(d)))
         emb = F.linear(emb, self.s("time_embedder.linear_2.weight").to(d), self.s("time_embedder.linear_2.bias").to(d))
         tok = torch.cat([tok[:, : h * w], tok[:, h * w :] + emb[:, None]], dim=1)
+        if rough is not None:
+            tok = tok + F.linear(rough.to(d), self.rough_in.weight.to(d))
         act = F.linear(feats.to(d), self.act_in.weight.to(d), self.act_in.bias.to(d)) + self.s("action_modality_embed").to(d)
         if noisy is not None:
             act = act + emb[:, None] * noisy[:, None, None].to(d)
@@ -413,12 +425,13 @@ class GenModel(nn.Module):
         return layer_forward(self.cfg, x, *self.parts(i, mats, cos, sin))
 
     @torch.no_grad()
-    def velocity(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, fps: float = FPS) -> torch.Tensor:
+    def velocity(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, fps: float = FPS,
+                 rough: torch.Tensor | None = None) -> torch.Tensor:
         """Inference: velocity of latent frames 1.. (B, C, T-1, H, W)."""
         c = self.cfg
         t, h, w = xt.shape[2], xt.shape[3] // c.patch, xt.shape[4] // c.patch
         cos, sin = self.rope(t, h, w, fps, xt.device)
-        x = self.embed(xt, sigma, feats)
+        x = self.embed(xt, sigma, feats, rough=rough)
         self.store.plan(list(range(c.layers)))
         for i in range(c.layers):
             mats = self.store.get()
@@ -427,7 +440,7 @@ class GenModel(nn.Module):
         return self.head(x, t, h, w)
 
     def loss_backward(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, loss_fn, fps: float = FPS,
-                      keep: int = 0, noisy: torch.Tensor | None = None) -> torch.Tensor:
+                      keep: int = 0, noisy: torch.Tensor | None = None, rough: torch.Tensor | None = None) -> torch.Tensor:
         """Forward, loss_fn(velocity) -> scalar, and backward into every trainable parameter; returns the loss.
 
         The first `keep` layers hold what the backward pass needs from the forward pass (more memory, no recomputation);
@@ -437,7 +450,7 @@ class GenModel(nn.Module):
         c = self.cfg
         t, h, w = xt.shape[2], xt.shape[3] // c.patch, xt.shape[4] // c.patch
         cos, sin = self.rope(t, h, w, fps, xt.device)
-        tokens = self.embed(xt, sigma, feats, noisy)
+        tokens = self.embed(xt, sigma, feats, noisy, rough)
         order = list(range(c.layers))
         self.store.plan(order + order[::-1])
         inputs, graphs = [], []  # by hand: the trace of every layer in the first, nothing in the second

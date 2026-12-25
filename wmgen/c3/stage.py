@@ -6,6 +6,7 @@ The guidance rule was fixed before any result (docs/STATUS.md 26, 46). Of 0, 1, 
 true videos, because T hardly notices missing motion. If that is 3, 4 is made too and the rule is applied to all five.
 Only these 64 holdout windows are looked at.
 The adapter says how its actions go in: one that gets the gripper's path is judged with --true-angles (docs/STATUS.md 31).
+--rough-only, for a model that takes rough videos as an input: wmgen.c3.gen gives it the numbers only where the camera is not known.
 
 python -m wmgen.c3.stage --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0064000.pt --out C:/Dacon/WM_Shared/c3_gates/n1 \
     --submission C:/Dacon/WM_Shared/submissions/c3_n1
@@ -57,15 +58,15 @@ def measure(name: str, videos: Path, folder: Path) -> tuple[float, float]:
     return float(per_window(dst.with_suffix(".csv"))["T"].mean()), float(movement(dst.with_suffix(".idm_pred.npz")).mean())
 
 
-def sweep(adapter: Path, folder: Path) -> dict:
+def sweep(adapter: Path, folder: Path, flags: list[str] = FLAGS) -> dict:
     """The choice and what it rests on."""
-    claim(folder, {"adapter": str(adapter), "flags": FLAGS})
+    claim(folder, {"adapter": str(adapter), "flags": flags})
     n, t, moved = len(list((SUB64 / "images").glob("*.png"))), {}, {}
 
     def add(g: int) -> None:
         raw, anchored = folder / f"g{g}" / "raw" / "videos", folder / f"g{g}" / f"anchor_t{THRESHOLD}" / "videos"
         if n_mp4(raw) < n:
-            run(GENERATOR, "--adapter", str(adapter), "--eval-root", str(SUB64), "--out", str(raw), "--guidance", str(g), *FLAGS)
+            run(GENERATOR, "--adapter", str(adapter), "--eval-root", str(SUB64), "--out", str(raw), "--guidance", str(g), *flags)
         if n_mp4(anchored) < n:
             run("wmgen.apply_anchor", "--pred", str(raw), "--eval-root", str(SUB64), "--out", str(anchored), "--threshold", THRESHOLD)
         t[g], moved[g] = measure(f"g{g}", anchored, folder)
@@ -83,15 +84,17 @@ def main() -> None:
     ap.add_argument("--adapter", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True, help="gate folder; the guidance sweep goes next to it")
     ap.add_argument("--submission", type=Path, required=True)
+    ap.add_argument("--rough-only", action="store_true")
     args = ap.parse_args()
+    flags = [*FLAGS, *(["--rough-only"] if args.rough_only else [])]
     assert args.adapter.exists(), args.adapter
     rule = ["--true-angles"] if needs_true_angles(args.adapter) else []
     folder = args.out.with_name(args.out.name + "_guidance")
-    choice = sweep(args.adapter, folder)
+    choice = sweep(args.adapter, folder, flags)
     g = choice["guidance"]
     (folder / "choice.json").write_text(json.dumps(choice, indent=1), encoding="utf-8")
     print(f"guidance {g}: {choice}", flush=True)
-    run("wmgen.v5_run", "--generator", GENERATOR, "--soup", str(args.adapter), "--gen-flags", " ".join(["--guidance", str(g), *FLAGS]),
+    run("wmgen.v5_run", "--generator", GENERATOR, "--soup", str(args.adapter), "--gen-flags", " ".join(["--guidance", str(g), *flags]),
         "--out", str(args.out), "--submission", str(args.submission), *rule)
 
 
