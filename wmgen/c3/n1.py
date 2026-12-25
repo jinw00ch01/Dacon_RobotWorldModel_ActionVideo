@@ -1,8 +1,8 @@
 """The registered N1 training as one GPU job (docs/STATUS.md 26): three short runs over the same first clips with different
-learning rates, the registered choice between them, and the chosen run continued to 64,000 clips. A learning rate that is
-only good at the start is caught at 16,000 clips: if the validation error is not lower than at 1,600, and 96 other holdout
-windows do not say otherwise (STATUS 35), the run goes back to the next lower setting (or drops the action format of
---released first). Resumable: finished steps are skipped and a stopped training continues where it was.
+learning rates, the registered choice between them, and the chosen run continued to 64,000 clips. At 16,000 clips it is checked:
+if the validation error is not lower than at 1,600, 96 other holdout windows are asked (STATUS 35), and if they show that the
+run has become worse where the picture moves, the job stops for a decision (STATUS 47; "checked" in the choice file lets it go
+on). Resumable: finished steps are skipped and a stopped training continues where it was.
 
 With --released (STATUS 28) the chosen learning rates get one more short run, whose actions enter in the format that the
 release knows from its own robots. Both runs then predict clips from episodes that neither has seen (wmgen.c3.follow), and
@@ -129,39 +129,33 @@ def main() -> None:
         choice["input"] = RELEASED if better else []
         note.write_text(json.dumps(choice, indent=1), encoding="utf-8")
         print(json.dumps(row), flush=True)
-    given = choice.get("input", [])
-    while True:
-        chosen, short = choice["chosen"], short_run(choice["chosen"], given)
-        if not first(chosen, given):
-            raise SystemExit(f"{short.name} diverged")
-        if not args.out.exists():  # the short run is the beginning of the long one
-            tmp = args.out.with_name(args.out.name + "_tmp")
-            shutil.rmtree(tmp, ignore_errors=True)
-            shutil.copytree(short, tmp)
-            tmp.rename(args.out)
-        if choice.get("checked") == chosen:
-            break
+    given, chosen = choice.get("input", []), choice["chosen"]
+    short = short_run(chosen, given)
+    if not first(chosen, given):
+        raise SystemExit(f"{short.name} diverged")
+    if not args.out.exists():  # the short run is the beginning of the long one
+        tmp = args.out.with_name(args.out.name + "_tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.copytree(short, tmp)
+        tmp.rename(args.out)
+    if choice.get("checked") != chosen:
         print(f"continuing {chosen} to {CHECK} clips", flush=True)
-        ok = train(args.out, CHECK, [*size, *ARMS[chosen], *given, *keep])
+        if not train(args.out, CHECK, [*size, *ARMS[chosen], *given, *keep]):
+            raise SystemExit(f"{chosen} diverged before clip {CHECK}")
         val = [last_validation(r)["act_mean"] for r in (short, args.out)]
-        step, passed = {"run": chosen, "clips": [COMPARED[1], CHECK], "val": val, "finite": ok}, ok and val[1] < val[0]
-        if ok and not passed:  # 24 windows, read once with the weights of that step: ask the running averages on 96 others
+        step, passed = {"run": chosen, "clips": [COMPARED[1], CHECK], "val": val}, val[1] < val[0]
+        if not passed:  # 24 windows, read once with the weights of that step: ask the running averages on 96 others
             step["again"] = predict(short / f"adapter_{COMPARED[1]:07d}.pt", args.out / f"adapter_{CHECK:07d}.pt",
                                     ["--windows", str(WINDOWS)], short.with_name(f"{short.name}_again"))
-            passed = step["again"]["replaces"]
+            higher, se = step["again"]["moving"]["difference"]
+            passed = higher <= 2 * se
         choice["steps"].append(step)
         if passed:
             choice["checked"] = chosen
-        elif given:  # back to the run that the new input had replaced
-            args.out.rename(args.out.with_name(f"{args.out.name}_dropped_p{chosen}"))
-            choice["input"] = given = []
-        elif chosen == "a":
-            raise SystemExit("the lowest learning rate does not improve either, look at the runs")
-        else:
-            args.out.rename(args.out.with_name(f"{args.out.name}_dropped_{chosen}"))
-            choice["chosen"] = list(ARMS)[list(ARMS).index(chosen) - 1]
         note.write_text(json.dumps(choice, indent=1), encoding="utf-8")
-        print(json.dumps(choice["steps"][-1]), flush=True)
+        print(json.dumps(step), flush=True)
+        if not passed:
+            raise SystemExit(f"clearly worse at {CHECK} clips than at {COMPARED[1]}: decide how to go on")
     if args.look is not None:
         code = call(["--adapter", str(args.out / f"adapter_{CHECK:07d}.pt"), "--out", str(args.look)], "wmgen.c3.probe")
         print(f"early look in {args.look} (code {code})", flush=True)
