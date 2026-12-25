@@ -2,11 +2,13 @@
 
 Where the nine points are in a frame (wmgen.arm.frames) follows from the camera of its dataset (wmgen.arm.fit) and the joint
 readings, so nobody has to mark anything. Every frame is changed at random before it is used: another direction, zoom and roll of the camera, which
-is an exact new view of the same scene, the mirror image, other colours, pieces of other frames laid over it, and in part of the
-frames the arm alone, cut out and put on a frame of another robot or of the same robot in another pose, so that the network has
-to pick the arm that fits the joint readings.
+is an exact new view of the same scene, the mirror image, other colours, pieces of other frames laid over it. Part of the pictures
+show two arms: the arm of one frame, cut out, laid over a frame of the same robot in another pose or of another robot. The joint
+readings are as often those of the arm that was laid over as those of the arm below it, so nothing else tells which one is meant.
 
 python -m wmgen.arm.learn --frames C:/Dacon/WM_Shared/arm/episodes C:/Dacon/WM_Shared/arm/holdout --out <finder.pt> --steps 8000
+--start <finder.pt> goes on from a trained network. The network in use was trained twice (docs/STATUS.md 48): 8,000 steps in which
+the arm that was laid over was always the one that is meant, and with --start from there --lr 1e-4 --steps 4000 as written here.
 """
 from __future__ import annotations
 
@@ -63,8 +65,8 @@ class Frames:
 
 
 def ahead(frames: Frames, batch: int, steps: int, seed: int):
-    """Batches of training frames, read by other threads: a random dataset for each place, then one of its frames. The second half
-    of `other` (whose picture may lie behind the arm) are frames of the same dataset."""
+    """Pairs of batches of training frames, read by other threads: a random dataset for each place, then one of its frames, and a
+    second frame to go with it, in three of five cases of the same dataset."""
     rng, out = np.random.default_rng(seed), queue.Queue(4)
 
     def work():
@@ -73,9 +75,9 @@ def ahead(frames: Frames, batch: int, steps: int, seed: int):
                 for _ in range(steps):
                     sets = rng.integers(0, len(frames.by), batch)
                     first = np.array([rng.choice(frames.by[d]) for d in sets])
-                    same = rng.random(batch) < 0.4
+                    same = rng.random(batch) < 0.6
                     other = np.array([rng.choice(frames.by[d if s else rng.integers(0, len(frames.by))]) for d, s in zip(sets, same)])
-                    out.put((frames.batch(first, pool), frames.batch(other, pool)["x"]))
+                    out.put((frames.batch(first, pool), frames.batch(other, pool)))
         except Exception as e:  # the training would wait for ever
             out.put(e)
 
@@ -110,6 +112,15 @@ class Changes:
         roll = self.normal(b) * 0.18 + (self.uniform(b) < 0.15) * (self.uniform(b) - 0.5) * 2 * math.pi
         return {"turn": turns(self.normal(b) * 0.14, self.normal(b) * 0.12, roll), "mirror": self.uniform(b) < 0.5,
                 "zoom": (self.normal(b) * 0.22).clamp(-0.5, 0.5).exp()}
+
+    def aside(self, c: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Changes that show a second arm beside one that is seen with the changes c: turned a little away in any direction, half of
+        them also turned round. A third of them are free."""
+        b, free = len(c["zoom"]), self.camera(len(c["zoom"]))
+        way, far = self.uniform(b) * 2 * math.pi, 0.2 + 0.4 * self.uniform(b)
+        near = turns(far * way.cos(), far * way.sin(), (self.uniform(b) < 0.5) * (self.uniform(b) - 0.5) * 2 * math.pi) @ c["turn"]
+        any_way = self.uniform(b) < 1 / 3
+        return {"turn": torch.where(any_way[:, None, None], free["turn"], near), **{k: torch.where(any_way, free[k], c[k]) for k in ("mirror", "zoom")}}
 
     def look(self, x: torch.Tensor, focal: torch.Tensor, c: dict[str, torch.Tensor], padding: str = "border"):
         """Pictures (B, C, 240, 320) taken with these focal lengths, seen by the changed cameras: (B, C, 256, 320) and where the
@@ -172,19 +183,27 @@ def arm_pixels(mask: torch.Tensor, true: torch.Tensor, camera: torch.Tensor) -> 
     return ((mask[:, None] > 0) & (miss < 0.05) | (miss < -0.004)).float()
 
 
-def changed(ch: Changes, b: dict[str, torch.Tensor], other: torch.Tensor, cut: float):
-    """A batch of `Frames` and the pictures (B, 240, 320, 3) that may lie behind -> pictures (B, 3, 256, 320), the places of the nine
-    points in them (B, 9, 2), the joint readings that belong to them and the arm's pixels (B, 1, 256, 320)."""
-    x, other = (t.permute(0, 3, 1, 2).float() / 255 for t in (b["x"], other))
-    n, focal, c = len(x), b["camera"][:, 0].exp(), ch.camera(len(x))
-    arm, _ = ch.look(arm_pixels(b["mask"], b["true"], b["camera"]), focal, c, "zeros")
-    x, inside = ch.look(x, focal, c)
-    behind, _ = ch.look(other, torch.full((n,), 0.9, device=x.device), ch.camera(n))
-    x = torch.where((inside > 0) | (ch.uniform(n, 1, 1, 1) < 0.5), x, behind)
-    alone = (ch.uniform(n, 1, 1, 1) < cut).float()  # only the arm, in front of another picture
-    alpha = arm * alone + 1 - alone
+def changed(ch: Changes, b: dict[str, torch.Tensor], other: dict[str, torch.Tensor], cut: float):
+    """Two batches of `Frames` -> pictures (B, 3, 256, 320), the places of the nine points of b's arms in them (B, 9, 2), the joint
+    readings that belong to them, the pixels of these arms (B, 1, 256, 320) and how each picture was made (B,): 0 from the frame of b
+    alone, 1 with b's arm laid over the frame of `other`, 2 with the arm of `other` laid over the frame of b. At most `cut` of the
+    pictures show two arms, 1 and 2 equally often: arms in the same pose or in the same place stay alone."""
+
+    def seen(t, v):  # the frames t with the changes v: pictures, where they show anything, the pixels of the arms
+        focal = t["camera"][:, 0].exp()
+        return *ch.look(t["x"].permute(0, 3, 1, 2).float() / 255, focal, v), ch.look(arm_pixels(t["mask"], t["true"], t["camera"]), focal, v, "zeros")[0]
+
+    n, c = len(b["x"]), ch.camera(len(b["x"]))
+    x, inside, arm = seen(b, c)
+    y, _, second = seen(other, ch.aside(c))
+    x = torch.where((inside > 0) | (ch.uniform(n, 1, 1, 1) < 0.5), x, y)
+    size = lambda a: a.sum((1, 2, 3))
+    two = (size(arm * second) < 0.35 * torch.minimum(size(arm), size(second)).clamp_min(1)) & ((b["q"] - other["q"])[:, :4].abs().amax(1) > 10)
+    how = (two & (ch.uniform(n) < cut)) * torch.where(ch.uniform(n) < 0.5, 1, 2)
+    first, last = ((how == k)[:, None, None, None] for k in (1, 2))
+    x = torch.where(first, x * arm + y * (1 - arm), torch.where(last, y * second + x * (1 - second), x))
     q = torch.where(c["mirror"][:, None], body.mirrored(b["q"]), b["q"])
-    return ch.pieces(ch.colours(x * alpha + behind * (1 - alpha))), ch.places(body.marks(b["true"]), b["camera"], c), q, arm
+    return ch.pieces(ch.colours(x)), ch.places(body.marks(b["true"]), b["camera"], c), q, torch.where(last, arm * (1 - second), arm), how
 
 
 def errors(net: finder.Finder, frames: Frames, device, batch: int = 64, sure: bool = True) -> np.ndarray:
@@ -205,6 +224,22 @@ def errors(net: finder.Finder, frames: Frames, device, batch: int = 64, sure: bo
     return np.concatenate(out)
 
 
+def picked(net: finder.Finder, frames: Frames, device, batches: int = 12, batch: int = 32) -> dict[str, float]:
+    """In pictures with two arms, the share of those in which the points are found on the arm whose joints are told (the median of the
+    points within 40 pixels of a 640 px wide picture), when it was laid over the other one and when it lies below."""
+    ch, near = Changes(device, 1), {1: [], 2: []}
+    with torch.no_grad():
+        for b, other in ahead(frames, batch, batches, 1):
+            b, other = ({k: v.to(device) for k, v in t.items()} for t in (b, other))
+            x, u, q, _, how = changed(ch, b, other, 1.0)
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                logp, _ = net(x, finder.state(q))
+            far = (torch.stack([finder.modes(p, 1)[0][:, 0] for p in logp]).to(u) - u).norm(dim=-1).median(1).values * 640
+            for k in near:
+                near[k] += (far[how == k] < 40).tolist()
+    return {name: round(float(np.mean(near[k])), 3) if near[k] else None for k, name in ((1, "above"), (2, "below"))}
+
+
 def summary(e: np.ndarray, frames: Frames) -> dict:
     share = lambda limit: round(float(np.nanmean(np.where(np.isnan(e), np.nan, e < limit))), 3)
     return {"median": round(float(np.nanmedian(e)), 2), "under 10": share(10), "under 25": share(25),
@@ -221,7 +256,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--backbone", default=finder.BACKBONE)
-    ap.add_argument("--cut", type=float, default=0.35, help="share of the frames whose arm is put on another frame")
+    ap.add_argument("--start", type=Path, default=None, help="a trained network to go on from")
+    ap.add_argument("--cut", type=float, default=0.5, help="share of the pictures with a second arm (fewer: see `changed`)")
     ap.add_argument("--every", type=int, default=1000, help="steps between checks on robots that are not trained on")
     ap.add_argument("--fold", default=None, help="k/K: leave out every K-th owner of datasets, the k-th part")
     ap.add_argument("--seed", type=int, default=0)
@@ -242,7 +278,9 @@ def main() -> None:
     unseen = Frames(args.frames, table, sorted(k for k, v in table.items() if v["episodes"] and v["split"] == "holdout"), most=100)
     print(json.dumps({"datasets": len(keys), "frames": len(frames.jpg), "unseen datasets": len(unseen.keys), "unseen frames": len(unseen.jpg)}), flush=True)
     torch.manual_seed(args.seed)
-    net = finder.Finder(args.backbone).to(device)
+    net = finder.Finder(args.backbone, pretrained=args.start is None).to(device)
+    if args.start is not None:
+        net.load_state_dict({k: v.float() if v.dtype.is_floating_point else v for k, v in torch.load(args.start, map_location=device, weights_only=False)["net"].items()})
     average = {k: v.detach().clone() for k, v in net.state_dict().items()}
     back = {id(p) for p in net.back.parameters()}
     opt = torch.optim.AdamW([{"params": [p for p in net.parameters() if id(p) in back], "peak": 0.5 * args.lr},
@@ -256,6 +294,7 @@ def main() -> None:
         net.load_state_dict(average)
         net.eval()
         log.append({"step": step, "loss": round(recent, 3), "minutes": round((time.time() - start) / 60, 1), **summary(errors(net, unseen, device), unseen),
+                    "the told arm of two": picked(net, unseen, device, batch=args.batch),
                     "without roll": dict(zip(body.MARKS, np.nanmedian(errors(net, unseen, device, sure=False), 0).round(1).tolist()))})
         print(json.dumps(log[-1]), flush=True)
         tmp = args.out.with_suffix(".tmp")
@@ -265,15 +304,17 @@ def main() -> None:
         net.load_state_dict(own)
         net.train()
 
+    if args.start is not None:
+        check(0)
     for step, (b, other) in enumerate(ahead(frames, args.batch, args.steps, args.seed), 1):
         scale = min(1.0, step / 200) * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * step / args.steps)))
         for g in opt.param_groups:
             g["lr"] = g["peak"] * scale
-        b = {k: v.to(device, non_blocking=True) for k, v in b.items()}
-        x, u, q, arm = changed(ch, b, other.to(device), args.cut)
+        b, other = ({k: v.to(device, non_blocking=True) for k, v in t.items()} for t in (b, other))
+        x, u, q, arm, how = changed(ch, b, other, args.cut)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             told = finder.state(q + ch.normal(len(x), 6) * ZERO_NOISE, ch.uniform(len(x)) > UNSURE)
-            logp, seen = net(x, told, ch.uniform(len(x)) > 0.1)
+            logp, seen = net(x, told, (ch.uniform(len(x)) > 0.1) | (how > 0))
         loss = -(finder.targets(u) * logp).sum(-1).mean()
         loss = loss + 0.5 * F.binary_cross_entropy_with_logits(seen.float(), F.avg_pool2d(arm, finder.CELL)[:, 0])
         opt.zero_grad(set_to_none=True)

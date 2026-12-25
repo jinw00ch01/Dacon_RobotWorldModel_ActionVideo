@@ -320,6 +320,29 @@ class FinderTest(unittest.TestCase):
                 checked += 1
         self.assertGreater(checked, 3)
 
+    def test_two_arms_in_a_picture(self):
+        """Either arm is laid over the other's picture, the places and the map belong to the arm that is told."""
+        n, near, far = 64, torch.zeros(240, 320), torch.zeros(240, 320)
+        camera, ch = camera_above().float()[None].expand(n, -1), learn.Changes(torch.device("cpu"), 3)
+        q = {k: (REST.float() + torch.tensor([side * 40.0, 0, 0, 0, 0, 0]))[None].expand(n, -1) for k, side in (("a", 1), ("b", -1))}
+        batch = {}
+        for k, grey in (("a", 60), ("b", 200)):  # two poses of an arm, one drawn dark and one bright on a grey desk
+            arm = learn.arm_pixels(torch.zeros(1, 240, 320), q[k][:1], camera[:1])[0, 0]
+            x = torch.where(arm[..., None] > 0.5, torch.tensor(grey), torch.tensor(128)).expand(240, 320, 3).to(torch.uint8)
+            batch[k] = {"x": x[None].expand(n, -1, -1, -1), "mask": torch.zeros(n, 240, 320), "q": q[k], "true": q[k], "camera": camera}
+        plain = [mock.patch.object(ch, name, lambda x: x) for name in ("colours", "pieces")]
+        with plain[0], plain[1]:
+            x, u, told, arm, how = learn.changed(ch, batch["a"], batch["b"], 1.0)
+        counts = [int((how == k).sum()) for k in range(3)]
+        self.assertGreater(min(counts[1:]), 10, counts)
+        self.assertLess(float((told.abs() - q["a"].abs()).abs().max()), 1e-4)
+        for i in range(n):
+            on = arm[i, 0] > 0.99
+            if on.sum() > 50:
+                self.assertAlmostEqual(float(x[i, 0][on].mean()), 60 / 255, delta=0.02)  # the map shows the dark arm, whoever lies above
+        with plain[0], plain[1]:
+            self.assertEqual(int((learn.changed(ch, batch["a"], batch["a"], 1.0)[4] > 0).sum()), 0)  # the same pose: nobody could tell them apart
+
     def test_training_and_use(self):
         """A few steps on painted frames: the files of a training, and a camera from the saved network."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -341,6 +364,11 @@ class FinderTest(unittest.TestCase):
                 learn.main()
                 state = torch.load(data / "finder.pt", weights_only=False)
                 self.assertEqual((state["datasets"], state["log"][-1]["step"]), (["a/x", "b/y"], 2))
+                sys.argv += ["--start", str(data / "finder.pt")]
+                learn.main()
+                state = torch.load(data / "finder.pt", weights_only=False)
+                self.assertEqual([one["step"] for one in state["log"]], [0, 2])
+                self.assertEqual(sorted(state["log"][0]["the told arm of two"]), ["above", "below"])
                 seer = look.Looker(data / "finder.pt", "cpu", views=2)
             r = seer(painted(camera_above(), REST), REST)
             self.assertEqual((tuple(r["camera"].shape), tuple(r["used"].shape)), ((7,), (9,)))
