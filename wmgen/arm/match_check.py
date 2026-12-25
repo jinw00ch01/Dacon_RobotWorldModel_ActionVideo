@@ -8,6 +8,9 @@ not higher than by MORE over the others. Finished steps are skipped.
 
 python -m wmgen.arm.match_check --finder C:/Dacon/WM_Shared/arm/finder2/finder.pt --judge j1 --out C:/Dacon/WM_Shared/arm/match/both \
     --device cpu      # beside a training that has the GPU
+
+--model names a model that takes rough videos as an input (wmgen.c3.train). It has never been shown one in which two arms move. After the
+rule has been accepted this model makes the clips in which they do both ways too, and it uses the rule only if its T is not higher.
 """
 from __future__ import annotations
 
@@ -24,12 +27,17 @@ from scipy.stats import t as student
 from wmgen.arm.match import JUDGES
 from wmgen.arm.stage import GENERATOR, score, tables
 from wmgen.c2_run import IDMS, run
+from wmgen.c3.stage import FLAGS
+from wmgen.v5_run import gen_anchor
 from wmscore.data import REPO
 
-WINDOWS = REPO / "configs" / "splits" / "holdout_v1_arm_windows.csv"
+WINDOWS, PREFIX = REPO / "configs" / "splits" / "holdout_v1_arm_windows.csv", "arm"
 BESIDE = "bensprenger/"  # the uploader whose four robots have another arm beside them
 SURE = 0.95  # one-sided; the development windows promise a mean of 2 to 2.5 standard errors
 MORE = 0.003  # of T
+# Rows of WINDOWS about which something was known when the rule was registered: those of four episodes that had been tried while it was
+# made, and ten whose first picture had been in the check of the judge itself. The value without them is written down too.
+KNOWN = (3, 14, 19, 63, 85, 86, 87, 88, 100, 126, 143, 155, 162, 183, 184, 203, 204, 205, 206, 207, 208, 223, 229)
 
 
 def only(windows: Path, names: list[str], out: Path) -> Path:
@@ -57,14 +65,31 @@ def read(windows: pd.DataFrame, gains: dict[str, pd.Series]) -> dict:
     by = {m: g.reindex(windows.index).fillna(0.0) for m, g in gains.items()}  # the videos of the other clips are the same
     changed = pd.Series(windows.index.isin(next(iter(gains.values())).index), windows.index)
     d, two = sum(by.values()) / len(by), robot.str.startswith(BESIDE)
-    mean, se, episodes = mean_and_error(d[two], robot[two] + " " + windows["episode_index"][two].astype(str))
-    upper = mean + float(student.ppf(SURE, episodes - 1)) * se
-    out = {"windows": len(windows), "two arms move in": int(changed.sum()),
-           "T, robots with another arm": {"mean": mean, "se": se, "episodes": episodes, "upper": upper, **{m: float(x[two].mean()) for m, x in by.items()}},
-           "T, others": float(d[~two].mean()),
+    fresh = ~pd.Series(windows.index.isin([f"{PREFIX}_{i:06d}" for i in KNOWN]), windows.index)
+
+    def over(on: pd.Series) -> dict:
+        mean, se, episodes = mean_and_error(d[on], robot[on] + " " + windows["episode_index"][on].astype(str))
+        return {"windows": int(on.sum()), "episodes": episodes, "mean": mean, "se": se, "upper": mean + float(student.ppf(SURE, episodes - 1)) * se,
+                **{m: float(x[on].mean()) for m, x in by.items()}}
+
+    out = {"windows": len(windows), "two arms move in": int(changed.sum()), "T, robots with another arm": over(two),
+           "T, others": float(d[~two].mean()), "without what was known": {"T, robots with another arm": over(two & fresh), "T, others": float(d[~two & fresh].mean())},
            "robots": {k: {"windows": len(g), "two arms move in": int(changed[g.index].sum()), "T": round(float(g.mean()), 5)} for k, g in d.groupby(robot)}}
-    checks = {"better": upper < 0, "others": out["T, others"] <= MORE}
+    checks = {"better": out["T, robots with another arm"]["upper"] < 0, "others": out["T, others"] <= MORE}
     return {**out, "checks": checks, "accepted": all(checks.values())}
+
+
+def with_model(adapter: Path, judge: str, windows: Path, out: Path) -> dict:
+    """The videos that this model makes of the clips in which two arms move, with the first arm alone and with both."""
+    t = {}
+    for way, more in (("first", []), ("both", ["--judge", judge])):
+        _, videos = gen_anchor("wmgen.c3.gen", adapter, windows, out / way, [*FLAGS, "--guidance", "0", *more])
+        score(videos, windows, out / way / "scores")
+        t[way] = {m: x["T"] for m, x in tables(out / way / "scores").items()}
+    d = {m: t["both"][m] - t["first"][m] for m in IDMS}
+    both = sum(d.values()) / len(d)
+    return {"adapter": str(adapter), "judge": judge, "windows": len(both), "T": {way: {m: float(x.mean()) for m, x in by.items()} for way, by in t.items()},
+            "both - first": {"mean": float(both.mean()), "se": float(both.sem()), **{m: float(x.mean()) for m, x in d.items()}}, "uses it": bool(both.mean() <= 0)}
 
 
 def main() -> None:
@@ -74,13 +99,21 @@ def main() -> None:
     ap.add_argument("--windows", type=Path, default=WINDOWS)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--model", type=Path, default=None, help="adapter of a model with rough videos as an input, once the rule is accepted")
     args = ap.parse_args()
+    if args.model:
+        if not json.loads((args.out / "check.json").read_text(encoding="utf-8"))["accepted"]:
+            raise SystemExit("the rule was not accepted")
+        out = args.out / f"{args.model.parent.name}_{args.model.stem}"
+        result = with_model(args.model, args.judge, args.out / "changed", out)
+        (out / "check.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
+        return print(json.dumps(result, indent=1), flush=True)
     clips, both, first = (args.out / n for n in ("clips", "both", "first"))
     where = ("--device", args.device)
     if args.device == "cpu":
         os.environ.setdefault("OMP_NUM_THREADS", "3")  # for the programs that it starts: a training beside it needs the other cores
     if not (clips / "windows.csv").exists():  # written last
-        run("wmscore.build_holdout", "--windows", str(args.windows), "--prefix", "arm", "--out", str(clips))
+        run("wmscore.build_holdout", "--windows", str(args.windows), "--prefix", PREFIX, "--out", str(clips))
 
     def make(root: Path, out: Path, *more: str) -> None:
         if not (out / "gen_stats.json").exists():  # written last

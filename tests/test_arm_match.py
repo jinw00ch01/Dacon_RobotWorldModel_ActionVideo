@@ -153,6 +153,18 @@ class CheckTest(unittest.TestCase):
         for case, *names in (((0.02,), "better"), ((-0.02, 0.2), "better"), ((-0.02, 0, 0.029),), ((-0.02, 0, 0.04), "others")):
             self.assertEqual([k for k, ok in self.result(*case)["checks"].items() if not ok], names, case)
 
+    def test_what_was_known_before(self):
+        """The rows are the windows of the four episodes and the ten others that docs/STATUS.md names; the conditions do not leave them out."""
+        table = pd.read_csv(match_check.WINDOWS)
+        known, four = table.iloc[list(match_check.KNOWN)], {("right_arm_p_brick_in_box_with_y_noise_v0", 14), ("right_arm_p_brick_in_box_with_y_noise_v0", 40),
+                                                            ("left_arm_yellow_brick_in_box_v0", 13), ("chess_game_001_blue_stereo", 260)}
+        tried, every = ([pair in four for pair in zip(t["dataset"], t["episode_index"])] for t in (known, table))
+        self.assertEqual((sum(tried), sum(every), len(known), int((known["user"] == "bensprenger").sum())), (13, 13, 23, 18))
+        r = self.result(-0.02)
+        for part, n in ((r, 40), (r["without what was known"], 40 - sum(i < 40 for i in match_check.KNOWN))):
+            self.assertEqual(part["T, robots with another arm"]["windows"], n)
+        self.assertEqual(r["without what was known"]["T, others"], 0)
+
     def test_windows_of_one_episode_are_alike(self):
         x = pd.Series([1.0, 1.0, -1.0, -1.0])
         self.assertEqual(match_check.mean_and_error(x, pd.Series(list("aabb"))), (0.0, 1.0, 2))
@@ -194,6 +206,28 @@ class CheckTest(unittest.TestCase):
             self.assertTrue(r["accepted"])
             self.assertAlmostEqual(r["T, robots with another arm"]["mean"], -0.4 * 0.05 / 2)
             self.assertEqual(sorted(p.stem for p in (out / "changed" / "gt_videos").iterdir()), list(table.index[:40:2]))
+
+            # a model with rough videos as an input: only these clips, and it uses the rule only if its own videos are not worse
+            for worse, uses in ((0.0, True), (0.1, False)):
+                flags = []
+
+                def gen_anchor(generator, adapter, root, to, more):
+                    flags.append((generator, root.name, more[more.index("--guidance") + 1], more[-2:]))
+                    return to / "raw" / "videos", to / "videos"
+
+                def score(videos, root, dst):
+                    ids, both = pd.read_csv(root / "windows.csv")["sample_id"], "both" in videos.parts
+                    for m in match_check.IDMS:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        pd.DataFrame({"sample_id": ids, "user": "u", "dataset": "d", "dino": 0.1, "r3d": 0.05, "action": 0.4 + both * worse}).to_csv(dst.with_name(f"scores_{m}.csv"), index=False)
+
+                with mock.patch.object(match_check, "gen_anchor", gen_anchor), mock.patch.object(match_check, "score", score), \
+                        mock.patch.object(sys, "argv", [*argv, "--model", f"runs/r{worse}/adapter_0064000.pt"]):
+                    match_check.main()
+                self.assertEqual(flags, [("wmgen.c3.gen", "changed", "0", ["--guidance", "0"]), ("wmgen.c3.gen", "changed", "0", ["--judge", "j1"])])
+                r = json.loads((out / f"r{worse}_adapter_0064000" / "check.json").read_text())
+                self.assertEqual((r["windows"], r["uses it"]), (20, uses))
+                self.assertAlmostEqual(r["both - first"]["mean"], 0.4 * worse)
 
 
 class GeneratorTest(unittest.TestCase):
