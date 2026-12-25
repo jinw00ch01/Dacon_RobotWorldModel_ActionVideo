@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
 import pandas as pd
 import torch
 
@@ -12,12 +13,33 @@ from wmgen.c3 import probe, stage
 
 class StageTest(unittest.TestCase):
     def test_guidance_rule(self):
-        self.assertEqual(stage.choose({0: 0.260, 1: 0.252, 2: 0.2445, 3: 0.2430}), 2)  # within 0.002 of the best: smaller one
-        self.assertEqual(stage.choose({0: 0.260, 1: 0.252, 2: 0.2451, 3: 0.2430}), 3)
-        self.assertEqual(stage.choose({0: 0.240, 1: 0.252, 2: 0.2451, 3: 0.2430}), 0)
+        moved = {0: 0.20, 1: 0.30, 2: 0.36, 3: 0.43}
+        self.assertEqual(stage.choose({0: 0.260, 1: 0.252, 2: 0.2465, 3: 0.2430}, moved, 0.40), 3)  # 2 is within 0.004 but moves less
+        self.assertEqual(stage.choose({0: 0.260, 1: 0.252, 2: 0.2465, 3: 0.2430}, moved, 0.38), 2)  # 3 moves too much
+        self.assertEqual(stage.choose({0: 0.260, 1: 0.252, 2: 0.2430, 3: 0.2471}, moved, 0.43), 2)  # 3 is not within 0.004
+        self.assertEqual(stage.choose({0: 0.240, 1: 0.252, 2: 0.2451, 3: 0.2445}, moved, 0.40), 0)
+
+    def test_movement(self):
+        with tempfile.TemporaryDirectory() as d:
+            still, moves = np.full((16, 6), 0.7), np.zeros((16, 6))
+            moves[8:, 0] = -3
+            np.savez(Path(d) / "x.npz", b=still, a=moves)
+            got = stage.movement(Path(d) / "x.npz")
+        self.assertEqual((list(got.index), got["b"], got["a"]), (["a", "b"], 0, 0.25))
 
     def test_sweep_then_gate_with_the_chosen_guidance(self):
-        """The commands of a whole run, with the GPU steps replaced by empty files."""
+        """The commands of a whole run, with the GPU steps replaced by empty files. The videos get better and move more with
+        every step of the guidance: 3 wins, so 4 is made as well, and it wins or not by the movement of the true videos."""
+        for true, best in ((0.45, 4), (0.32, 3)):
+            choice, first, calls = self.whole_run(true)
+            self.assertEqual((choice["guidance"], choice["true"], len(choice["T"])), (best, true, 5))
+            made = [stage.GENERATOR, "wmgen.apply_anchor", "wmscore.score"]
+            self.assertEqual([m for m, _ in calls[:first]], ["wmscore.score", *made * 5, "wmgen.v5_run"])
+            self.assertEqual(len(calls), first + 1)  # resumed: only the gate is called again
+            flags = calls[-1][1][calls[-1][1].index("--gen-flags") + 1]
+            self.assertEqual(flags, f"--guidance {best} --steps 30 --seed 0 --abs-mode auto")
+
+    def whole_run(self, true: float) -> tuple[dict, int, list]:
         calls = []
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
@@ -37,8 +59,12 @@ class StageTest(unittest.TestCase):
                         (out / f"{i}.mp4").touch()
                 elif module == "wmscore.score":
                     dst = Path(opts["--out"])
+                    self.assertIn("--save-pred", args)
+                    g = 0 if dst.name.startswith("true") else int(dst.name[1])
+                    moves = np.zeros((16, 6))
+                    moves[1:] = (0.1 * g if g else true) * 16 / 15
+                    np.savez(dst.with_suffix(".idm_pred.npz"), a=moves, b=moves)
                     dst.write_text("{}")
-                    g = int(dst.name[1])
                     pd.DataFrame({"sample_id": ["a", "b"], "dino": 0.2 - 0.01 * g, "r3d": 0.05, "action": 0.4, "user": "u"}).to_csv(
                         dst.with_suffix(".csv"), index=False)
 
@@ -48,14 +74,11 @@ class StageTest(unittest.TestCase):
                     mock.patch("sys.argv", argv):
                 stage.main()
                 first = len(calls)
-                stage.main()  # resumed: only the gate is called again
+                stage.main()
             choice = json.loads((d / "gates" / "n1_guidance" / "choice.json").read_text())
             self.assertFalse((d / "gates" / "n1").exists())  # the gate job claims its own folder
-        self.assertEqual(choice["guidance"], 3)
-        self.assertEqual([m for m, _ in calls[:first]], [stage.GENERATOR, "wmgen.apply_anchor", "wmscore.score"] * 4 + ["wmgen.v5_run"])
-        self.assertEqual(len(calls), first + 1)
-        flags = calls[-1][1][calls[-1][1].index("--gen-flags") + 1]
-        self.assertEqual(flags, "--guidance 3 --steps 30 --seed 0 --abs-mode auto")
+        choice["true"] = round(choice["true"], 6)
+        return choice, first, calls
 
     def test_early_look(self):
         """Two guidance values, with and without the anchor, both IDMs; a second start only reads what is there."""

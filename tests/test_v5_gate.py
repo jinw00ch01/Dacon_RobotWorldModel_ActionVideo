@@ -191,7 +191,7 @@ class V5RunPipelineTest(unittest.TestCase):
             (tmp / "n1_guidance").mkdir()
             torch.save({"args": trained}, tmp / "a.pt")
             argv = ["stage", "--adapter", str(tmp / "a.pt"), "--out", str(tmp / "n1"), "--submission", str(tmp / "sub")]
-            with mock.patch.multiple(stage, sweep=lambda *_: {0: 0.26, 1: 0.25, 2: 0.24, 3: 0.25}, run=lambda *cmd: handed.append(cmd)), \
+            with mock.patch.multiple(stage, sweep=lambda *_: {"guidance": 2}, run=lambda *cmd: handed.append(cmd)), \
                     mock.patch.object(sys, "argv", argv):
                 stage.main()
         ((module, *cmd),) = handed
