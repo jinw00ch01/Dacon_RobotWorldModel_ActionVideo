@@ -1,4 +1,4 @@
-"""Independent check of a weight candidate before anyone uploads it (rule: docs/STATUS.md 23, 25, 26 and 31). Meant as a runner
+"""Independent check of a weight candidate before anyone uploads it (rule: docs/STATUS.md 23, 25, 26, 31 and 46). Meant as a runner
 CPU job, since the gates end at night.
 
 1. Waits for the gate's verdict.json, then scores the same holdout videos on the CPU with our own code path
@@ -35,6 +35,7 @@ POSE_PARTS = {**PARTS, "newer": (NEW64, SUB64, "auto")}  # one more set for a mo
 MIRRORED_AT = 3.0  # STATUS 29: threshold for a robot that counts lift and elbow backwards
 RULE = {"ANCHOR_MARGIN": 0.003, "G1_MAX_DT": 0.005, "G1_MAX_VISUAL": 0.005, "G1_MAX_BLOWUPS": 4, "DINO_BLOWUP": 0.15,
         "G2_MAX_DT": 0.005, "G3_MAX_DT": 0.02}  # copied from the text, not from wmgen.v5_gate
+SAME_SCORE = 0.003  # means over 64 windows from the GPU and from our code on the CPU have differed by up to 0.001
 SETTINGS = {"steps": 30, "guidance": 3.0, "seed": 0, "size": [240, 320]}
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -110,9 +111,47 @@ def judge(sets, bases, net_blowups=False, pose=False):
     return out
 
 
-def choose_guidance(t):
-    """STATUS 26, {guidance: mean T}: the smallest guidance within 0.002 of the lowest T."""
-    return min(g for g, v in t.items() if v <= min(t.values()) + 0.002)
+def movement(readings):
+    """How far the joints that an IDM read from the videos (score_arms.py) are from their place in frame 0, on average."""
+    with np.load(readings) as z:
+        return float(np.mean([np.abs(z[i] - z[i][0]).mean() for i in z.files]))
+
+
+def choose_guidance(t, moved, true):
+    """STATUS 46. {guidance: mean T}, {guidance: movement} and the movement of the true videos, all by idm_v2 after the t20 anchor.
+    Of the guidances within 0.004 of the lowest T, the one whose movement is nearest to the true one; of two as near, the smaller."""
+    return min((abs(moved[g] - true), g) for g in t if t[g] <= min(t.values()) + 0.004)[1]
+
+
+def check_sweep(root, prefix, model, want, trained):
+    """-> (problems, facts). The guidance is chosen again from our own scores: among 0 to 3, and among 0 to 4 if 3 wins."""
+    bad, t, moved = [], {}, {}
+
+    def add(guidances, **more):
+        folders = {f"g{g}": os.path.join(root, f"g{g}") for g in guidances}
+        for g, folder in zip(guidances, folders.values()):
+            bad.extend(check_settings(folder, model, {**want, "guidance": g, "abs_mode": "auto"}, SUB64, trained))
+        scores = score(prefix, SUB64, {**{n: os.path.join(f, "anchor_t20", "videos") for n, f in folders.items()}, **more})
+        read = lambda arm: movement(os.path.join(SCORES, f"{prefix}_{arm}_idm_v2_cpu.pred.npz"))
+        for g in guidances:
+            t[g], moved[g] = float(scores[f"g{g}", "idm_v2"]["T"].mean()), read(f"g{g}")
+        return {name: read(name) for name in more}
+
+    true = add(range(4), true=os.path.join(SUB64, "gt_videos"))["true"]
+    if choose_guidance(t, moved, true) == 3:
+        if os.path.isdir(os.path.join(root, "g4")):
+            add([4])
+        else:
+            bad.append("guidance 3 won among 0 to 3, but 4 was not tried")
+    facts = {"T": t, "moved": moved, "true": true, "margin": 0.004, "guidance": choose_guidance(t, moved, true)}
+    lead = read_json(root, "choice.json")
+    bad += [f"guidance sweep: {k} is {lead.get(k)}, ours {facts[k]}" for k in ("margin", "guidance") if lead.get(k) != facts[k]]
+    if set(lead["T"]) != {str(g) for g in t}:
+        bad.append(f"guidance sweep: the gate compared {sorted(lead['T'])}, ours {sorted(t)}")
+    pairs = {"true movement": (lead["true"], true), **{f"{k} of guidance {g}": (lead[k][str(g)], facts[k][g])
+                                                       for k in ("T", "moved") for g in t if str(g) in lead[k]}}
+    bad += [f"guidance sweep: {k} is {a:.4f}, ours {b:.4f}" for k, (a, b) in pairs.items() if abs(a - b) > SAME_SCORE]
+    return bad, facts
 
 
 def check_soup(soup, sources):
@@ -259,7 +298,7 @@ def main():
     ap.add_argument("--every", type=int, default=500)
     ap.add_argument("--n", type=int, default=4)
     ap.add_argument("--adapter", help="instead of --run and --step: the one checkpoint that is judged")
-    ap.add_argument("--sweep", help="folder of the sub64 videos (g0 to g3) that chose the guidance")
+    ap.add_argument("--sweep", help="folder of the sub64 videos (g0 to g3 or g4) that chose the guidance")
     ap.add_argument("--net-blowups", action="store_true", help="registered for this candidate, as in wmgen.v5_gate")
     ap.add_argument("--expect", nargs="*", default=[], metavar="KEY=JSON", help=f"registered settings other than {SETTINGS}")
     ap.add_argument("--trained", nargs="*", default=[], metavar="KEY=JSON", help="with --adapter: registered settings of its training")
@@ -303,12 +342,9 @@ def main():
     if bool(lead["thresholds"].get("true_angles")) != pose:
         report["problems"].append(f"the gate used the rule for {'joint' if pose else 'pose'} inputs")
     if args.sweep:
-        folders = {g: os.path.join(args.sweep, f"g{g}") for g in range(4)}
-        for g, folder in folders.items():
-            report["problems"] += check_settings(folder, model, {**want, "guidance": g, "abs_mode": "auto"}, SUB64, trained)
-        scores = score(f"{tag}_sweep", SUB64, {f"g{g}": os.path.join(f, "anchor_t20", "videos") for g, f in folders.items()})
-        report["T_by_guidance"] = {g: float(scores[f"g{g}", "idm_v2"]["T"].mean()) for g in folders}
-        want["guidance"] = choose_guidance(report["T_by_guidance"])
+        bad, report["guidance"] = check_sweep(args.sweep, f"{tag}_sweep", model, want, trained)
+        report["problems"] += bad
+        want["guidance"] = report["guidance"]["guidance"]
     sets = {}
     for part, (inputs, targets, abs_mode) in (POSE_PARTS if pose else PARTS).items():
         folder = os.path.join(args.gate, part)
