@@ -6,6 +6,8 @@ Ultra(이 PC)는 켜 두고 AC 전원에 연결해 둔다. Claude 는 Ultra 에�
 
 Claude 가 Ultra 의 Chrome 에서 GPU 연결부터 학습 시작, 진행 확인까지 직접 누른다. GPU 는 G4 를 먼저, 그다음 A100, L4 를 요청한다 (2026-12-25 08:57 KST, 진우님 결정). 짧게 되풀이하면 계정이 막힐 수 있어서 요청 하나를 오래 열어 두고 기다린다 (`docs/OPERATIONS.md`). 노트북은 `colab/train_cosmos3_nano.ipynb`, 학습 설정은 `docs/STATUS.md` 42번과 46번, 지금까지의 시도 결과는 `docs/GPU_RENTAL.md` 4절에 있다.
 
+**지금 상태 (2026-12-25 15:33 KST):** 고른 GPU 를 한 번도 받지 못해 오늘 시도를 끝냈다. N2 는 시작하지 않았고, 이어 갈 상태는 Drive 의 `dacon_wm/c3/n2` 에 있다. 아래는 다시 시도할 때 쓴다.
+
 **진우님이 할 일**
 
 - Ultra 의 Chrome 을 켜 두고, Claude 가 연 Colab 탭을 닫지 않는다. 닫히면 학습이 끊길 수 있다. 상태를 25분마다 Drive 에 저장하므로 끊겨도 잃는 것은 최대 25분이다.

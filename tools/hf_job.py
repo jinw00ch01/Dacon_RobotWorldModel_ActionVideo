@@ -81,7 +81,8 @@ def training(a: argparse.Namespace, root: Path, workers: int) -> list[str]:
 
 
 def try_state(folder: Path, mib: int = 900) -> None:
-    """Write a file as large as a state twice in the same place, as wmgen.c3.train.Mirror does, and look at it again."""
+    """Write a file as large as a state twice in the same place, as wmgen.c3.train.Mirror does, and look at it again. A folder
+    in the cloud may show an older size for a moment (Google Drive did), but not for as long as a minute."""
     folder.mkdir(parents=True, exist_ok=True)
     path, block = folder / "try.bin", os.urandom(2**20)
     for size in (mib, mib // 2):
@@ -89,8 +90,12 @@ def try_state(folder: Path, mib: int = 900) -> None:
         with open(path, "wb") as f:
             for _ in range(size):
                 f.write(block)
-        assert path.stat().st_size == size * 2**20, "the bucket shows another size than what was written"
-        print(f"bucket: {size} MiB written in {time.time() - start:.0f}s", flush=True)
+        written = time.time()
+        while path.stat().st_size != size * 2**20:
+            if time.time() - written > 60:
+                raise SystemExit("the bucket shows another size than what was written")
+            time.sleep(1)
+        print(f"bucket: {size} MiB written in {written - start:.0f}s, its size right after {time.time() - written:.0f}s", flush=True)
     path.unlink()
 
 

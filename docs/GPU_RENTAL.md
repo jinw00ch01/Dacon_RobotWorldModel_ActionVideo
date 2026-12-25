@@ -41,7 +41,7 @@
 | 경로 | 가격 | 고르지 않은 이유나 걸리는 점 |
 |---|---|---|
 | **Colab 단위** | 100단위 $9.99 (약 ₩13,000), 90일 유효 | GPU 가 나온다는 보장이 없다 (4절) |
-| [HF Jobs](https://huggingface.co/docs/hub/jobs-pricing) | RTX PRO 6000 $2.75, A100 80GB $2.50, H200 $5.00 / 시간, 분 단위 과금 | Nano 480x640 6.4만 클립에 약 ₩3만~4.7만. 먼저 충전해야 한다 |
+| [HF Jobs](https://huggingface.co/docs/hub/jobs-pricing) | RTX PRO 6000 $2.75, A100 80GB $2.50, H200 $5.00 / 시간, 분 단위 과금 | Nano 480x640 6.4만 클립에 약 ₩3만~4.7만. 먼저 충전해야 한다. N2 를 여기서 돌리는 실행기 `tools/hf_job.py` 를 만들어 두었다. 모의 실행까지만 했고 결제, 데이터 올리기, 작업 제출은 하지 않았다 (JINWOO 가 정할 일) |
 | [Modal](https://modal.com/pricing) | RTX PRO 6000 $3.39/시간 (CPU·메모리 별도), 매달 $30 무료 | 무료분은 약 8시간이다. Nano 256x320 은 넉넉하고, 480x640 6.4만 클립(8~13시간)에는 모자랄 수 있다. 카드 등록 필요 |
 | RunPod, Vast.ai | RTX PRO 6000 $2.69, 약 $0.98부터 / 시간 ([48곳의 중앙값](https://getdeploying.com/gpus/nvidia-rtx-pro-6000) $2.49) | 가입과 선불 충전이 필요하다 |
 | Google Cloud | 처음 가입하면 [$300 크레딧, 90일](https://docs.cloud.google.com/free) | 체험 계정은 GPU 를 쓸 수 없다. 유료로 바꿔도 사용 이력이 없는 계정은 GPU 할당량이 0 으로 남는다는 [신고](https://discuss.google.dev/t/cloud-run-l4-gpu-quota-stays-0-on-a-paid-account-auto-grant-never-fires-even-in-a-brand-new-project/393926)가 있다 |
@@ -77,7 +77,7 @@ L4 는 Ultra 의 1.2~1.9배 속도로 계산된다. 한 학습을 몇 배 빠르
 
 ## 4. Colab 에서 알아 둘 것
 
-**직접 해 본 결과 (2026-12-25, 구독 없이 단위만 있는 계정).** Claude 가 12번 요청해서 한 번도 고른 GPU 를 받지 못했다. T4 로 연결될 때마다 바로 지웠고, 단위는 109.01 에서 108.94 로 줄었다. 01:58 에 JINWOO 가 직접 해 본 A100 도 켜지지 않았다.
+**직접 해 본 결과 (2026-12-25, 구독 없이 단위만 있는 계정).** Claude 가 13번 요청해서 한 번도 고른 GPU 를 받지 못했다. T4 로 연결될 때마다 바로 지웠고, 단위는 109.01 에서 108.94 로 줄었다. 01:58 에 JINWOO 가 직접 해 본 A100 도 켜지지 않았다.
 
 | 시각 (KST) | G4 | A100 | L4 |
 |---|---|---|---|
@@ -86,11 +86,12 @@ L4 는 Ultra 의 1.2~1.9배 속도로 계산된다. 한 학습을 몇 배 빠르
 | 09:18~09:38 | 5분 30초 동안 연결 안 됨 | 5분 동안 연결 안 됨 | 약 6분 뒤 T4 로 연결 |
 | 09:57~10:13 | 5분 동안 연결 안 됨 | 5분 동안 연결 안 됨 | 5분 동안 연결 안 됨 (T4 로 바뀌기 전에 그만둠) |
 | 10:14~10:34 (요청 하나를 열어 둠) | 10~20분 사이에 T4 로 연결 | 해 보지 않음 | 해 보지 않음 |
+| 15:12~15:32 (요청 하나를 열어 둠) | 약 20분 뒤 T4 로 연결 | 해 보지 않음 | 해 보지 않음 |
 
 T4 로 연결될 때 나온 문구는 "선택한 GPU 유형을 사용할 수 없습니다. 현재 T4에 연결되어 있습니다." 다. 화면의 사용률은 CPU 런타임이 시간당 약 0.08단위, T4 가 약 1.32단위였다. L4, G4, A100 은 연결된 적이 없어서 실제 사용률을 모른다.
 
 - **단위가 이미 있을 수 있다.** Google AI 구독에는 Colab 단위가 매달 들어 있다: Plus 50, Pro 200, Ultra 1,000 또는 2,000 ([요금제 표](https://one.google.com/intl/zh-TW_tw/about/google-ai-plans/), 2026-09-22 [발표](https://developers.googleblog.com/en/colab-is-now-part-of-your-google-ai-plan/)). 결제 전에 `런타임 > 리소스 보기` 에서 남은 단위를 본다.
-- **GPU 가 안 나올 수 있다.** Colab 은 2026-12-02 에 "어느 요금제도 접속을 보장하지 않는다" 고 [공지](https://github.com/googlecolab/colabtools/issues/6377)했다. 단위가 수백 개 있는 Pro 사용자도 A100 과 G4 를 받지 못하고 L4 나 T4 로 연결된다는 신고가 이어진다 ([12-08](https://github.com/googlecolab/colabtools/issues/6417), [12-14](https://github.com/googlecolab/colabtools/issues/6456)). L4 도 안 된다는 신고가 있다. 받은 사람도 있다: G4 를 한 시간 반에서 두 시간 기다려 받았다는 글([12-05](https://github.com/googlecolab/colabtools/issues/6392#issuecomment-7435806747)), 여러 번 끝에 L4 를 받았다는 글([12-09](https://github.com/googlecolab/colabtools/issues/6377#issuecomment-7563269739)), G4 를 받았다는 글([12-19](https://github.com/googlecolab/colabtools/issues/6377#issuecomment-7875571308))이 있다. 셋의 시간대는 서로 다르다. 우리가 요청을 열어 두고 기다렸을 때는 20분 안에 T4 로 바뀌었다.
+- **GPU 가 안 나올 수 있다.** Colab 은 2026-12-02 에 "어느 요금제도 접속을 보장하지 않는다" 고 [공지](https://github.com/googlecolab/colabtools/issues/6377)했다. 단위가 수백 개 있는 Pro 사용자도 A100 과 G4 를 받지 못하고 L4 나 T4 로 연결된다는 신고가 이어진다 ([12-08](https://github.com/googlecolab/colabtools/issues/6417), [12-14](https://github.com/googlecolab/colabtools/issues/6456)). L4 도 안 된다는 신고가 있다. 받은 사람도 있다: G4 를 한 시간 반에서 두 시간 기다려 받았다는 글([12-05](https://github.com/googlecolab/colabtools/issues/6392#issuecomment-7435806747)), 여러 번 끝에 L4 를 받았다는 글([12-09](https://github.com/googlecolab/colabtools/issues/6377#issuecomment-7563269739)), G4 를 받았다는 글([12-19](https://github.com/googlecolab/colabtools/issues/6377#issuecomment-7875571308))이 있다. 셋의 시간대는 서로 다르다. 우리가 요청 하나를 열어 두고 기다린 두 번(오전 10시, 오후 3시)은 모두 20분 안에 T4 로 바뀌었다.
 - A100 을 골랐는데 "The selected GPU type was not available" 이라는 말과 함께 L4 나 T4 로 연결되면 그때부터 그 GPU 의 단위가 쓰인다. 지금 쓰는 학습 노트북(v5, Nano)은 T4 면 오류를 내고 멈추지만 T4 런타임은 켜진 채로 남는다. 쓰지 않을 때는 `런타임 > 런타임 연결 해제 및 삭제` 를 누른다.
 - 화면에서 고를 수 있다는 것은 배정된다는 뜻이 아니다. H100 은 Pro+ 에서만, G4(RTX PRO 6000)는 Pro 에서도 고를 수 있다. 구독 없이 단위만 있는 계정에서도 G4, A100, L4, T4 는 고를 수 있고 H100 은 고를 수 없다.
 - 세션은 보통 12시간, Pro+ 는 24시간까지다 ([FAQ](https://research.google.com/colaboratory/faq.html)). 한 번에 끝나지 않으니 노트북은 Drive 의 체크포인트에서 이어져야 한다.
