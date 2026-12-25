@@ -247,7 +247,8 @@ class Mirror:
         note.write_text(json.dumps({"seen": state["seen"], "bytes": -1}), encoding="utf-8")
         with open(self.remote / f"{slot}.pt", "wb") as f:
             torch.save(state, f)
-        note.write_text(json.dumps({"seen": state["seen"], "bytes": (self.remote / f"{slot}.pt").stat().st_size}), encoding="utf-8")
+            size = f.tell()  # Drive shows an older size for a moment after the file is closed
+        note.write_text(json.dumps({"seen": state["seen"], "bytes": size}), encoding="utf-8")
         for name in ("plan.npz", "log.jsonl", "config.json"):
             if (self.local / name).exists():
                 shutil.copyfile(self.local / name, self.remote / name)
