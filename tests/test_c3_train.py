@@ -145,8 +145,8 @@ class TrainAndGenerateTest(unittest.TestCase):
                          "--save-latents", str(self.root / "latents"))
         self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [8])
         val = next(r["val"] for r in log if "val" in r)
-        self.assertEqual({k.split("_")[0] for k in val}, {"act", "noact", "bare"})
-        self.assertNotEqual(val["act_1.0"], val["bare_1.0"])
+        self.assertEqual({k.split("_")[0] for k in val}, {"act", "noact", "bare", "rough"})
+        self.assertEqual(len({val[f"{k}_1.0"] for k in ("act", "noact", "bare", "rough")}), 4)
         state = torch.load(out / "adapter_0000016.pt", weights_only=False)
         layer = state["ema"]["rough_in.weight"]
         self.assertEqual(tuple(layer.shape), (64, guide.NUMBERS))
@@ -167,6 +167,13 @@ class TrainAndGenerateTest(unittest.TestCase):
                 gen.main()
         self.generate(out / "adapter_0000016.pt", 16, "--cameras", str(self.root / "given.json"))
         self.assertEqual(json.loads((self.root / "a" / "gen_stats.json").read_text())["without_camera"], ["sample_0"])
+        argv = ["gen", "--snapshot", str(self.root / "snap"), "--adapter", str(out / "adapter_0000016.pt"), "--eval-root", str(self.root / "holdout"),
+                "--out", str(self.root / "c" / "videos"), "--guidance", "3", "--steps", "4", "--batch", "3", "--device", "cpu",
+                "--cameras", str(self.root / "given.json"), "--rough-only"]
+        with mock.patch.object(sys, "argv", argv):
+            gen.main()
+        same = [(self.root / "b" / "videos" / f"sample_{i}.mp4").read_bytes() == (self.root / "c" / "videos" / f"sample_{i}.mp4").read_bytes() for i in range(3)]
+        self.assertEqual(same, [True, False, False])  # without a camera the numbers stay
 
     def test_numbers_of_a_rough_video(self):
         """Every token gets the numbers of its own place and time."""

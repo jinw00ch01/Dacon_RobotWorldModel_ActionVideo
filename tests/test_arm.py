@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from wmgen.arm import body, cameras, finder, fit, frames, label, learn, look, rough
+from wmgen.arm import body, cameras, finder, fit, frames, gen, label, learn, look, rough
 from wmgen.c3.pose import measured
 from wmgen.video_io import write_mp4
 
@@ -236,6 +236,34 @@ class FinderTest(unittest.TestCase):
         self.assertLess(float((places[:2, 0] - u[0, :2]).abs().max()), 1e-3)
         self.assertAlmostEqual(float(errors[0, 0]), finder.CELL / finder.W, delta=1e-3)
 
+    def test_without_the_roll_nothing_tells_it(self):
+        q = torch.stack([REST, look.turned(REST, 70)])
+        a, b = finder.state(q, torch.tensor([False, False]))
+        self.assertLess(float((a - b).abs().max()), 1e-6)
+        a, b = finder.state(q)
+        self.assertGreater(float((a - b).abs().max()), 0.1)
+        self.assertEqual(len(a), finder.STATE)
+
+    def test_a_wrong_zero_point_of_the_wrist_roll_is_found(self):
+        """A stand-in for the network finds the points of the picture within some pixels, whatever roll it is told."""
+        camera, true, rng = camera_above(), look.turned(REST, 35), np.random.default_rng(0)
+        u = body.project(camera, body.marks(true))[0].numpy()
+        places = torch.from_numpy(np.stack([u + rng.normal(size=(6, 9, 2)) * 0.004, u + rng.normal(size=(6, 9, 2)) * 0.3], 2))
+        seer, asked = look.Looker.__new__(look.Looker), []
+
+        def peaks(picture, q, sure=True):
+            asked.append((float(q[4]), sure))
+            return places, torch.full((6, 9, 2), 0.004).double(), torch.tensor([0.7, 0.3]).double().expand(6, 9, 2).clone()
+
+        seer.peaks = peaks
+        for wrong in (0, 90, -100, 170):
+            asked.clear()
+            r = seer(None, look.turned(true, wrong))
+            self.assertLess(abs((float(r["zero"][4]) + wrong + 180) % 360 - 180), 8, wrong)
+            self.assertEqual([sure for _, sure in asked], [False, True])
+            seen, _ = body.project(r["camera"], body.marks(look.turned(true, wrong) + r["zero"]))
+            self.assertLess(float((seen - torch.from_numpy(u)).norm(dim=-1).median()) * 640, 4)
+
     def test_labels_follow_the_changed_pictures(self):
         """A dot at the true place of a point is still under the point after a change of the camera."""
         q, camera = REST.float()[None].expand(8, -1), camera_above().float()[None].expand(8, -1)
@@ -284,11 +312,47 @@ class FinderTest(unittest.TestCase):
             self.assertTrue(bool(torch.isfinite(r["camera"]).all()))
             for argv in (["peaks", "--finder", str(data / "finder.pt"), "--frames", str(data / "frames"), "--out", str(data / "peaks"), "--device", "cpu"],
                          ["solve", "--frames", str(data / "frames"), "--peaks", str(data / "peaks"), "--out", str(data / "cameras"), "--part", "2/3"],
-                         ["table", "--cameras", str(data / "cameras"), "--out", str(data / "table.npz")]):
+                         ["table", "--fits", str(data / "fits.json"), "--cameras", str(data / "cameras"), "--out", str(data / "table.npz")]):
                 with mock.patch.object(sys, "argv", ["label", *argv]), mock.patch.object(finder.timm, "create_model", make):
                     label.main()
             with np.load(data / "table.npz") as t:
-                self.assertEqual((t["names"].tolist(), t["episode"].tolist(), t["camera"].shape), (["c/z"], [0, 1], (2, 7)))
+                self.assertEqual((t["names"].tolist(), t["dataset"].tolist(), t["episode"].tolist()), (["a/x", "b/y", "c/z"], [0, 0, 1, 2, 2], [0, 1, 1, 0, 1]))
+            known = cameras.load_table(data / "table.npz")  # nothing was found by the hardly trained network: the camera of the dataset
+            self.assertLess(float((known["c/z", 1]["camera"] - torch.tensor(table["c/z"]["camera"])).abs().max()), 1e-6)
+
+            root, camera = data / "clips", torch.tensor(table["c/z"]["camera"], dtype=torch.float64)
+            for sub in ("images", "actions"):
+                (root / sub).mkdir(parents=True)
+            cv2.imwrite(str(root / "images" / "one.png"), painted(camera, measured(commands())[0])[:, :, ::-1])
+            np.save(root / "actions" / "one.npy", commands().numpy().astype(np.float32))
+            (root / "windows.csv").write_text("sample_id,user,dataset\none,c,z\n")
+            argv = ["look", "--finder", str(data / "finder.pt"), "--root", str(root), "--out", str(data / "cameras.json"), "--sheet", str(data / "sheet.jpg"),
+                    "--windows", str(root / "windows.csv"), "--fits", str(data / "fits.json"), "--device", "cpu"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(finder.timm, "create_model", make):
+                look.main()
+            found = json.loads((data / "cameras.json").read_text())["one"]
+            self.assertEqual(sorted(found), ["camera", "cost", "motion", "place", "used", "zero"])
+            other = data / "other"
+            other.mkdir()
+            write_mp4(np.full((16, 240, 320, 3), 7, np.uint8), other / "one.mp4")
+            for used, plain in ((9, False), (2, True)):  # a camera that is trusted, and one that is not
+                (data / "cameras.json").write_text(json.dumps({"one": {**found, "used": used}}))
+                argv = ["gen", "--adapter", str(data / "finder.pt"), "--eval-root", str(root), "--out", str(data / "made" / "videos"), "--fallback",
+                        str(other), "--cameras", str(data / "cameras.json"), "--abs-mode", "keep", "--workers", "1", "--device", "cpu"]
+                with mock.patch.object(sys, "argv", argv):
+                    gen.main()
+                last = frames.decoded(data / "made" / "videos" / "one.mp4", [0, 15])[15]
+                self.assertEqual((last.shape, bool(last.std() < 1)), ((240, 320, 3), plain))
+                stats = json.loads((data / "made" / "gen_stats.json").read_text())
+                self.assertEqual((stats["not_trusted"], stats["n"]), (["one"] if plain else [], 1))
+
+    def test_errors_of_a_found_camera(self):
+        q, camera = measured(commands()), camera_above()
+        known = {"camera": camera.tolist(), "zero": [0.0] * 6}
+        self.assertEqual(look.errors(q, {"camera": camera, "zero": torch.zeros(6).double()}, known), {"place": 0.0, "motion": 0.0})
+        moved = camera + torch.tensor([0, 0, 0, 0, 0.02, 0, 0])  # 2 cm to the side at about 0.8 m
+        e = look.errors(q, {"camera": moved, "zero": torch.zeros(6).double()}, known)
+        self.assertTrue(10 < e["place"] < 20 and e["motion"] < 3, e)
 
     def test_views_are_carried_back(self):
         """Peaks found in a turned, zoomed or mirrored picture land at the same place of the given picture."""

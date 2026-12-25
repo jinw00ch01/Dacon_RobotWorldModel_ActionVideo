@@ -55,11 +55,11 @@ def git_commit() -> str:
 
 
 def groups(model: tw.GenModel) -> dict[str, list[tuple[str, torch.nn.Parameter]]]:
-    out = {"lora": [], "small": [], "action": []}
+    out = {"lora": [], "small": [], "action": [], "rough": []}
     for n, p in model.named_parameters():
         if p.requires_grad:
-            out["lora" if n.startswith("lora.") else "action" if n.startswith(("act_", "rough_")) else "small"].append((n, p))
-    return out
+            out[next((k for k, start in (("lora", "lora."), ("action", "act_"), ("rough", "rough_")) if n.startswith(start)), "small")].append((n, p))
+    return {k: v for k, v in out.items() if v}
 
 
 class Ema:
@@ -260,7 +260,7 @@ class Mirror:
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
           "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored", "fix_wrist",
-          "skip_frozen", "rough", "rough_dropout", "ema", "seed")
+          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -351,7 +351,7 @@ def layers_that_fit(model: tw.GenModel, opt, batch: int, tokens: int, reserve_gi
 
 class Validation:
     """Velocity error on fixed holdout clips and noise, with the actions and with the actions removed. With rough videos the actions
-    include them, and a third pass ("bare") has the actions without the rough video.
+    include them, and two more passes have the actions without the rough video ("bare") and the rough video alone ("rough").
 
     skill = 1 - error of the clean-latent estimate at sigma 1 / error of repeating the first latent frame: how much of
     the coming motion the model knows from the image and the actions alone. With a judge also the error of the motion
@@ -385,7 +385,7 @@ class Validation:
     @torch.no_grad()
     def run(self, model: tw.GenModel) -> dict:
         device, out = model.text_k.device, {}
-        passes = [("act", 1.0, True), ("noact", 0.0, False), *([("bare", 1.0, False)] if self.rough else [])]
+        passes = [("act", 1.0, True), ("noact", 0.0, False), *([("bare", 1.0, False), ("rough", 0.0, True)] if self.rough else [])]
         for name, keep, seen in passes:
             for s in VAL_SIGMAS:
                 err, moved = [], []
@@ -447,6 +447,10 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--rough", action="store_true",
                     help="the rough video of a clip as a further input (wmgen.c3.guide), for the episodes in configs/arm_cameras.npz")
     ap.add_argument("--rough-dropout", type=float, default=0.1, help="share of these clips that do without; those without actions always do")
+    ap.add_argument("--rough-only", type=float, default=0.5,
+                    help="share of the clips with a rough video that do not get the actions as numbers, so that the model does not lean on "
+                         "what numbers mean for the robots it has seen")
+    ap.add_argument("--rough-lr", type=float, default=1e-4, help="input layer of the rough video")
     ap.add_argument("--rough-start", type=float, default=0.1, help="how strongly a new input layer lets the rough video in, see wmgen.c3.guide.start")
     ap.add_argument("--view", choices=["third_person_view", "ego_view"], default=wt.VIEW, help="camera sentence of the prompt")
     ap.add_argument("--joint-prob", type=float, default=0.0,
@@ -556,7 +560,7 @@ def main() -> None:
         if not known:
             guide.start(model, args.rough_start)
     g = groups(model)
-    lrs = {"lora": args.lr, "small": args.small_lr, "action": args.action_lr}
+    lrs = {"lora": args.lr, "small": args.small_lr, "action": args.action_lr, "rough": args.rough_lr}
     opt = torch.optim.AdamW([{"params": [p for _, p in g[k]], "lr": 0.0, "peak": lrs[k]} for k in g], betas=(0.9, 0.99),
                             weight_decay=0.0, fused=device.type == "cuda")
     named = [x for k in g for x in g[k]]
@@ -628,8 +632,9 @@ def main() -> None:
             feats[torch.rand(b, device=device, generator=rng) < args.pose_dropout, :, :POSE_NUMBERS] = 0
         rough = None
         if args.rough:
-            scene[0]["known"] &= (used & (torch.rand(b, device=device, generator=rng) >= args.rough_dropout)).cpu()
-            rough = guide.numbers(scene[0], vae.encode, device)
+            shown = scene[0]["known"].to(device) & used & (torch.rand(b, device=device, generator=rng) >= args.rough_dropout)
+            feats[shown & (torch.rand(b, device=device, generator=rng) < args.rough_only)] = 0
+            rough = guide.numbers({**scene[0], "known": shown.cpu()}, vae.encode, device)
         errors, counts = [], None if frozen is None else (~frozen[clips]).float().to(device)
 
         def loss_fn(v: torch.Tensor, v_act: torch.Tensor | None = None) -> torch.Tensor:

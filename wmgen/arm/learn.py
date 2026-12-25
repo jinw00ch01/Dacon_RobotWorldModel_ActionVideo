@@ -28,7 +28,8 @@ from wmgen.arm import body, finder, fit
 from wmgen.arm.frames import HEIGHT as FH, WIDTH as FW, pictures
 from wmgen.arm.rough import View, surface
 
-ZERO_NOISE = 1.5  # degrees of noise on the joint readings that the network is told
+ZERO_NOISE = 2.5  # degrees of noise on the joint readings that the network is told: the zero points of the fitted robots spread like that
+UNSURE = 0.3  # share of the frames without the wrist roll, whose zero point is another one in a quarter of the training robots
 
 
 class Frames:
@@ -180,8 +181,9 @@ def changed(ch: Changes, b: dict[str, torch.Tensor], other: torch.Tensor, cut: f
     return ch.pieces(ch.colours(x * alpha + behind * (1 - alpha))), ch.places(body.marks(b["true"]), b["camera"], c), q, arm
 
 
-def errors(net: finder.Finder, frames: Frames, device, batch: int = 64) -> np.ndarray:
-    """Distance in pixels of a 640 px wide picture between the found and the true places; nan for points outside of the picture."""
+def errors(net: finder.Finder, frames: Frames, device, batch: int = 64, sure: bool = True) -> np.ndarray:
+    """Distance in pixels of a 640 px wide picture between the found and the true places (frames, 9); nan for points outside of the
+    picture. sure: is the wrist roll told?"""
     out = []
     with ThreadPoolExecutor(4) as pool, torch.no_grad():
         for s in range(0, len(frames.jpg), batch):
@@ -191,7 +193,7 @@ def errors(net: finder.Finder, frames: Frames, device, batch: int = 64) -> np.nd
             u = b["camera"][:, :1, None].exp() * y[..., :2] / y[..., 2:].clamp_min(0.05)
             seen = (u[..., 0].abs() < 0.5) & (u[..., 1].abs() < body.ASPECT / 2) & (y[..., 2] > 0.05)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                logp, _ = net(x, finder.state(b["q"]))
+                logp, _ = net(x, finder.state(b["q"], torch.full((len(x),), sure, device=device)))
             found = torch.stack([finder.modes(p, 1)[0][:, 0] for p in logp])
             out.append(torch.where(seen, (found - u).norm(dim=-1) * 640, torch.nan).cpu().numpy())
     return np.concatenate(out)
@@ -240,13 +242,20 @@ def main() -> None:
     opt = torch.optim.AdamW([{"params": [p for p in net.parameters() if id(p) in back], "peak": 0.5 * args.lr},
                              {"params": [p for p in net.parameters() if id(p) not in back], "peak": 2 * args.lr}], lr=0.0, weight_decay=0.05)
     ch, log, start, recent = Changes(device, args.seed), [], time.time(), 0.0
+    args.out.parent.mkdir(parents=True, exist_ok=True)
 
     def check(step: int) -> None:
+        """Errors of the averaged weights on robots that are not trained on; keeps these weights."""
         own = {k: v.detach().clone() for k, v in net.state_dict().items()}
         net.load_state_dict(average)
         net.eval()
-        log.append({"step": step, "loss": round(recent, 3), "minutes": round((time.time() - start) / 60, 1), **summary(errors(net, unseen, device), unseen)})
+        log.append({"step": step, "loss": round(recent, 3), "minutes": round((time.time() - start) / 60, 1), **summary(errors(net, unseen, device), unseen),
+                    "without roll": dict(zip(body.MARKS, np.nanmedian(errors(net, unseen, device, sure=False), 0).round(1).tolist()))})
         print(json.dumps(log[-1]), flush=True)
+        tmp = args.out.with_suffix(".tmp")
+        torch.save({"net": {k: v.half().cpu() if v.dtype.is_floating_point else v.cpu() for k, v in average.items()}, "backbone": args.backbone,
+                    "step": step, "args": {k: str(v) for k, v in vars(args).items()}, "datasets": keys, "log": log}, tmp)
+        tmp.replace(args.out)
         net.load_state_dict(own)
         net.train()
 
@@ -257,7 +266,8 @@ def main() -> None:
         b = {k: v.to(device, non_blocking=True) for k, v in b.items()}
         x, u, q, arm = changed(ch, b, other.to(device), args.cut)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            logp, seen = net(x, finder.state(q + ch.normal(len(x), 6) * ZERO_NOISE), ch.uniform(len(x)) > 0.1)
+            told = finder.state(q + ch.normal(len(x), 6) * ZERO_NOISE, ch.uniform(len(x)) > UNSURE)
+            logp, seen = net(x, told, ch.uniform(len(x)) > 0.1)
         loss = -(finder.targets(u) * logp).sum(-1).mean()
         loss = loss + 0.5 * F.binary_cross_entropy_with_logits(seen.float(), F.avg_pool2d(arm, finder.CELL)[:, 0])
         opt.zero_grad(set_to_none=True)
@@ -275,9 +285,6 @@ def main() -> None:
         if step % args.every == 0 and step < args.steps:
             check(step)
     check(args.steps)
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"net": {k: v.half().cpu() if v.dtype.is_floating_point else v.cpu() for k, v in average.items()}, "backbone": args.backbone,
-                "args": {k: str(v) for k, v in vars(args).items()}, "datasets": keys, "log": log}, args.out)
 
 
 if __name__ == "__main__":

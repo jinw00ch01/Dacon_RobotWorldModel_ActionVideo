@@ -29,8 +29,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from wmgen import long_step
-from wmgen.arm.body import MARKS
-from wmgen.arm.look import Looker
+from wmgen.arm.look import Looker, record, trusted
 from wmgen.c3 import choose as ch
 from wmgen.c3 import reader as rd
 from wmgen.c3 import clips as cl
@@ -40,7 +39,7 @@ from wmgen.c3 import weights as wt
 from wmgen.c3.pose import ActionInput, measured
 from wmgen.c3.train import load_trainable
 from wmgen.conventions import looks_newer, to_older
-from wmgen.mirrored import looks_mirrored, turn_round
+from wmgen.mirrored import MIRRORED_AT, looks_mirrored, turn_round
 from wmgen.offset_route import ENVELOPES, load_envelope, routed_joints
 from wmgen.video_io import NUM_FRAMES, read_mp4, write_mp4
 from wmscore import data as wdata
@@ -48,8 +47,6 @@ from wmscore import data as wdata
 LATENT_FRAMES = 1 + (cl.CLIP - 1) // tw.TEMPORAL
 LATENT_PIXELS = 16  # of the video per latent place, in both directions
 ROUGH_CHANGE = 20  # a grey level difference from the given image by which a place of a rough video counts as moved
-SURE_POINTS = 5  # of the arm's nine points have to agree with a camera that was found in one picture
-MIRRORED_AT = 3.0  # threshold of wmgen.mirrored, chosen before any result (docs/STATUS.md 29)
 
 
 def range_of(trained: dict) -> str:
@@ -232,19 +229,12 @@ class Cameras:
         """The clip's scene for wmgen.c3.guide, or nothing if the joint readings and the image do not fit together."""
         commands = torch.from_numpy(np.asarray(commands)).double()
         if self.look is not None:
-            r = self.look(image, measured(commands)[0])
-            self.found[name] = {"camera": [round(x, 5) for x in r["camera"].tolist()], "zero": [round(x, 2) for x in r["zero"].tolist()],
-                                "cost": round(float(r["cost"]), 2), "used": int(r["used"].sum())}
+            self.found[name] = record(self.look(image, measured(commands)[0]))
         one = self.found.get(name)
         if one is None or not trusted(one):
             return guide.nothing(size)
         camera, zero = (torch.tensor(one[k], dtype=torch.float64) for k in ("camera", "zero"))
         return guide.scene(image, commands, camera, zero, size)
-
-
-def trusted(found: dict) -> bool:
-    """Do enough of the nine points agree with the camera that was found?"""
-    return found.get("used", len(MARKS)) >= SURE_POINTS
 
 
 def rough_videos(folder: Path, images: list[Path], height: int, width: int) -> np.ndarray:
@@ -289,6 +279,7 @@ def main() -> None:
     ap.add_argument("--rough-level", type=float, default=0.9, help="noise level at which the sampler starts from it")
     ap.add_argument("--rough-hold", type=float, default=0.0, help="noise level down to which its moved places are put back (0: never)")
     ap.add_argument("--finder", type=Path, default=None, help="network of wmgen.arm.learn for a model that takes rough videos as an input")
+    ap.add_argument("--rough-only", action="store_true", help="such a model gets the actions as numbers only where the camera is not known")
     ap.add_argument("--cameras", type=Path, default=None, help="cameras.json of an earlier run or of wmgen.arm.look instead of --finder")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
@@ -327,6 +318,8 @@ def main() -> None:
         if args.cameras is None and not finder.exists():
             raise SystemExit(f"this model takes rough videos as an input and needs --finder ({finder} does not exist) or --cameras")
         seer = Cameras(finder, args.cameras, device)
+    elif args.rough_only:
+        raise SystemExit("--rough-only is for a model that takes rough videos as an input")
     paths = sorted((args.eval_root / "images").glob("*.png"))[: args.limit or None]
     todo = [p for p in paths if not (args.out / f"{p.stem}.mp4").exists()]
     routed, hidden, counted, blind, t0 = {}, [], {"newer": [], "backwards": []}, [], time.time()
@@ -345,6 +338,8 @@ def main() -> None:
             feats.append(action_input.features(commands, rel, hide))
             if seer is not None:
                 scenes.append(seer.scene(p.stem, images[len(scenes)], commands, (height, width)))
+                if args.rough_only and scenes[-1]["known"]:
+                    feats[-1] = torch.zeros_like(feats[-1])
             want.append(rd.relative_z(torch.from_numpy(commands)[None].float(), std)[0])
 
         def keep(every: torch.Tensor) -> None:
@@ -376,7 +371,7 @@ def main() -> None:
              **({"samples": args.samples, "repaint": args.repaint} if args.repaint else {}),
              **({"samples": args.samples, "choose": args.choose, "idm": str(args.idm)} if args.choose else {}),
              **({"rough": str(args.rough), "rough_level": args.rough_level, "rough_hold": args.rough_hold} if args.rough else {}),
-             **({"without_camera": blind} if seer is not None else {}),
+             **({"without_camera": blind, "rough_only": args.rough_only} if seer is not None else {}),
              **({"turned": counted["backwards"], "mirrored_at": MIRRORED_AT, "pose_hidden": hidden} if action_input.robot else {}),
              "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,
              **({"reader": str(args.reader), "reader_weight": args.reader_weight, "reader_limit": args.reader_limit,

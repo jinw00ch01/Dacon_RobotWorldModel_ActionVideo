@@ -11,8 +11,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from wmgen.arm import body, finder, rough
-from wmgen.c3.pose import measured
+from wmgen.arm import body, finder
 
 TABLE = Path(__file__).resolve().parents[2] / "configs" / "arm_cameras.npz"
 MIN_SHARE = 0.6  # of an episode's points have to agree with its camera
@@ -38,11 +37,3 @@ def disturbed(q: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, rng: np
     found = finder.solve(q, (u + torch.from_numpy(rng.normal(size=u.shape)) * error[:, None])[:, None], error[:, None],
                          (0.9 * on)[:, None].double(), steps=6, start=torch.cat([camera, zero[1:5]])[None])
     return found["camera"], found["zero"]
-
-
-def guide(picture: np.ndarray, commands: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, size: tuple[int, int],
-          device: str = "cpu") -> tuple[torch.Tensor, torch.Tensor]:
-    """Rough video (17, h, w, 3) uint8 and its hints (17, h / 8, w / 8, HINTS) for a clip: first picture, (16, 6) commands."""
-    q = measured(torch.as_tensor(commands).double()) + zero
-    video, marks = rough.rough_video(picture, q, camera, size, device=device)
-    return video, rough.hints(q.to(device), camera.to(device), marks)

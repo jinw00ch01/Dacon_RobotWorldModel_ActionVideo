@@ -43,6 +43,7 @@ TURNED = slice(1, 3)  # shoulder lift, elbow
 STEPS, JOINTS = 16, 6
 THRESHOLDS = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0)
 MAX_WRONG = 0.001
+MIRRORED_AT = 3.0  # the threshold that is used, chosen before any result (docs/STATUS.md 29)
 WINDOWS_PER_DATASET = 200
 
 

@@ -19,14 +19,22 @@ from wmgen.arm import body
 W, H, CELL = 320, 256, 4  # pixels of the picture given to the network (the scene fills 320 x 240 of it) and of one cell
 POINTS = len(body.MARKS)
 CW, CH = 2 * W // CELL, 2 * H // CELL
-STATE = 11 + 3 * POINTS
+STATE = 12 + 3 * POINTS
 BACKBONE = "convnext_tiny.fb_in22k_ft_in1k"
 
 
-def state(q: torch.Tensor) -> torch.Tensor:
-    """(B, 6) joint readings -> (B, STATE) numbers: sines and cosines, the gripper, and the points in the robot's axes."""
-    a = torch.deg2rad(q[:, :5])
-    return torch.cat([a.sin(), a.cos(), q[:, 5:6] / 50, 4 * body.marks(q).flatten(1)], 1).float()
+def state(q: torch.Tensor, sure: torch.Tensor | None = None) -> torch.Tensor:
+    """(B, 6) joint readings -> (B, STATE) numbers: sines and cosines, the gripper, the points in the robot's axes, and whether the
+    wrist roll can be trusted (sure (B,), by default everywhere). Where it cannot, nothing in the numbers depends on it: the points
+    beside the gripper's axis are then given on the axis."""
+    sure = torch.ones(len(q), dtype=torch.bool, device=q.device) if sure is None else sure.bool()
+    a, half = torch.deg2rad(q[:, :5]), torch.zeros_like(q)
+    half[:, 4] = 180
+    points = body.marks(q)
+    points = torch.where(sure[:, None, None], points, (points + body.marks(q + half)) / 2)
+    turn = torch.stack([a.sin(), a.cos()], 1)
+    turn = torch.cat([turn[..., :4], turn[..., 4:] * sure[:, None, None]], -1)
+    return torch.cat([turn.flatten(1), q[:, 5:6] / 50, sure[:, None].to(q), 4 * points.flatten(1)], 1).float()
 
 
 class Block(nn.Module):
@@ -166,7 +174,9 @@ def solve(q: torch.Tensor, places: torch.Tensor, errors: torch.Tensor, mass: tor
           start: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
     """q (6,) joint readings and the peaks from `modes`, also of several views (V, 9, count, ...) of the same picture; or q (V, 6) and
     the peaks of V pictures from the same camera -> {"camera" (7,), "zero" (6,) degrees to add to the readings, "cost", "share" (9,):
-    in how many of the views each point agrees with the camera within three errors, "used" (9,): in more than half of them}.
+    in how many of the views each point agrees with the camera within three errors, "used" (9,): in more than half of them, "others"
+    (K, 11): the different answers from all the starts, the best first (cameras and the zero points of lift, elbow, flex and roll), to
+    start from again}.
 
     Levenberg-Marquardt from cameras all around. At every step each point is compared with that of its peaks that fits best, so
     points found on another arm do not count.
@@ -174,65 +184,73 @@ def solve(q: torch.Tensor, places: torch.Tensor, errors: torch.Tensor, mass: tor
     q, places, errors, mass = (t.double().cpu() for t in (q, places, errors, mass))
     if places.dim() == 3:
         places, errors, mass = places[None], errors[None], mass[None]
-    views, weight = len(places), 1.0
+    views, count = places.shape[0], places.shape[2]
     if q.dim() == 1:
-        q, weight = q.expand(views, -1), 1.0 / views  # the same picture again tells nothing new
-    places, errors, mass = places.flatten(0, 1), errors.flatten(0, 1).clamp_min(prior.least), mass.flatten(0, 1)
-    middle = body.marks(q).flatten(0, 1)
-    trust = mass.sum(1)
-    middle = (middle * trust[:, None]).sum(0) / trust.sum().clamp_min(1e-9)
+        q, group, weight = q[None], (1, views), 1.0 / views  # the same picture again tells nothing new
+    else:
+        group, weight = (views, 1), 1.0
+    places, errors, mass = (t.reshape(*group, POINTS, count, *t.shape[3:]) for t in (places, errors.clamp_min(prior.least), mass))
+    middle, trust = body.marks(q), mass.sum(-1).sum(1)
+    middle = (middle * trust[..., None]).sum((0, 1)) / trust.sum().clamp_min(1e-9)
     spread = torch.tensor(prior.zero, dtype=torch.float64)
 
-    def seen(v):  # v (11,): camera whose translation belongs to `middle`, zero points
-        x = body.marks(q + F.pad(v[7:], (1, 1))).flatten(0, 1) - middle
-        y = x @ body.rotation(v[1:4]).T + v[4:7]
-        z = F.softplus((y[:, 2] - 0.05) * 40) / 40 + 0.05
-        return v[0].exp() * y[:, :2] / z[:, None], y[:, 2]
+    def seen(v):  # v (S, 11): cameras whose translation belongs to `middle`, zero points -> places (S, pictures, 9, 2) and depths
+        x = body.marks(q + F.pad(v[:, None, 7:], (1, 1))) - middle
+        y = torch.einsum("sij,spkj->spki", body.rotation(v[:, 1:4]), x) + v[:, None, None, 4:7]
+        z = F.softplus((y[..., 2] - 0.05) * 40) / 40 + 0.05
+        return v[:, 0, None, None, None].exp() * y[..., :2] / z[..., None], y[..., 2]
 
-    def residuals(v, u, s, w):
+    def residuals(v, u, s, w):  # (S, 11) against the peaks (S, pictures, views, 9, ...) -> (S, R)
         p, z = seen(v)
-        r = (p - u) / s[:, None]
+        r = (p[:, :, None] - u) / s[..., None]
         n = (r.pow(2).sum(-1) + 1e-12).sqrt()
         robust = torch.where(n < 2, torch.ones_like(n), (2 * (2 * n - 2).clamp_min(1e-6)).sqrt() / n)  # Huber
-        return torch.cat([(r * (robust * (w * weight).sqrt())[:, None]).reshape(-1), F.softplus((0.08 - z) * 40) / 4,
-                          ((v[0] - prior.focal[0]) / prior.focal[1])[None], v[7:] / spread])
+        return torch.cat([(r * (robust * (w * weight).sqrt())[..., None]).flatten(1), (F.softplus((0.08 - z) * 40) / 4).flatten(1),
+                          ((v[:, :1] - prior.focal[0]) / prior.focal[1]), v[:, 7:] / spread], 1)
 
-    def nearest(v):
-        p = torch.func.vmap(seen)(v)[0]  # (S, 9 views, 2)
-        far = (p[:, :, None] - places).pow(2).sum(-1) / errors**2
-        k = (far.clamp_max(100) - 2 * mass.clamp_min(1e-6).log()).argmin(-1)
-        take = lambda t: t[None].expand(len(v), *t.shape).gather(2, k.reshape(*k.shape, *[1] * (t.dim() - 1)).expand(-1, -1, 1, *t.shape[2:]))[:, :, 0]
-        return take(places), take(errors), take(mass)
+    def nearest(v):  # for every point its peak that fits best to the cameras v
+        far = (seen(v)[0][:, :, None, :, None] - places).pow(2).sum(-1) / errors**2
+        k = (far.clamp_max(100) - 2 * mass.clamp_min(1e-6).log()).argmin(-1, keepdim=True)
+        take = lambda t: t[None].expand(len(v), *t.shape).gather(-1, k)[..., 0]
+        return torch.stack([take(places[..., 0]), take(places[..., 1])], -1), take(errors), take(mass)
 
     if start is None:
         v = F.pad(first_cameras(), (0, 4))
     else:  # cameras (7,) and zero points (4,) as they come out
         v = start.double().clone()
         v[:, 4:7] += body.rotation(v[:, 1:4]) @ middle
-    f, jac = torch.func.vmap(residuals), torch.func.vmap(torch.func.jacfwd(residuals))
+    small, numbers = 1e-6, v.shape[1]
+    around = torch.cat([torch.zeros(1, numbers, dtype=torch.float64), small * torch.eye(numbers, dtype=torch.float64)])
     damping = torch.full((len(v),), 1e-2, dtype=torch.float64)
     for i in range(steps):
         aim = nearest(v)
-        r, j = f(v, *aim), jac(v, *aim)
+        r = residuals((v[:, None] + around).flatten(0, 1), *(t.repeat_interleave(numbers + 1, 0) for t in aim)).unflatten(0, (-1, numbers + 1))
+        r, j = r[:, 0], ((r[:, 1:] - r[:, :1]) / small).transpose(1, 2)
         cost = r.pow(2).sum(1)
         a = j.transpose(1, 2) @ j
         g = (j.transpose(1, 2) @ r[..., None])[..., 0]
         move = torch.linalg.solve(a + damping[:, None, None] * torch.diag_embed(torch.diagonal(a, dim1=1, dim2=2).clamp_min(1e-6)), -g)
         new = v + torch.cat([move[:, :7].clamp(-0.6, 0.6), move[:, 7:].clamp(-6, 6)], 1)
-        better = f(new, *aim).pow(2).sum(1) < cost
+        better = residuals(new, *aim).pow(2).sum(1) < cost
         v = torch.where(better[:, None], new, v)
         damping = torch.where(better, damping * 0.3, damping * 5).clamp(1e-9, 1e6)
         if i == steps // 3 and len(v) > 24:  # go on with the best ones
             best = cost.argsort()[:24]
             v, damping = v[best], damping[best]
     aim = nearest(v)
-    cost = f(v, *aim).pow(2).sum(1)
+    cost = residuals(v, *aim).pow(2).sum(1)
     k = int(cost.argmin())
-    p, _ = seen(v[k])
-    camera = v[k, :7].clone()
-    camera[4:7] -= body.rotation(camera[1:4]) @ middle
-    share = (((p - aim[0][k]).norm(dim=-1) < 3 * aim[1][k]) & (aim[2][k] > 0.1)).reshape(views, POINTS).double().mean(0)
-    return {"camera": camera, "zero": F.pad(v[k, 7:], (1, 1)), "cost": cost[k], "share": share, "used": share > 0.5}
+    p, _ = seen(v[k : k + 1])
+    share = ((p[0, :, None] - aim[0][k]).norm(dim=-1) < 3 * aim[1][k]) & (aim[2][k] > 0.1)
+    share = share.double().mean((0, 1))
+    different = []
+    for i in cost.argsort().tolist():
+        if all((v[i, :7] - v[j, :7]).abs().max() > 0.05 for j in different):
+            different.append(i)
+    others = v[different].clone()
+    others[:, 4:7] -= (body.rotation(others[:, 1:4]) @ middle)
+    return {"camera": others[0, :7].clone(), "zero": F.pad(others[0, 7:], (1, 1)), "cost": cost[k], "share": share, "used": share > 0.5,
+            "others": others}
 
 
 def prepared(picture) -> torch.Tensor:

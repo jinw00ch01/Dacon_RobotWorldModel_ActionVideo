@@ -2,11 +2,12 @@
 wmgen.arm.frames has stored, and one camera with one set of zero points has to explain them all.
 
 A dataset can hold several cameras, and people move them between episodes, so every episode gets its own. An episode counts if
-at least MIN_SHARE of its points agree with the camera.
+at least MIN_SHARE of its points agree with the camera; the others get the camera of their dataset (wmgen.arm.fit) if it holds
+for them.
 
 python -m wmgen.arm.label peaks --finder <finder.pt> --frames <folder> --out <folder for peaks>          (GPU, a few minutes)
 python -m wmgen.arm.label solve --frames <folder> --peaks <folder> --out <folder for cameras> --part 0/4        (CPU)
-python -m wmgen.arm.label table --cameras <folder> [<folder>] --out configs/arm_cameras.npz
+python -m wmgen.arm.label table --fits configs/arm_fits.json --cameras <folder> [<folder>] --out configs/arm_cameras.npz
 """
 from __future__ import annotations
 
@@ -90,18 +91,26 @@ def solve(args: argparse.Namespace) -> None:
 
 
 def table(args: argparse.Namespace) -> None:
-    rows = {k: [] for k in ("dataset", "episode", "camera", "zero", "share")}
-    names = []
+    rows = {}
+    if args.fits is not None:
+        for key, v in json.loads(args.fits.read_text(encoding="utf-8")).items():
+            rows.update({(key, e): (v["camera"], v["zero"], 1.0) for e in v["episodes"]})
+    own = 0
     for folder in args.cameras:
         for path in sorted(folder.glob("*.npz")):
+            key = path.stem.replace("__", "/", 1)
             with np.load(path) as z:
-                rows["dataset"].append(np.full(len(z["episode"]), len(names), np.int16))
-                for k in ("episode", "camera", "zero", "share"):
-                    rows[k].append(z[k])
-            names.append(path.stem.replace("__", "/", 1))
-    out = {k: np.concatenate(v) for k, v in rows.items()}
-    write(args.out, names=np.array(names), **out)
-    print(json.dumps({"datasets": len(names), "episodes": len(out["episode"]), "found": int((out["share"] >= MIN_SHARE).sum()), "kb": args.out.stat().st_size // 1000}))
+                for e, camera, zero, share in zip(*(z[k].tolist() for k in ("episode", "camera", "zero", "share"))):
+                    if share >= MIN_SHARE or (key, e) not in rows:
+                        rows[key, e] = (camera, zero, share)
+                        own += share >= MIN_SHARE
+    order = sorted(rows)
+    names = sorted({k for k, _ in order})
+    camera, zero, share = (np.array([rows[k][i] for k in order], np.float32) for i in range(3))
+    write(args.out, names=np.array(names), dataset=np.array([names.index(k) for k, _ in order], np.int16), episode=np.array([e for _, e in order], np.int32),
+          camera=camera, zero=zero, share=share)
+    print(json.dumps({"datasets": len(names), "episodes": len(order), "own camera": own, "with a camera": int((share >= MIN_SHARE).sum()),
+                      "kb": args.out.stat().st_size // 1000}))
 
 
 def main() -> None:
@@ -121,7 +130,8 @@ def main() -> None:
     p.add_argument("--part", default="0/1", help="k/K: the k-th of K parts of the datasets")
     p.set_defaults(run=solve)
     p = sub.add_parser("table")
-    p.add_argument("--cameras", type=Path, nargs="+", required=True)
+    p.add_argument("--fits", type=Path, default=None, help="table of wmgen.arm.fit")
+    p.add_argument("--cameras", type=Path, nargs="*", default=[], help="folders of `solve`")
     p.add_argument("--out", type=Path, default=TABLE)
     p.set_defaults(run=table)
     args = ap.parse_args()
