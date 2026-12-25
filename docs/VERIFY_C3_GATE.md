@@ -50,6 +50,11 @@ eval 216클립 가운데 **52클립(24%)** 은 어긋난 관절을 상대값으�
   ```
   & $py -m wm_ops job start --kind cpu --timeout 864000 --name verify-c3-n1 -- $py tools/verify/verify_stage.py --gate C:/Dacon/WM_Shared/c3_gates/n1 --submission C:/Dacon/WM_Shared/submissions/c3_n1 --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0064000.pt --sweep C:/Dacon/WM_Shared/c3_gates/n1_guidance --net-blowups --expect "size=[256, 320]" shift=5.0 adapter_clips=64000 --trained fix_mirrored=true fix_wrist=true skip_frozen=true seed=0
   ```
+- R1 (거친 영상을 입력으로 받는 큰 모델, STATUS 48 (바))은 학습 설정을 더 적어서 건다. `adapter_0064000.pt` 가 생긴 뒤에 건다 (먼저 걸면 바로 오류로 끝난다). 판정이 도는 동안 끝난 영상부터 채점하고, 카메라와 숫자를 뺄지의 규칙, 판정을 돌린 옵션, 카메라를 찾은 신경망도 본다. 폴더 이름은 판정 작업의 명령과 맞는지 먼저 본다:
+  ```
+  & $py -m wm_ops job start --kind cpu --timeout 864000 --name verify-c3-r1 -- $py tools/verify/verify_stage.py --gate C:/Dacon/WM_Shared/c3_gates/r1 --submission C:/Dacon/WM_Shared/submissions/c3_r1 --adapter C:/Dacon/WM_Shared/c3/runs/r1/adapter_0064000.pt --sweep C:/Dacon/WM_Shared/c3_gates/r1_guidance --net-blowups --expect "size=[256, 320]" shift=5.0 adapter_clips=64000 --trained fix_mirrored=true fix_wrist=true skip_frozen=true seed=0 rough=true rough_dropout=0.1 rough_only=0.5 rough_lr=0.0001 rough_start=0.1
+  ```
+  두 팔을 함께 움직이는 규칙(STATUS 48 (노))을 쓰는 판정에는 `--judge j1` 을 붙인다. 그 전에 `verify_rough.py both` 와 `verify_rough.py both --model <그 가중치>` 가 끝나 있어야 하고, 그 결과가 규칙을 받아들였을 때만 통과한다. 규칙이 받아들여졌는데 쓰지 않은 판정도 걸린다.
 - G3 이 없는 옛 코드로 돈 판정은 통과로 나와도 독립 검증에서 걸린다. 판정 작업은 뜰 때 리드 복제본에 있는 코드로 돌므로, v5 판정을 다시 걸기 전에 복제본에 이 변경을 합친다.
 
 ## 8. N1 의 학습 클립 점검 (학습 전)
