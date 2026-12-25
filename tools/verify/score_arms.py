@@ -1,7 +1,7 @@
 """Independent CPU scores of several prediction folders at once (our code path, tools/verify/feature_scores.py).
 
-Reference features are computed once per clip and every arm is scored under both IDMs, so an extra arm costs about half
-of a separate feature_scores run. --shard k/n scores every n-th clip, so n processes started together share the work;
+Features of a true video are computed once and kept in parts/true, and every arm is scored under both IDMs, so an arm costs
+about half of a separate feature_scores run. --shard k/n scores every n-th clip, so n processes started together share the work;
 the one that finishes last merges the parts. The IDM's (16, 6) z predictions are saved, so the action term can be
 recomputed later against other targets without decoding the videos again.
 
@@ -11,7 +11,7 @@ Writes <prefix>_<arm>_<idm>_cpu.csv (sample_id, dino, dino_flat, r3d, action) an
 Finished parts are skipped, so an interrupted run can be repeated, unless a video is newer than the part. Holdout data
 only: eval folders are refused.
 """
-import argparse, json, os, sys, time
+import argparse, hashlib, json, os, sys, time
 
 import numpy as np, pandas as pd, torch, torch.nn.functional as F
 
@@ -53,6 +53,19 @@ def finished(paths, videos):
     return all(os.path.exists(p) and os.path.getmtime(p) >= newest for p in paths)
 
 
+def true_features(scorer, video, folder):
+    """(16, 384) of DINO and (512,) of R3D for a true video. The file that keeps them is named after the video's contents."""
+    from tools.verify.feature_scores import read_video
+
+    with open(video, "rb") as f:
+        path = os.path.join(folder, hashlib.sha1(f.read()).hexdigest() + ".npz")
+    if not os.path.exists(path):
+        d, v = scorer.feats(read_video(video))
+        replace_write(path, lambda t: np.savez(t, dino=d.numpy(), r3d=v.numpy()))
+    with np.load(path) as z:
+        return torch.from_numpy(z["dino"]), torch.from_numpy(z["r3d"])
+
+
 def merge(parts, final):
     """parts and final are path stems; -> True once every part is there and the final csv and npz are written."""
     if not all(os.path.exists(p + ".csv") and os.path.exists(p + ".pred.npz") for p in parts):
@@ -82,7 +95,8 @@ def main():
     k, n = (int(x) for x in args.shard.split("/"))
     torch.set_num_threads(args.threads)
     part_dir = os.path.join(args.out_dir, "parts")
-    os.makedirs(part_dir, exist_ok=True)
+    true_dir = os.path.join(part_dir, "true")
+    os.makedirs(true_dir, exist_ok=True)
     part = lambda arm, idm, s: os.path.join(part_dir, f"{args.prefix}_{arm}_{idm}_cpu.{s}of{n}")
     final = lambda arm, idm: os.path.join(args.out_dir, f"{args.prefix}_{arm}_{idm}_cpu")
     todo = [a for a, d in arms.items() if not finished([part(a, m, k) + ".csv" for m in IDMS], d)]
@@ -100,7 +114,7 @@ def main():
         idms = {m: load_idm(p, "cpu") for m, p in IDMS.items()}
         st = json.load(open(os.path.join(REPO, "open", "data", "train", "so100_action_statistics.json"), encoding="utf-8"))
         mu, sd = np.array(st["mean"]), np.array(st["std"])
-        ref = {i: sc.feats(read_video(os.path.join(args.holdout, "gt_videos", i + ".mp4"))) for i in ids}
+        ref = {i: true_features(sc, os.path.join(args.holdout, "gt_videos", i + ".mp4"), true_dir) for i in ids}
         target = {i: (np.load(os.path.join(args.holdout, "actions", i + ".npy")) - mu) / sd for i in ids}
         for arm in todo:
             t0, rows, preds = time.time(), {m: [] for m in idms}, {m: {} for m in idms}
