@@ -62,6 +62,28 @@ class SteerTest(unittest.TestCase):
             self.assertAlmostEqual(float(x.std()), rest[0] / ((1 - rest[0]) ** 2 + rest[0] ** 2) ** 0.5, delta=0.05)
         self.assertLess(len(asked), 8)
 
+    def test_the_mean_of_the_samples_is_repainted(self):
+        class Images:
+            device = torch.device("cpu")
+
+            def encode(self, frames):
+                return torch.zeros(len(frames), 48, 1, 2, 2)
+
+            def decode(self, lat):
+                return [torch.zeros(3, 17, 32, 32) + x[:, 1:].mean() for x in lat]
+
+        seen = []
+
+        def fake(model, first, feats, steps, shift, guidance, seed, steer, want, jump, first_guidance=None, begin=None):
+            seen.append((seed, jump, None if begin is None else begin.mean().item()))
+            return torch.full((1, 48, 5, 2, 2), float(seed))
+
+        with mock.patch.object(gen, "sample", fake):
+            videos = gen.generate(None, Images(), [np.zeros((48, 64, 3), np.uint8)], torch.zeros(1, 16, 18), 32, 32, 30, 5.0, 3.0, 0,
+                                  samples=3, repaint=0.75)
+        self.assertEqual(seen, [(0, 0.0, None), (1, 0.0, None), (2, 0.0, None), (3, 0.75, 1.0)])
+        self.assertEqual(videos[0].shape, (16, 48, 64, 3))
+
     def test_the_long_step_has_its_own_guidance(self):
         """The commanded clip is all ones and the one without commands all zeros: the first answer is 1 + g."""
         class Told:
@@ -97,7 +119,7 @@ class SteerTest(unittest.TestCase):
                 return [x[:3, :1, :1, :1].expand(3, 17, 32, 32) for x in lat]
 
         images = [np.zeros((48, 64, 3), np.uint8)] * 2
-        fake = lambda model, first, feats, steps, shift, guidance, seed, steer, want, jump, first_guidance: torch.full((2, 48, 5, 2, 2), seed * 0.5 - 0.5)
+        fake = lambda model, first, feats, steps, shift, guidance, seed, steer, want, jump, first_guidance=None: torch.full((2, 48, 5, 2, 2), seed * 0.5 - 0.5)
         errors = {0: [0.3, 0.1], 1: [0.2, 0.4], 2: [0.5, 0.2]}
         score = lambda reader, x, want: torch.tensor(errors[int((float(x[0, 0, 0, 0, 0]) + 0.5) * 2)])
         notes = []

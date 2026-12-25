@@ -217,12 +217,13 @@ def velocity(transformer, latents, cond_latent, cond_mask, sigma, text, action_D
 @torch.no_grad()
 def sample(transformer, scheduler, cond_latent, text, action_D, action_3D, steps=35, generator=None, guidance=0.0,
            null_D=None, null_3D=None, action_tok=None, null_tok=None, auto_guidance=0.0, base_D=None, base_3D=None,
-           jump=0.0, first_guidance=None):
+           jump=0.0, first_guidance=None, begin=None):
     """Rectified-flow sampling as in diffusers' Cosmos2_5_PredictBasePipeline, with optional action guidance.
 
     auto_guidance w adds w * (v - v_base), where v_base is the released model (LoRA off) given base_D / base_3D, the
     released embedder's zero-action output: guidance away from the base model's still continuation (autoguidance as in
     the second-place solution, which used w = 0.6 with no action guidance). jump, first_guidance: see wmgen.long_step.
+    begin: latents of a video to repaint from noise level `jump` instead of starting from pure noise.
     """
     b, c, t, h, w = cond_latent.shape
     latents = torch.randn((b, c, t, h, w), generator=generator, device="cpu").to(cond_latent.device)
@@ -231,8 +232,10 @@ def sample(transformer, scheduler, cond_latent, text, action_D, action_3D, steps
     gt_velocity = (latents - cond_latent) * cond_mask
     scheduler.set_timesteps(steps, device=cond_latent.device)
     land = long_step.landing(scheduler, jump)
+    if begin is not None:
+        latents = long_step.repaint(scheduler, land, cond_latent * cond_mask + begin * (1 - cond_mask), latents)
     for i, ts in enumerate(scheduler.timesteps):
-        if 0 < i < land:
+        if i < land and (i > 0 or begin is not None):
             continue
         sigma = scheduler.sigmas[i].expand(b).to(cond_latent.device, torch.float32)
         v = velocity(transformer, latents, cond_latent, cond_mask, sigma, text, action_D, action_3D,
