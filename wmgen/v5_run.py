@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import shutil
 from pathlib import Path
 
 from wmgen.c2_run import IDMS, THRESHOLD, run
@@ -49,13 +50,17 @@ def claim(folder: Path, run_args: dict, write: bool = True) -> None:
 
 
 def gen_anchor(generator: str, adapter: Path, root: Path, out: Path, flags: list[str]) -> tuple[Path, Path]:
-    """-> (raw videos, t20-anchored videos)."""
+    """-> (raw videos, t20-anchored videos). What the generator lists as "finished" in its gen_stats.json are final videos of an
+    earlier submission: they get no second anchor."""
     n = len(list((root / "images").glob("*.png")))
     raw, anchored = out / "raw" / "videos", out / f"anchor_t{THRESHOLD}" / "videos"
     if n_mp4(raw) < n:
         run(generator, "--adapter", str(adapter), "--eval-root", str(root), "--out", str(raw), *flags)
     if n_mp4(anchored) < n:
         run("wmgen.apply_anchor", "--pred", str(raw), "--eval-root", str(root), "--out", str(anchored), "--threshold", THRESHOLD)
+    stats = raw.parent / "gen_stats.json"
+    for name in json.loads(stats.read_text(encoding="utf-8")).get("finished", []) if stats.exists() else []:
+        shutil.copyfile(raw / f"{name}.mp4", anchored / f"{name}.mp4")
     return raw, anchored
 
 
