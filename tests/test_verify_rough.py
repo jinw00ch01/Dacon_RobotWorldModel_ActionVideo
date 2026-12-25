@@ -213,7 +213,7 @@ class RulesTest(unittest.TestCase):
 class FlowTest(unittest.TestCase):
     """`look`, `repaint` and `gate` from the lead's files to our report, with the scores and the checks of the videos replaced."""
 
-    def run_check(self, what, gain=0.1, lead=None, verdict=None, same=("hold_000005",), first=True, way=None, chosen="way", plain=None, worse=0.0):
+    def run_check(self, what, gain=0.1, lead=None, verdict=None, same=("hold_000005",), first=True, way=None, chosen="way", plain=None, worse=0.0, still=()):
         rng, d = np.random.default_rng(3), tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         d = Path(d.name)
@@ -267,7 +267,7 @@ class FlowTest(unittest.TestCase):
         bases = {"full": base, **{p: {m: base[m].loc[IDS[:64]] for m in vs.IDMS} for p in ("shift", "rel")}}
         argv = ["verify_rough.py", what, *(["--gate", str(out), "--submission", str(d / "sub")] if what == "gate" else []),
                 *(["--painter", *way.replace(" ", " --level ").split()] if way else []), "--sure-points", "6"]
-        with mock.patch.multiple(vs, SCORES=str(d), score=score, baselines=lambda: bases, check_eval=lambda sub, anchor, how: (how(sub), {})), \
+        with mock.patch.multiple(vs, SCORES=str(d), score=score, baselines=lambda: bases, check_eval=lambda sub, anchor, how: (how(sub), {"static": list(still)})), \
                 mock.patch.multiple(vr, LOOK=str(d / "look"), AGAIN=str(d / "look2"), GATE=str(d / "plain"), SECOND=str(d / "no.pt"), check_set=lambda *a, **k: [], check_finder=lambda p: [], check_reference=lambda: [], windows=lambda: WHO,
                                     clips=lambda root: some.get(root, IDS[:64]), reference=lambda: (base, usual), readings=lambda *names: usual,
                                     camera_errors=lambda *a: errors), \
@@ -316,6 +316,9 @@ class FlowTest(unittest.TestCase):
         self.assertIn("PASS is True", self.run_check("gate", gain=0.01, lead={"PASS": True}, verdict={"PASS": False})["problems"][0])
         self.assertIn("G2", self.run_check("gate", verdict={"G2": {"pass": False}, "PASS": False})["problems"][0])
         self.assertIn("have the very video", self.run_check("gate", same=())["problems"][0])
+        for still, problems in (((), 1), (("hold_000001",), 0)):  # nobody told this arm to move
+            r = self.run_check("gate", same=("hold_000001", "hold_000005"), still=still)
+            self.assertEqual((len(r["problems"]), r["eval"]["changed"]), (problems, 4))
         self.assertIn("did not allow it", self.run_check("gate", first=False)["problems"][0])
 
 

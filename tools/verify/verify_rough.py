@@ -532,11 +532,12 @@ def gate(report, args):
     more, report["eval"] = vs.check_eval(args.submission, ours["anchor"], lambda folder: check_set(folder, network, vs.EVAL, way))
     bad += more
     videos = arms_of(args.submission)["raw" if ours["anchor"] == "none" else "t20"]
-    lost = vs.read_json(args.submission, "raw", "gen_stats.json")["not_trusted"]
-    report["eval"]["without_camera"] = lost
-    report["eval"]["same_files_as_sub5_newer"] = [i for i in clips(vs.EVAL) if same_bytes(os.path.join(videos, i + ".mp4"), os.path.join(FALLBACK[vs.EVAL], i + ".mp4"))]
-    if report["eval"]["same_files_as_sub5_newer"] != lost:
-        bad.append(f"{len(lost)} clips have no camera, {len(report['eval']['same_files_as_sub5_newer'])} have the very video of sub5_newer")
+    lost, every = vs.read_json(args.submission, "raw", "gen_stats.json")["not_trusted"], clips(vs.EVAL)
+    same = [i for i in every if same_bytes(os.path.join(videos, i + ".mp4"), os.path.join(FALLBACK[vs.EVAL], i + ".mp4"))]
+    report["eval"].update(without_camera=lost, same_files_as_sub5_newer=same, changed=len(every) - len(same))
+    still = report["eval"]["static"]  # an arm that is told to stay: both submissions have the first picture 16 times
+    if set(lost) - set(same) or set(same) - set(lost) - set(still):
+        bad.append(f"{len(lost)} clips have no camera and {len(still)} stand still, but {len(same)} have the very video of sub5_newer")
 
 
 def main():

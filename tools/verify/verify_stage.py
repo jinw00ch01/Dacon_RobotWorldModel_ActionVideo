@@ -60,6 +60,14 @@ def free_shards():
     return int(os.environ.get("WM_SHARDS", 1))
 
 
+def give_back():
+    """The memory that this process does not need while it waits for others: drawing videos leaves it 1.5 GB."""
+    import ctypes
+
+    if os.name == "nt":
+        ctypes.windll.psapi.EmptyWorkingSet(ctypes.c_void_p(-1))
+
+
 def score(prefix, holdout, arms, threads=3):
     """-> {(arm, idm): per-window table}, computed by parallel score_arms processes. Arms with scores newer than their videos keep
     them, also those of a run with another number of processes."""
@@ -71,6 +79,7 @@ def score(prefix, holdout, arms, threads=3):
     cmd = [sys.executable, os.path.join(HERE, "score_arms.py"), "--holdout", holdout, "--prefix", prefix, "--threads", str(threads)]
     cmd += [f"--arm={a}={d}" for a, d in todo.items()]
     procs = [subprocess.Popen([*cmd, "--shard", f"{k}/{shards}"], creationflags=NO_WINDOW) for k in range(shards if todo else 0)]
+    give_back()
     if any([p.wait() for p in procs]):
         raise SystemExit(f"scoring {prefix} failed")
     return {(a, m): table(final(a, m)) for a in arms for m in IDMS}
