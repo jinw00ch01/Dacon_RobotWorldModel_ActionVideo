@@ -147,7 +147,8 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual([r["from_clip"] for r in log if "from_clip" in r], [8])
         val = next(r["val"] for r in log if "val" in r)
         self.assertEqual({k.split("_")[0] for k in val}, {"act", "noact", "bare", "rough"})
-        self.assertEqual(len({val[f"{k}_1.0"] for k in ("act", "noact", "bare", "rough")}), 4)
+        errors = {tuple(val[f"{k}_{s}"] for s in train.VAL_SIGMAS) for k in ("act", "noact", "bare", "rough")}  # rounded, so all levels
+        self.assertEqual(len(errors), 4)
         state = torch.load(out / "adapter_0000016.pt", weights_only=False)
         layer = state["ema"]["rough_in.weight"]
         self.assertEqual(tuple(layer.shape), (64, guide.NUMBERS))
