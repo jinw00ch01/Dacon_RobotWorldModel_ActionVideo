@@ -4,6 +4,7 @@ here from the text, not from wmgen.arm.stage; the scores are our own (tools/veri
   python tools/verify/verify_rough.py look       the 64 windows that decide whether the video model gets rough videos
   python tools/verify/verify_rough.py look2      the same with cameras that cannot stand below the desk; it decides nothing, but
   python tools/verify/verify_rough.py repaint    from its cameras two video models draw the windows again, from three noise levels
+  python tools/verify/verify_rough.py finder     is the second training of the network that finds the arm taken? The gate needs the answer
   python -m wm_ops job start --kind cpu --timeout 216000 --name verify-r0 -- <py> tools/verify/verify_rough.py gate [--level 0.75 --painter n1]
       Waits for the gate of the candidate and, if it passed, for its CSV. The eval videos are never scored.
 
@@ -20,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from tools.verify import verify_stage as vs
 
 ARM = os.path.join(vs.SH, "arm")
-FINDER, LOOK, AGAIN = os.path.join(ARM, "finder", "finder.pt"), os.path.join(ARM, "look"), os.path.join(ARM, "look2")
+FINDER, SECOND, LOOK, AGAIN = os.path.join(ARM, "finder", "finder.pt"), os.path.join(ARM, "finder2", "finder.pt"), os.path.join(ARM, "look"), os.path.join(ARM, "look2")
 GATE, SUBMISSION = os.path.join(vs.SH, "arm_gates", "r0"), os.path.join(vs.SH, "submissions", "arm_r0")
 KEPT = os.path.join(vs.FULL, "pred", "v2long_s16000_g3_anchor_t20", "videos")  # submission 5's videos of the 192 windows,
 ROUTED = os.path.join(vs.SH, "holdout_v1_route5", "pred", "auto_anchor_t20", "videos")  # and of the five that it makes in another way
@@ -28,7 +29,9 @@ SAME64 = os.path.join(vs.SUB64, "pred", "16k_g3_anchor_t20", "videos")
 FALLBACK = {vs.FULL: os.path.join(ARM, "reference", "videos"), vs.SUB64: SAME64, vs.NEW64: SAME64,  # videos of clips without a camera
             vs.D1: os.path.join(vs.SH, "d1_shift", "pred", "16k_keep_anchor_t20", "videos"),
             vs.EVAL: os.path.join(vs.SH, "submissions", "sub5_newer", "anchor_t20", "videos")}
-LEARNED = {"steps": "8000", "batch": "32", "lr": "0.0002", "seed": "0"}  # the finder's registered training
+LEARNED = {FINDER: {"steps": "8000", "batch": "32", "lr": "0.0002", "seed": "0"},  # the finder's registered trainings
+           SECOND: {"steps": "4000", "batch": "32", "lr": "0.0001", "seed": "0", "cut": "0.5"}}
+TWO_ARMS = ("frk2/so100large", "bensprenger/right_arm_p_brick_in_box_with_y_noise_v0")  # a second arm on the desk misled the first
 NAME, DRAWS = "rough", 20000  # of our files in verify_scores; random draws for the 95% ranges
 RULE = {"gain": 0.015, "followed": 0.9, "sure_points": 5, "levels": (0.9, 0.75, 0.6), "better": 0.005, "like": 1.5}
 PAINTERS = {  # who draws rough videos again: the model, its options, and what its own gen_stats.json has to say at noise level s
@@ -235,15 +238,73 @@ def check_finder(path):
     """-> problems: the network must have the registered training, on the robots of the training split alone."""
     import torch
 
-    s, table = torch.load(path, map_location="cpu", weights_only=False), fits()
-    bad = [f"the finder was trained with {k} {s['args'].get(k)}, registered {v}" for k, v in LEARNED.items() if s["args"].get(k) != v]
+    s, table, learned = torch.load(path, map_location="cpu", weights_only=False), fits(), LEARNED[path]
+    bad = [f"the finder was trained with {k} {s['args'].get(k)}, registered {v}" for k, v in learned.items() if s["args"].get(k) != v]
+    if path == SECOND:
+        bad += check_finder(FINDER)
+        if not vs.same_file(str(s["args"].get("start")), FINDER):
+            bad.append(f"the second training of the finder began from {s['args'].get('start')}")
     holdout = set(windows().robot)
     want = sorted(k for k, v in table.items() if v["episodes"] and k not in holdout)
     if s["datasets"] != want:
         bad.append(f"the finder has seen {len(s['datasets'])} robots, registered {len(want)}; of the holdout: {sorted(holdout & set(s['datasets']))}")
-    if s["step"] != int(LEARNED["steps"]):
+    if s["step"] != int(learned["steps"]):
         bad.append(f"these are not the last weights of the finder, but those after {s['step']} steps")
     return bad
+
+
+def seen_points(path):
+    """How well a finder sees the frames of the holdout robots that its training sets aside. The error of a frame is the median over the
+    points in it, in pixels of a 640 px wide picture. For each robot the median of these errors and the share of frames that are far off,
+    then how often the told arm of two is found (lying above, below). Frames from the episodes of the 128 windows do not count: these
+    have to stay unseen until the gate."""
+    from pathlib import Path
+
+    import torch
+    from wmgen.arm import body, finder, learn
+
+    s, table, shown = torch.load(path, map_location="cpu", weights_only=False), fits(), set(clips(vs.SUB64))
+    net = finder.Finder(s["backbone"], pretrained=False)
+    net.load_state_dict({k: v.float() if v.dtype.is_floating_point else v for k, v in s["net"].items()})
+    net.eval()
+    w = pd.read_csv(os.path.join(vs.FULL, "windows.csv"))
+    w = w[~w.sample_id.isin(shown)]
+    keys = sorted(k for k, v in table.items() if v["episodes"] and v["split"] == "holdout")
+    frames = learn.Frames([Path(ARM) / "holdout"], table, keys, most=100)
+    out = {"step": s["step"], "median": {}, "far": {}}
+    for n, key in enumerate(keys):
+        with np.load(os.path.join(ARM, "holdout", key.replace("/", "__") + ".npz")) as z:
+            on = np.flatnonzero(np.isin(z["episode"], table[key]["episodes"]))
+            on = on[np.linspace(0, len(on) - 1, 100).round().astype(int)] if len(on) > 100 else on  # as learn.Frames chooses
+            free = ~np.isin(z["episode"][on], w[w.user + "/" + w.dataset == key].episode_index)
+        frames.by[n], error = frames.by[n][free], []
+        for i in frames.by[n]:
+            x = torch.nn.functional.pad(torch.from_numpy(frames.read(i)[0]).permute(2, 0, 1)[None].float() / 255, (0, 0, 8, 8), mode="replicate")
+            true, depth = body.project(frames.camera[i], body.marks(frames.true[i][None]))
+            with torch.no_grad():
+                found = finder.modes(net(x, finder.state(frames.q[i][None], torch.ones(1, dtype=torch.bool)))[0][0], 1)[0][:, 0]  # (9, 2)
+            seen = (true[0, :, 0].abs() < 0.5) & (true[0, :, 1].abs() < 0.375) & (depth[0] > 0.05)
+            error.append(torch.where(seen, (found - true[0]).norm(dim=-1) * 640, torch.nan).numpy())
+        middle = np.array([np.nanmedian(e) for e in error if not np.isnan(e).all()])
+        out["median"][key], out["far"][key] = round(float(np.median(middle)), 1), round(float((middle > 100).mean()), 3)
+    told = learn.picked(net, frames, torch.device("cpu"))
+    return {**out, "told": [told["above"], told["below"]]}
+
+
+def judge_finder(first, second):
+    """docs/STATUS.md 48 (너): is the second training taken?"""
+    rest = [k for k in first["median"] if k not in TWO_ARMS]
+    ratio = float(np.exp(np.mean([np.log(second["median"][k] / first["median"][k]) for k in rest])))
+    out = {"far": all(second["far"][k] < first["far"][k] / 2 for k in TWO_ARMS), "near": all(second["median"][k] < 40 for k in TWO_ARMS),
+           "others": ratio, "told": [float(np.mean(x["told"])) for x in (first, second)]}
+    return {**out, "taken": out["far"] and out["near"] and ratio <= 1.1 and out["told"][1] > out["told"][0]}
+
+
+def the_finder():
+    """The network that the gate has to use, by our own measurement (`finder`)."""
+    if not os.path.exists(SECOND):
+        return FINDER
+    return SECOND if vs.read_json(vs.SCORES, f"{NAME}_finder.json")["verdict"]["taken"] else FINDER
 
 
 def check_reference():
@@ -397,6 +458,13 @@ def repaint(report, args):
         bad += differs(way, numbers(d), means(lead["ways"].get(way, {})))
 
 
+def finder(report, args):
+    """Only after the training has ended: on Windows it cannot replace its file while somebody reads it."""
+    report["problems"] += check_finder(SECOND)
+    report["ours"] = {name: seen_points(path) for name, path in (("first", FINDER), ("second", SECOND))}
+    report["verdict"] = judge_finder(*report["ours"].values())
+
+
 def gate(report, args):
     done = lambda: glob.glob(os.path.join(args.gate, "verdict.json")) or (os.path.exists(os.path.join(args.gate, "gate.json")) and not vs.read_json(args.gate, "gate.json")["PASS"])
     args.save("waiting for the gate")
@@ -409,13 +477,18 @@ def gate(report, args):
     bad += [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in want.items() if run.get(k) != v]
     again = os.path.join(AGAIN, "repaint.json")
     bad += may_run(way, vs.read_json(LOOK, "look.json"), vs.read_json(again) if os.path.exists(again) else None)
-    bad += check_finder(FINDER) + check_reference() + check_set(os.path.join(args.gate, "full"), FINDER, vs.FULL, way)
+    network = the_finder()
+    report["finder"] = network
+    bad += check_finder(network) + check_reference() + check_set(os.path.join(args.gate, "full"), network, vs.FULL, way)
     base, usual = reference()
     sets = {"full": vs.score(f"{NAME}_gate_full", vs.FULL, arms_of(os.path.join(args.gate, "full")))}
     anchor, _ = better_anchor(sets["full"])
     shown = set(clips(vs.SUB64))
     ids = [i for i in clips(vs.FULL) if i not in shown]
-    d = report["ours"] = compare({m: sets["full"][anchor, m] for m in vs.IDMS}, base, readings(f"{NAME}_gate_full_{anchor}"), usual, ids, who)
+    found, read = {m: sets["full"][anchor, m] for m in vs.IDMS}, readings(f"{NAME}_gate_full_{anchor}")
+    d = report["ours"] = compare(found, base, read, usual, ids, who)
+    # the finder was trained again because it failed on these two robots, so the others say more about robots that nobody has seen
+    report["without_two_arms"] = compare(found, base, read, usual, [i for i in ids if who.robot[i] not in TWO_ARMS], who)
     report["verdict"] = {"anchor": "none" if anchor == "raw" else "t20", "PASS": judge_unseen(d)}
     bad += differs("128 windows", report["verdict"], lead) + differs("128 windows", numbers(d), means(lead)) + differs("128 windows", motions(d), lead, 0.01)
     if not lead["PASS"]:
@@ -424,7 +497,7 @@ def gate(report, args):
     for part in ("newer", "shift", "rel"):
         inputs, targets, _ = vs.POSE_PARTS[part]
         folder = os.path.join(args.gate, part)
-        bad += check_set(folder, FINDER, inputs, way)
+        bad += check_set(folder, network, inputs, way)
         sets[part] = vs.score(f"{NAME}_gate_{part}", targets, arms_of(folder))
     ours, verdict = vs.judge(sets, vs.baselines(), net_blowups=True, pose=True), vs.read_json(args.gate, "verdict.json")
     report["gate"] = ours
@@ -438,7 +511,7 @@ def gate(report, args):
     while os.path.getsize(csv) != size:  # still being written
         size = os.path.getsize(csv)
         time.sleep(30)
-    more, report["eval"] = vs.check_eval(args.submission, ours["anchor"], lambda folder: check_set(folder, FINDER, vs.EVAL, way))
+    more, report["eval"] = vs.check_eval(args.submission, ours["anchor"], lambda folder: check_set(folder, network, vs.EVAL, way))
     bad += more
     videos = arms_of(args.submission)["raw" if ours["anchor"] == "none" else "t20"]
     lost = vs.read_json(args.submission, "raw", "gen_stats.json")["not_trusted"]
@@ -450,7 +523,7 @@ def gate(report, args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=["look", "look2", "repaint", "gate"])
+    ap.add_argument("what", choices=["look", "look2", "repaint", "finder", "gate"])
     ap.add_argument("--level", type=float, default=0.0, help="gate: what `repaint` has chosen (0: the rough videos as they are)")
     ap.add_argument("--painter", choices=PAINTERS, default="sub5", help="gate: and who draws from that level")
     ap.add_argument("--sure-points", type=int, default=RULE["sure_points"], help="if docs/STATUS.md has another number, set after `look`")
@@ -467,7 +540,7 @@ def main():
         print(state, "| problems:", report["problems"], flush=True)
 
     args.save = save
-    {"look": look, "look2": look, "repaint": repaint, "gate": gate}[args.what](report, args)
+    {"look": look, "look2": look, "repaint": repaint, "finder": finder, "gate": gate}[args.what](report, args)
     save("done")
     print(json.dumps({k: v for k, v in report.items() if k not in ("state", "problems")}, indent=1))
     return 1 if report["problems"] else 0
