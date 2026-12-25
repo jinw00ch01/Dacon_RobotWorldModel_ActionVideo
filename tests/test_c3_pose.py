@@ -104,6 +104,31 @@ class PoseTest(unittest.TestCase):
         self.assertEqual(pose.turned_robots(plan).tolist(), [False, True, False, True, True])
         self.assertEqual(len(pose.MIRRORED), 9)
 
+    def test_corrections(self):
+        """Every robot by its own table entry, the others untouched to the last bit."""
+        names = np.array(["a/b", "sihyun77/mond_1", "c/d", pose.FLIPPED[0]])
+        commands, robots = torch.randn(6, 16, 6) * 60, np.array([0, 1, 2, 1, 0, 3], np.int32)
+        with mock.patch.object(pose, "load_table", lambda: {"sihyun77/mond_1": (-1, -90.0), "c/d": (1, 45.0), "not/here": (1, 5.0)}):
+            fix = {(m, w): pose.Corrections(names, m, w)(commands, robots) for m in (False, True) for w in (False, True)}
+        self.assertTrue(torch.equal(fix[False, False], commands))
+        for (mirrored, wrist), got in fix.items():
+            want = commands.clone()
+            if mirrored:
+                want[[1, 3], :, 1:3] = 180 - want[[1, 3], :, 1:3]
+            if wrist:
+                want[[1, 3], :, 4] = -want[[1, 3], :, 4] - 90
+                want[2, :, 4] += 45
+                want[5][:, [0, 4]] = -want[5][:, [0, 4]]
+            self.assertTrue(torch.equal(got, want))
+
+    def test_range_of_a_trained_model(self):
+        """The envelope that decides which joints are read relative is that of the readings the model was trained on."""
+        for trained, want in (({}, "sub5"), ({"fix_mirrored": True}, "turned"), ({"fix_mirrored": True, "fix_wrist": True}, "wrist"),
+                              ({"fix_mirrored": True, "fix_wrist": False}, "turned")):
+            self.assertEqual(gen.range_of(trained), want)
+        with self.assertRaises(SystemExit):
+            gen.range_of({"fix_wrist": True})
+
     def test_steps_add_up_to_the_whole_motion(self):
         rng = np.random.default_rng(0)
         start = np.array([10, 120, 100, 60, 20, 5.0])

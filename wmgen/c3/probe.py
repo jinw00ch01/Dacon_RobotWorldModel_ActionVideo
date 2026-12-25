@@ -2,7 +2,7 @@
 values, scored with and without the t20 anchor by both IDMs. It decides nothing about the candidate, whose guidance and
 gate come from wmgen.c3.stage. Resumable: finished steps are skipped.
 
-python -m wmgen.c3.probe --adapter C:/Dacon/WM_Shared/c3/runs/n1/adapter_0016000.pt --out C:/Dacon/WM_Shared/c3/probe/n1_16k
+python -m wmgen.c3.probe --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0016000.pt --out C:/Dacon/WM_Shared/c3/probe/n1_16k
 """
 from __future__ import annotations
 

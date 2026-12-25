@@ -5,7 +5,7 @@ The guidance rule was fixed before any result (docs/STATUS.md 26): of 0, 1, 2 an
 wins, and a smaller value is taken when it is within MARGIN of the best. Only these 64 holdout windows are looked at.
 The adapter says how its actions go in: one that gets the gripper's path is judged with --true-angles (docs/STATUS.md 31).
 
-python -m wmgen.c3.stage --adapter C:/Dacon/WM_Shared/c3/runs/n1/adapter_0064000.pt --out C:/Dacon/WM_Shared/c3_gates/n1 \
+python -m wmgen.c3.stage --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0064000.pt --out C:/Dacon/WM_Shared/c3_gates/n1 \
     --submission C:/Dacon/WM_Shared/submissions/c3_n1
 """
 from __future__ import annotations

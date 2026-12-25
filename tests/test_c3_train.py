@@ -242,10 +242,10 @@ class TrainAndGenerateTest(unittest.TestCase):
             look()
 
     def test_recipe_flags(self):
-        saved = vars(train.parser().parse_args(["--out", "x", *n1.ARMS["a"], *n1.RELEASED, "--size", "480", "640", "--motion-loss", "0.5"]))
+        saved = vars(train.parser().parse_args(["--out", "x", *n1.ARMS["a"], *n1.DECIDED["input"], "--size", "480", "640", "--motion-loss", "0.5"]))
         again = vars(train.parser().parse_args(["--out", "y", *carry_on.recipe_flags(json.loads(json.dumps(saved, default=str)))]))
         self.assertEqual({k: again[k] for k in train.RECIPE}, {k: saved[k] for k in train.RECIPE})
-        old = {k: v for k, v in saved.items() if k not in ("fix_mirrored", "action_input", "view")}  # from before these options
+        old = {k: v for k, v in saved.items() if k not in ("fix_mirrored", "fix_wrist", "skip_frozen", "action_input", "view")}  # from before these options
         self.assertEqual(train.changed_settings(old, {**vars(train.parser().parse_args(["--out", "y", *carry_on.recipe_flags(old)])),
                                                       "batch": saved["batch"], "accum": saved["accum"]}), {})
 
@@ -369,7 +369,7 @@ class TrainAndGenerateTest(unittest.TestCase):
     def test_robots_that_count_backwards_and_the_check_on_fresh_clips(self):
         """Turned robots are read like the others, in training and in the check, which compares two runs on unseen clips."""
         name, still = "pose:bridge_orig_lerobot:scaled:-90", ("--lr", "0", "--small-lr", "0", "--action-lr", "0")
-        runs = {k: self.root / k for k in ("joints", "recorded", "turned", "again")}
+        runs = {k: self.root / k for k in ("joints", "recorded", "turned", "again", "wrist", "wrist_again")}
         self.train(runs["joints"], 8, *still)
         self.train(runs["recorded"], 8, "--action-input", name, *still)
         with mock.patch.object(pose, "MIRRORED", frozenset({"u/d0"})):  # the dataset of every clip in this plan
@@ -380,6 +380,13 @@ class TrainAndGenerateTest(unittest.TestCase):
         change = lambda a, b: compare_runs.compare([runs[a], runs[b]], 0, 8)[1]
         self.assertGreater(change("recorded", "turned")["se"], 1e-4)
         self.assertLess(abs(change("recorded", "again")["minus_first"]), 1e-4)
+        with mock.patch.object(pose, "load_table", lambda: {"u/d0": (-1, 50.0)}):  # the same for the wrist roll
+            self.train(runs["wrist"], 8, "--action-input", name, "--fix-wrist", *still)
+            straight = lambda a: np.concatenate([a[..., :4], 50 - a[..., 4:5], a[..., 5:]], axis=-1).astype(a.dtype)
+            with mock.patch.object(train.cl.wdata, "read_actions", lambda p, read=train.cl.wdata.read_actions: straight(read(p))):
+                self.train(runs["wrist_again"], 8, "--action-input", name, "--fix-wrist", *still)
+        self.assertGreater(change("recorded", "wrist")["se"], 1e-5)
+        self.assertLess(abs(change("recorded", "wrist_again")["minus_first"]), 1e-5)
         saved = torch.load(next((self.root / "raw").glob("*.pt")), weights_only=True)
         plan = np.load(runs["turned"] / "plan.npz")
         raw = train.cl.wdata.read_actions(self.root / "data" / str(plan["parquet"][plan["episode"][0]]))
@@ -403,6 +410,19 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertLess(float((wide["own"] - wide["none"]).abs().max()), 1e-6)  # its projection is still zero
         wide = pd.read_csv(check / "errors_turned.csv").pivot_table(index="clip", columns="motion", values="moving")
         self.assertGreater(float((wide["own"] - wide["reversed"]).abs().max()), 1e-5)
+
+    def test_frozen_videos_do_not_count(self):
+        runs = {k: self.root / k for k in ("plain", "none", "all")}
+        self.train(runs["plain"], 8)
+        for name, share in (("none", np.zeros), ("all", np.ones)):
+            with mock.patch.object(train.cl, "frozen_clips", lambda plan: share(len(plan["episode"]), bool)):
+                self.train(runs[name], 8, "--skip-frozen")
+        plain, none, still = (torch.load(d / "adapter_0000008.pt", weights_only=False)["ema"] for d in runs.values())
+        self.assertTrue(all(torch.equal(plain[n], none[n]) for n in plain))
+        self.assertGreater(max(float(plain[n].abs().max()) for n in plain if n.startswith("lora.b.")), 0)
+        self.assertEqual(max(float(still[n].abs().max()) for n in still if n.startswith("lora.b.")), 0)
+        plan = {"video": np.array(["x.mp4", json.loads(train.cl.FROZEN_PATH.read_text(encoding="utf-8"))["videos"][3]]), "episode": np.array([0, 1, 1, 0])}
+        self.assertEqual(train.cl.frozen_clips(plan).tolist(), [False, True, True, False])
 
     def test_average_of_two_trainings(self):
         """Side by side the LoRA pairs give exactly the mean of what both runs add; the comparison takes any list of windows."""
@@ -513,7 +533,7 @@ class TrainAndGenerateTest(unittest.TestCase):
 
         out, second_look = self.root / "runs" / "n1", False
         folders = lambda some: [Path(a[a.index("--out") + 1]).name for a in some]
-        argv = ["n1", "--out", str(out), "--size", str(H), str(W), "--save-latents", str(self.root / "latents")]
+        argv = ["n1", "--out", str(out), "--size", str(H), str(W), "--latents", str(self.root / "latents")]
         vals = {"n1_a": 0.5, "n1_b": 0.4, "n1_c": 0.3}
         with (mock.patch.multiple(n1, call=call, COMPARED=(8, 16), CHECK=24, TOTAL=32, FINAL=8), mock.patch.object(sys, "argv", argv),
               mock.patch.object(n1, "compare", lambda runs, *_: [{}, {"minus_first": -1.0, "se": 0.1}]),
@@ -579,6 +599,18 @@ class TrainAndGenerateTest(unittest.TestCase):
             self.assertEqual(folders(calls[start + 6 :]), ["n1", "n1_pb_again", "n1_pb_again", "n1"])
             note = json.loads((out.parent / "n1_choice.json").read_text(encoding="utf-8"))
             self.assertEqual((note["checked"], note["input"], note["steps"][-1]["again"]), ("b", n1.RELEASED, {"replaces": True}))
+
+            # what the comparisons have chosen is taken as it is, with the wrist corrected as well: no other run is started (n7)
+            out, start = self.root / "n7" / "n1w", len(calls)
+            out.parent.mkdir()
+            vals["n1w_pa"], val = 0.3, iter([0.1])
+            with mock.patch.object(sys, "argv", ["n1", "--out", str(out), *argv[3:], "--decided"]):
+                n1.main()
+                n1.main()
+            self.assertEqual(folders(calls[start:]), ["n1w_pa", "n1w", "n1w"])
+            state = train.torch.load(out / "adapter_0000032.pt", weights_only=False)["args"]
+            self.assertEqual([state[k] for k in ("action_input", "view", "fix_mirrored", "fix_wrist", "skip_frozen", "lr", "final_clips")],
+                             [n1.RELEASED[1], "ego_view", True, True, True, 1e-4, 8])
 
             # a setting whose gradients are not finite is left out, any other failure stops the job
             row = {"failed": "gradient is not finite"}

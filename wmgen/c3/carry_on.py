@@ -5,7 +5,7 @@ meanwhile. With --clip the copy continues at another place of the clip order: a 
 run it comes from. `go` starts the trainer with the settings of the state, wherever it is called, and the trainer keeps the
 folder up to date. Only one machine may train a run at a time: `go` refuses while another one has saved less than an hour ago.
 
-python -m wmgen.c3.carry_on put --run C:/Dacon/WM_Shared/c3/runs/n1 --shared "G:/내 드라이브/dacon_wm/c3/n2" --clip 64000
+python -m wmgen.c3.carry_on put --run C:/Dacon/WM_Shared/c3/runs/n1w --shared "G:/내 드라이브/dacon_wm/c3/n2" --clip 64000
 python -m wmgen.c3.carry_on go --shared <folder> --out <local run folder> --samples 128000 --batch 2 --accum 4
 """
 from __future__ import annotations

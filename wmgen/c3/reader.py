@@ -7,11 +7,12 @@ finished latents chooses among several samples, and as a frozen judge it can add
 Targets are relative, (a_t - a_0) / std, so a robot's joint zero does not matter. Latent frame 0 is the given image and
 stays clean; latent frame k >= 1 covers video frames 4k-3..4k, i.e. actions 4k-4..4k-1. The reader has to work on robots
 and cameras it has not seen, so it is validated on the holdout datasets (--val-latents, never used for training) or, while
-a design is being judged, on a fifth of the users that are left out of its training. --fix-mirrored turns the commands of the
-robots that count lift and elbow backwards (wmgen.mirrored), as the video model's option of the same name does: a reader only
-serves a model that was trained with the same setting, because the two would disagree about the direction of these joints.
+a design is being judged, on a fifth of the users that are left out of its training. --fix-mirrored and --fix-wrist rewrite the
+commands of the robots that count some joints in their own way (wmgen.c3.pose.Corrections), as the video model's options of the
+same names do: a reader only serves a model that was trained with the same settings, because the two would disagree about the
+direction of these joints.
 
-python -m wmgen.c3.reader --latents C:/Dacon/WM_Shared/c3/latents_256x320 --plan C:/Dacon/WM_Shared/c3/runs/n1/plan.npz \
+python -m wmgen.c3.reader --latents C:/Dacon/WM_Shared/c3/latents_256x320 --plan C:/Dacon/WM_Shared/c3/runs/n1w/plan.npz \
     --val-latents C:/Dacon/WM_Shared/c3/latents_holdout_256x320.pt --out C:/Dacon/WM_Shared/c3/reader/reader_v1.pt
 """
 from __future__ import annotations
@@ -28,10 +29,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from wmgen.mirrored import MIRRORED, turn_round
+from wmgen.c3.pose import Corrections
 from wmscore.data import load_action_stats
 
 STEPS, JOINTS, PER_LATENT = 16, 6, 4
+FIXES = ("fix_mirrored", "fix_wrist")  # settings that a reader and the video model must share
 VAL_SIGMAS = (0.0, 0.3, 0.6, 0.8, 0.9, 0.96)
 
 
@@ -136,12 +138,13 @@ def error(reader: Reader, x: torch.Tensor, want: torch.Tensor) -> torch.Tensor:
     return (mean - want)[:, 1:].abs().mean(dim=(1, 2))
 
 
-def load(path: Path, device, fix_mirrored: bool = False) -> Reader:
-    """fix_mirrored: the setting of the video model that the reader is to serve."""
+def load(path: Path, device, trained: dict = {}) -> Reader:
+    """trained: the settings of the video model that the reader is to serve."""
     state = torch.load(path, map_location="cpu", weights_only=False)
-    if (str(state.get("args", {}).get("fix_mirrored")) == "True") != bool(fix_mirrored):
-        raise SystemExit(f"{path} and the video model count the joints of the backwards robots differently: train the reader "
-                         f"with{'' if fix_mirrored else 'out'} --fix-mirrored")
+    for name in FIXES:
+        if (str(state.get("args", {}).get(name)) == "True") != bool(trained.get(name)):
+            raise SystemExit(f"{path} and the video model read the commands of some training robots differently: train the reader "
+                             f"with{'' if trained.get(name) else 'out'} --{name.replace('_', '-')}")
     reader = Reader(**state["config"])
     reader.load_state_dict(state["ema"])
     return reader.to(device).eval().requires_grad_(False)
@@ -166,17 +169,17 @@ class Shards:
     """
 
     def __init__(self, folders: list[Path], plan: Path | None = None, keep: int = 0, renew: int = 16,
-                 use=lambda names, clips: np.ones(len(names), bool), seed: int = 0, fix_mirrored: bool = False):
+                 use=lambda names, clips: np.ones(len(names), bool), seed: int = 0, fixes: tuple[bool, bool] = (False, False)):
         plan = dict(np.load(plan)) if plan is not None else None
         self.keep, self.renew, self.rng = keep, renew, np.random.default_rng(seed)
         self.rows, self.names, parts, seen = [], [], [], set()  # rows: file and position of every usable clip
-        self.backwards = []  # for every file: whose commands are to be turned round
+        self.corrected = []  # for every file: how the commands of its clips are rewritten
         self.paths = [p for f in folders for p in ([Path(f)] if Path(f).is_file() else sorted(Path(f).glob("*.pt")))]
         for k, path in enumerate(self.paths):
             shard = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
             clips = shard["clip"].tolist() if "clip" in shard else [-1] * len(shard["actions"])
             names = np.array(clip_names(path, shard, plan))
-            self.backwards.append(np.isin(names, sorted(MIRRORED)) & fix_mirrored)
+            self.corrected.append(Corrections(names, *fixes))
             good = use(names, np.array(clips))
             for i, c in enumerate(clips):  # a run that was stopped and resumed may have written a clip twice
                 good[i] &= c < 0 or c not in seen
@@ -199,9 +202,7 @@ class Shards:
         return self.take(torch.load(self.paths[k], map_location="cpu", mmap=True, weights_only=True), k, rows)
 
     def take(self, shard: dict, k: int, rows: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
-        latents, actions, back = shard["latents"][rows].clone(), shard["actions"][rows].float().clone(), torch.from_numpy(self.backwards[k][rows])
-        actions[back] = turn_round(actions[back])
-        return latents, actions
+        return shard["latents"][rows].clone(), self.corrected[k](shard["actions"][rows].float(), rows)
 
     def draw(self, count: int, device) -> tuple[torch.Tensor, torch.Tensor]:
         """A random batch; with a pool, some of its clips are exchanged first."""
@@ -262,6 +263,7 @@ def main() -> None:
     ap.add_argument("--move", type=int, default=2, help="largest random shift of a clip in latent cells")
     ap.add_argument("--holdout-users", type=float, default=0.2, help="share of the users whose clips only validate")
     ap.add_argument("--fix-mirrored", action="store_true", help="for a video model trained with this option")
+    ap.add_argument("--fix-wrist", action="store_true", help="for a video model trained with this option")
     ap.add_argument("--pool", type=int, default=0, help="clips held in RAM at a time (0: all)")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--val-clips", type=int, default=512)
@@ -275,17 +277,17 @@ def main() -> None:
         torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
+    fixes = (args.fix_mirrored, args.fix_wrist)
     inside = lambda clips: np.ones(len(clips), bool) if args.clips is None else (clips >= args.clips[0]) & (clips < args.clips[1])
     if args.val_latents is not None:
-        val = Shards([args.val_latents], fix_mirrored=args.fix_mirrored)
-        data = Shards(args.latents, args.plan, args.pool, use=lambda names, clips: inside(clips), seed=args.seed, fix_mirrored=args.fix_mirrored)
+        val = Shards([args.val_latents], fixes=fixes)
+        data = Shards(args.latents, args.plan, args.pool, use=lambda names, clips: inside(clips), seed=args.seed, fixes=fixes)
     else:
         every = np.unique([n.split("/")[0] for n in Shards(args.latents, args.plan, keep=1).names])
         held = np.random.default_rng(7).permutation(every)[: max(1, round(args.holdout_users * len(every)))]
         mine = lambda names: np.isin([n.split("/")[0] for n in names], held)
-        val = Shards(args.latents, args.plan, args.val_clips, use=lambda names, clips: mine(names), seed=1, fix_mirrored=args.fix_mirrored)
-        data = Shards(args.latents, args.plan, args.pool, use=lambda names, clips: ~mine(names) & inside(clips), seed=args.seed,
-                      fix_mirrored=args.fix_mirrored)
+        val = Shards(args.latents, args.plan, args.val_clips, use=lambda names, clips: mine(names), seed=1, fixes=fixes)
+        data = Shards(args.latents, args.plan, args.pool, use=lambda names, clips: ~mine(names) & inside(clips), seed=args.seed, fixes=fixes)
     _, std = load_action_stats()
     std_t = torch.from_numpy(std).float().to(device)
     c, h, w = val.latents.shape[1], *val.latents.shape[3:]

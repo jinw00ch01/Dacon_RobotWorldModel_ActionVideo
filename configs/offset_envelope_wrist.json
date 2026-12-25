@@ -1,0 +1,80 @@
+{
+ "lo": [
+  -2.6112,
+  -0.7938,
+  -1.2841,
+  -2.1957,
+  -2.5438,
+  -0.6229
+ ],
+ "hi": [
+  3.395,
+  0.8134,
+  1.2253,
+  1.4388,
+  3.4003,
+  1.8619
+ ],
+ "delta": 0.5,
+ "n_train_datasets": 116,
+ "turned_round": [
+  "paszea/so100_lego_2cam",
+  "sihyun77/mond_1",
+  "sihyun77/sihyun_3_17_2",
+  "sihyun77/sihyun_3_17_5",
+  "sihyun77/sihyun_main_2",
+  "sihyun77/sihyun_main_3",
+  "sihyun77/suho_3_17_1",
+  "sihyun77/suho_3_17_3",
+  "sihyun77/suho_main_2"
+ ],
+ "wrist_corrected": [
+  "356c/so100_duck_reposition_1",
+  "356c/so100_nut_sort_1",
+  "AndrejOrsula/lerobot_double_ball_stacking_random",
+  "FeiYjf/new_GtoR",
+  "FsqZ/so100_1",
+  "Odog16/so100_cube_drop_pick_v1",
+  "Odog16/so100_cube_stacking_v1",
+  "ZGGZZG/so100_drop0",
+  "aractingi/push_cube_offline_data",
+  "pierfabre/chicken",
+  "pierfabre/cow2",
+  "pierfabre/horse",
+  "pierfabre/pig2",
+  "pierfabre/pig3",
+  "pierfabre/rabbit",
+  "pierfabre/sheep",
+  "roboticshack/team13-three-balls-stacking",
+  "roboticshack/team13-two-balls-stacking",
+  "sihyun77/mond_1",
+  "sihyun77/sihyun_3_17_2",
+  "sihyun77/sihyun_main_2",
+  "sihyun77/sihyun_main_3",
+  "sihyun77/suho_3_17_1",
+  "sihyun77/suho_3_17_3",
+  "sihyun77/suho_main_2",
+  "tkc79/so100_lego_box_1",
+  "tkc79/so100_lego_box_2",
+  "triton7777/so100_dataset_mix",
+  "vladfatu/so100_above",
+  "vladfatu/so100_office"
+ ],
+ "mirror_images": [
+  "nbaron99/so100_pick_and_place4"
+ ],
+ "holdout_routed": [
+  "hold_000003",
+  "hold_000004",
+  "hold_000006",
+  "hold_000079",
+  "hold_000085",
+  "hold_000091",
+  "hold_000108",
+  "hold_000145",
+  "hold_000180"
+ ],
+ "holdout_windows": 192,
+ "holdout_flagged": [],
+ "max_holdout_fraction": 0.05
+}

@@ -33,8 +33,7 @@ from wmgen.c3 import clips as cl
 from wmgen.c3 import reader as rd
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
-from wmgen.c3.pose import POSE_NUMBERS, ActionInput, turned_robots
-from wmgen.mirrored import turn_round
+from wmgen.c3.pose import POSE_NUMBERS, ActionInput, Corrections
 from wmscore import data as wdata
 
 VAL_WINDOWS = wdata.REPO / "configs" / "splits" / "holdout_v1_val_windows.csv"
@@ -164,8 +163,8 @@ class MotionJudge:
     motion and not at fine detail, and a blurred estimate looks to it like the clips it was trained on.
     """
 
-    def __init__(self, path: Path, device, low: float, high: float, fix_mirrored: bool = False):
-        self.reader, self.low, self.high = rd.load(path, device, fix_mirrored), low, high
+    def __init__(self, path: Path, device, low: float, high: float, trained: dict):
+        self.reader, self.low, self.high = rd.load(path, device, trained), low, high
 
     def draw(self, shape: torch.Size, rng: torch.Generator, device) -> tuple[torch.Tensor, torch.Tensor]:
         level = self.low + (self.high - self.low) * torch.rand(shape[0], device=device, generator=rng)
@@ -258,8 +257,8 @@ class Mirror:
 
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
-          "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored",
-          "ema", "seed")
+          "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored", "fix_wrist",
+          "skip_frozen", "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -429,6 +428,10 @@ def parser() -> argparse.ArgumentParser:
                          "learns to follow the joint features alone (robots with another zero point)")
     ap.add_argument("--fix-mirrored", action="store_true",
                     help="read the training robots that count lift and elbow backwards (wmgen.mirrored) like the others")
+    ap.add_argument("--fix-wrist", action="store_true",
+                    help="the same for the training robots that count the wrist roll in their own way or were filmed in a mirror (wmgen.wrist)")
+    ap.add_argument("--skip-frozen", action="store_true",
+                    help="clips of videos that stand still although the commands move (configs/frozen_videos.json) do not count")
     ap.add_argument("--view", choices=["third_person_view", "ego_view"], default=wt.VIEW, help="camera sentence of the prompt")
     ap.add_argument("--joint-prob", type=float, default=0.0,
                     help="share of clips whose actions are noised like the video and have to be predicted too")
@@ -515,14 +518,14 @@ def main() -> None:
     vae = wt.Vae(args.snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32, parts="encode")
     val = None
     if args.val_every:
-        val_judge = MotionJudge(args.val_reader, device, 0.3, 0.3, args.fix_mirrored) if args.val_reader is not None else None
+        val_judge = MotionJudge(args.val_reader, device, 0.3, 0.3, vars(args)) if args.val_reader is not None else None
         val = Validation(vae, pd.read_csv(VAL_WINDOWS), args.train_root, height, width, args.val_clips, args.batch, action_input,
                          val_judge)
     if args.motion_loss and args.motion_reader is None:
         raise SystemExit("--motion-loss needs --motion-reader")
     if args.joint_prob and action_input.robot:
         raise SystemExit("--joint-prob only knows the noise scale of the joint features")
-    judge = MotionJudge(args.motion_reader, device, *args.motion_noise, args.fix_mirrored) if args.motion_loss else None
+    judge = MotionJudge(args.motion_reader, device, *args.motion_noise, vars(args)) if args.motion_loss else None
     action_std = torch.from_numpy(wdata.load_action_stats()[1]).float()
     store = wt.pick_store(device) if args.store == "auto" else args.store
     lora = tw.LoraSet(tw.C3Config.from_json(args.snapshot / "transformer" / "config.json"), args.rank)
@@ -566,7 +569,8 @@ def main() -> None:
     grid = wt.make_scheduler(30, args.shift).sigmas[:-1].float()
     latents = LatentLog(args.save_latents)
     rms = torch.tensor(FEATURE_RMS, device=device)
-    backwards = turned_robots(plan) if args.fix_mirrored else None
+    corrected = Corrections(plan["names"], args.fix_mirrored, args.fix_wrist)
+    frozen = torch.from_numpy(cl.frozen_clips(plan)) if args.skip_frozen else None
     start = saved = mark = time.time()
     mark_seen, waited, losses, bins, joint_losses, motion_losses, rows = seen, 0.0, [], {}, [], [], []
     before, end, paces = seen, planned or args.samples, []  # clips seen at the last optimizer step, where the run is to end, its speed
@@ -579,8 +583,7 @@ def main() -> None:
         b = len(x0)
         used = torch.rand(b, device=device, generator=rng) >= args.action_dropout
         recorded = actions  # as in the files
-        if backwards is not None and backwards[clips].any():
-            actions = torch.where(backwards[clips][:, None, None], turn_round(actions), actions)
+        actions = corrected(actions, plan["dataset"][clips.numpy()])
         feats = action_input.features(actions).to(device) * used[:, None, None]
         sigma = wt.sample_sigma(b, device, args.shift, args.grid_prob, grid, rng)
         noise = torch.randn(x0.shape, device=device, generator=rng)
@@ -601,7 +604,7 @@ def main() -> None:
             told = used if noisy is None else used & ~noisy
         if args.pose_dropout and action_input.robot:  # the last draw, so that all others stay those of a run without it
             feats[torch.rand(b, device=device, generator=rng) < args.pose_dropout, :, :POSE_NUMBERS] = 0
-        errors = []
+        errors, counts = [], None if frozen is None else (~frozen[clips]).float().to(device)
 
         def loss_fn(v: torch.Tensor, v_act: torch.Tensor | None = None) -> torch.Tensor:
             e = (v.float() - target).pow(2).mean(dim=(1, 2, 3, 4))
@@ -614,7 +617,7 @@ def main() -> None:
                 e_motion = judge(v, xt, sigma, want, drawn) * told
                 motion_losses.append((e_motion.sum().detach(), told.sum()))
                 e = e + args.motion_loss * e_motion
-            return e.mean() / args.accum
+            return (e if counts is None else e * counts).mean() / args.accum
 
         model.loss_backward(xt, sigma, feats, loss_fn, keep=keep, noisy=noisy)
         seen += b
