@@ -61,14 +61,19 @@ def free_shards():
 
 
 def score(prefix, holdout, arms, threads=3):
-    """-> {(arm, idm): per-window table}, computed by parallel score_arms processes."""
+    """-> {(arm, idm): per-window table}, computed by parallel score_arms processes. Arms with scores newer than their videos keep
+    them, also those of a run with another number of processes."""
+    from tools.verify.score_arms import finished
+
+    final = lambda a, m: os.path.join(SCORES, f"{prefix}_{a}_{m}_cpu.csv")
+    todo = {a: d for a, d in arms.items() if not finished([final(a, m) for m in IDMS], d)}
     shards = free_shards()
     cmd = [sys.executable, os.path.join(HERE, "score_arms.py"), "--holdout", holdout, "--prefix", prefix, "--threads", str(threads)]
-    cmd += [f"--arm={a}={d}" for a, d in arms.items()]
-    procs = [subprocess.Popen([*cmd, "--shard", f"{k}/{shards}"], creationflags=NO_WINDOW) for k in range(shards)]
+    cmd += [f"--arm={a}={d}" for a, d in todo.items()]
+    procs = [subprocess.Popen([*cmd, "--shard", f"{k}/{shards}"], creationflags=NO_WINDOW) for k in range(shards if todo else 0)]
     if any([p.wait() for p in procs]):
         raise SystemExit(f"scoring {prefix} failed")
-    return {(a, m): table(os.path.join(SCORES, f"{prefix}_{a}_{m}_cpu.csv")) for a in arms for m in IDMS}
+    return {(a, m): table(final(a, m)) for a in arms for m in IDMS}
 
 
 def baselines():
@@ -199,10 +204,10 @@ def written_newer(root, clip):
     return same_file(root, NEW64) or (same_file(root, EVAL) and int(clip[-6:]) >= 154)
 
 
-def expected_notes(root, mode, trained, converts, last=None):
+def expected_notes(root, mode, trained, converts, last=None, without=()):
     """How the commands of every clip have to be read (docs/STATUS.md 6, 29, 31, 40 and 41, written here from the text), in the words
     of gen_stats.json. trained: the settings of the model's training. converts: does the pipeline rewrite commands that are
-    written the newer way? last: only the last clips, all that a resumed run records."""
+    written the newer way? last: only the last clips, all that a resumed run records. without: clips that the model did not get."""
     from wmgen.mirrored import looks_mirrored, turn_round
 
     stats = read_json(REPO, "open", "data", "train", "so100_action_statistics.json")
@@ -211,8 +216,9 @@ def expected_notes(root, mode, trained, converts, last=None):
     env = read_json(REPO, "configs", f"offset_envelope{ranges}.json")
     low, high = np.array(env["lo"]) - env["delta"], np.array(env["hi"]) + env["delta"]
     routed, newer, turned, hidden = {}, [], [], []
-    for f in sorted(os.listdir(os.path.join(root, "actions")))[-last if last else None:]:
-        clip, a = os.path.splitext(f)[0], np.load(os.path.join(root, "actions", f)).astype(float)
+    names = [os.path.splitext(f)[0] for f in sorted(os.listdir(os.path.join(root, "actions")))]
+    for clip in [n for n in names if n not in without][-last if last else None:]:
+        a = np.load(os.path.join(root, "actions", clip + ".npy")).astype(float)
         if mode != "keep" and converts and written_newer(root, clip):
             a[:, 1], a[:, 2], a[:, 4] = 90 - a[:, 1], a[:, 2] + 90, -a[:, 4]
             newer.append(clip)
@@ -230,21 +236,22 @@ def expected_notes(root, mode, trained, converts, last=None):
             **({"turned": turned, "pose_hidden": hidden, "mirrored_at": MIRRORED_AT} if pose else {})}
 
 
-def check_settings(folder, model, want, root=None, trained=None):
+def check_settings(folder, model, want, root=None, trained=None, made="raw", without=()):
     """-> problems: what gen_stats.json says about the videos in folder against the registered settings, and against the
-    reading of the commands in root. trained: see expected_notes; None for v5, whose generator converts only when told to."""
-    g = {"newer": [], **read_json(folder, "raw", "gen_stats.json")}
+    reading of the commands in root. trained, without: see expected_notes; trained is None for v5, whose generator converts only
+    when told to. made: the folder in it with that file."""
+    g = {"newer": [], **read_json(folder, made, "gen_stats.json")}
     if root:
         converts = trained is not None or bool(want.get("convert_newer"))
-        want = {**want, **expected_notes(root, want["abs_mode"], trained or {}, converts, g["n"])}
+        want = {**want, **expected_notes(root, want["abs_mode"], trained or {}, converts, g["n"], without)}
     bad = [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
         bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
     return bad
 
 
-def check_eval(sub, anchor, model, want, trained):
-    """-> (problems, facts) of the eval build."""
+def check_eval(sub, anchor, how_made):
+    """-> (problems, facts) of the eval build. how_made: folder -> problems with how its videos were generated."""
     from tools.verify.qa_sheet import check, cv2, read_video
 
     bad, facts = [], {}
@@ -263,7 +270,7 @@ def check_eval(sub, anchor, model, want, trained):
     if wrong := [i for i, r in qa.items() if r["n_frames"] != 16 or r["frame0_psnr"] < 52]:  # 52.02 in every submission so far
         bad.append(f"{len(wrong)} videos without 16 frames or not starting from the input image, e.g. {wrong[:3]}")
 
-    bad += check_settings(sub, model, {**want, "abs_mode": "auto"}, EVAL, trained)
+    bad += how_made(sub)
     if anchor == "t20":
         a, b = (read_json(s, "anchor_t20", "anchor.json")["params"] for s in (sub, EARLIER))
         if a != b:
@@ -370,7 +377,8 @@ def main():
     while os.path.getsize(csv) != size:  # still being written
         size = os.path.getsize(csv)
         time.sleep(30)
-    bad, report["eval"] = check_eval(args.submission, ours["anchor"], model, want, trained)
+    bad, report["eval"] = check_eval(args.submission, ours["anchor"],
+                                     lambda folder: check_settings(folder, model, {**want, "abs_mode": "auto"}, EVAL, trained))
     report["problems"] += bad
     save("done")
     return 1 if report["problems"] else 0

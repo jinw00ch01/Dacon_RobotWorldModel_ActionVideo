@@ -112,7 +112,7 @@ def build(sub):
     """-> (problems, report)"""
     base = vs.read_json(vs.BASE, "raw", "gen_stats.json")
     want = {**vs.SETTINGS, "adapter_step": base["adapter_step"], "convert_newer": True}
-    bad, facts = vs.check_eval(sub, "t20", base["adapter"], want, None)
+    bad, facts = vs.check_eval(sub, "t20", lambda folder: vs.check_settings(folder, base["adapter"], {**want, "abs_mode": "auto"}, vs.EVAL))
     ids = sorted(f[:-4] for f in os.listdir(os.path.join(vs.EVAL, "images")))
     newer = {i for i in ids if vs.written_newer(vs.EVAL, i)}
     still = {i for i in newer if np.ptp(commands(vs.EVAL, i), axis=0).max() < 0.05}
