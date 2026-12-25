@@ -29,10 +29,11 @@ from wmgen.c3.stage import movement
 from wmgen.v4_gate import baseline_full
 from wmgen.v5_gate import anchor_choice
 from wmgen.v5_run import FULL, SH, SUB64, claim, gen_anchor, n_mp4
+from wmscore.data import load_action_stats
 
 GENERATOR, FLAGS = "wmgen.arm.gen", ["--abs-mode", "keep"]
 MIN_GAIN = 0.015  # of T, the mean over both IDMs
-MIN_MOVEMENT = 0.9  # of the reference's
+MIN_FOLLOWED = 0.9  # of the reference's share of the commanded motion, see `motion`
 LEVELS = (0.9, 0.75, 0.6)  # of the noise from which rough videos are drawn again
 MIN_BETTER = 0.005  # of T, against the rough videos as they are
 COLUMNS = ["dino", "r3d", "action", "visual", "T"]
@@ -58,13 +59,29 @@ def score(videos: Path, windows: Path, dst: Path) -> None:
             run("wmscore.score", "--pred", str(videos), "--holdout", str(windows), "--idm", str(idm), "--out", str(out), "--save-pred")
 
 
-def differences(found: dict[str, pd.DataFrame], known: dict[str, pd.DataFrame], moved: pd.Series, usual: pd.Series, ids: list[str]) -> dict:
+def motion(readings: Path) -> pd.DataFrame:
+    """What an IDM read from each video (wmscore.score --save-pred), relative to the first frame in z units: `moved`, the mean size of
+    it, and its products `along` with the commanded motion and `asked`, those of the commanded motion with itself. The sum of `along`
+    over the sum of `asked` is the share of the commands that the videos follow. Trembling adds to `moved`, but not to the share."""
+    read, (_, std) = np.load(readings), load_action_stats()
+    rows = {}
+    for i in read.files:
+        commands = np.load(FULL / "actions" / f"{i}.npy")
+        asked, seen = (commands - commands[:1]) / std, read[i] - read[i][:1]
+        rows[i] = {"along": float((seen * asked).sum()), "asked": float((asked * asked).sum())}
+    return pd.DataFrame(rows).T.assign(moved=movement(readings))
+
+
+def differences(found: dict[str, pd.DataFrame], known: dict[str, pd.DataFrame], moved: pd.DataFrame, usual: pd.DataFrame, ids: list[str]) -> dict:
     """Rough videos minus the reference over these windows: mean, standard error, and 95% intervals from drawing windows and from
-    drawing uploaders, whose windows are alike. T is the mean over both IDMs."""
+    drawing uploaders, whose windows are alike. T is the mean over both IDMs. movement, followed: how much moves, and the share of the
+    commands that the videos follow, both as multiples of the reference's."""
     d = {m: found[m].loc[ids] - known[m].loc[ids, found[m].columns] for m in IDMS}
     values = {"T": sum(x["T"] for x in d.values()) / len(d), "visual": d["idm_v2"]["visual"], **{f"action_{m}": x["action"] for m, x in d.items()}}
     users = pd.read_csv(FULL / "windows.csv").set_index("sample_id")["user"].loc[ids].to_numpy(str)
-    return {"windows": len(ids), "uploaders": len(set(users)), "movement": float(moved[ids].mean() / usual[ids].mean()),
+    share = lambda m: float(m.along[ids].sum() / m.asked[ids].sum())
+    return {"windows": len(ids), "uploaders": len(set(users)), "movement": float(moved.moved[ids].mean() / usual.moved[ids].mean()),
+            "share": share(moved), "followed": share(moved) / share(usual),
             **{k: {"mean": float(x.mean()), "se": float(x.std(ddof=1) / np.sqrt(len(x))), "ci95": bootstrap_ci(x.to_numpy()),
                    "uploaders_ci95": cluster_ci(x.to_numpy(), users)} for k, x in values.items()}}
 
@@ -91,8 +108,8 @@ def measure(finder: Path, windows: Path, out: Path, ids: list[str], flags: list[
     choice = anchor_choice(out)
     name = f"full_v5{choice['suffix']}"
     found = tables(out / name)
-    moved = movement(out / f"{name}_idm_v2.idm_pred.npz")
-    usual = movement(FALLBACKS[FULL.name].parent / "reference_idm_v2.idm_pred.npz")
+    moved = motion(out / f"{name}_idm_v2.idm_pred.npz")
+    usual = motion(FALLBACKS[FULL.name].parent / "reference_idm_v2.idm_pred.npz")
     without = json.loads((out / "full" / "raw" / "gen_stats.json").read_text(encoding="utf-8"))["not_trusted"]
     return {"anchor": choice["anchor"], "without_camera": [i for i in without if i in ids],
             **differences(found, {m: baseline_full(m) for m in IDMS}, moved, usual, ids)}
@@ -111,22 +128,22 @@ def look(args: argparse.Namespace) -> dict:
 
 def repaint(args: argparse.Namespace) -> dict:
     """Each model and noise level against the rough videos of `look` as they are, all with anchor t20. The best is worth it only if T
-    is lower by more than MIN_BETTER and the arm still moves. as_candidate: the condition of `look` for these videos."""
+    is lower by more than MIN_BETTER and the arm still follows the commands. as_candidate: the condition of `look` for these videos."""
     plain, ids, out, moves = tables(args.out / "full_v5"), windows_of(SUB64), {}, {}
-    before = movement(args.out / "full_v5_idm_v2.idm_pred.npz")
+    before = motion(args.out / "full_v5_idm_v2.idm_pred.npz")
     cameras = args.out / "full" / "raw" / "cameras.json"
     for way in (f"{painter} {s}" for painter in args.painters for s in LEVELS):
         painter, s = way.split()
         folder = args.out / f"{painter}_{s}"
         _, anchored = gen_anchor(GENERATOR, args.finder, SUB64, folder, [*FLAGS, "--repaint", s, "--painter", painter, "--cameras", str(cameras)])
         score(anchored, SUB64, folder / "scores")
-        moves[way] = movement(folder / "scores_idm_v2.idm_pred.npz")
+        moves[way] = motion(folder / "scores_idm_v2.idm_pred.npz")
         out[way] = differences(tables(folder / "scores"), plain, moves[way], before, ids)
         print(json.dumps({way: out[way]}), flush=True)
-    usual = movement(FALLBACKS[FULL.name].parent / "reference_idm_v2.idm_pred.npz")
+    usual = motion(FALLBACKS[FULL.name].parent / "reference_idm_v2.idm_pred.npz")
     best = min(out, key=lambda way: out[way]["T"]["mean"])
     against = differences(tables(args.out / best.replace(" ", "_") / "scores"), {m: baseline_full(m) for m in IDMS}, moves[best], usual, ids)
-    worth = out[best]["T"]["mean"] < -MIN_BETTER and against["movement"] >= MIN_MOVEMENT
+    worth = out[best]["T"]["mean"] < -MIN_BETTER and against["followed"] >= MIN_FOLLOWED
     return {"ways": out, "best": best, "chosen": best if worth else None, "reference": against,
             "as_candidate": worth and against["T"]["mean"] <= -MIN_GAIN and surely_lower(against["T"])}
 
@@ -138,7 +155,7 @@ def gate(args: argparse.Namespace) -> dict:
     claim(args.out, settings)
     seen = set(windows_of(SUB64))
     d = measure(args.finder, FULL, args.out, [i for i in windows_of(FULL) if i not in seen], flags)
-    passed = d["T"]["mean"] <= -MIN_GAIN and lower_everywhere(d["T"]) and d["visual"]["mean"] <= 0 and d["movement"] >= MIN_MOVEMENT
+    passed = d["T"]["mean"] <= -MIN_GAIN and lower_everywhere(d["T"]) and d["visual"]["mean"] <= 0 and d["followed"] >= MIN_FOLLOWED
     return {**d, "flags": flags, "PASS": bool(passed)}
 
 
