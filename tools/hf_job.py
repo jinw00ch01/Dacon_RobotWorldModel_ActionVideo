@@ -2,7 +2,9 @@
 
 python -m tools.hf_job pack open.zip train.tar
     A tar of data/train and nothing else: the evaluation inputs and the submission kit stay on this computer (rules 3, 7).
-    It goes to the private bucket as train.tar, and the state to start from (wmgen.c3.carry_on put) as the folder c3/<name>:
+    It goes to a bucket as train.tar, and the state to start from (wmgen.c3.carry_on put) as the folder c3/<name>. A new bucket
+    is public unless --private is given. This one holds competition data, so it must be private before anything is copied:
+    hf buckets create <account>/dacon-wm --private
     hf buckets cp train.tar hf://buckets/<account>/dacon-wm/train.tar
     hf buckets sync "G:/내 드라이브/dacon_wm/c3/n2" hf://buckets/<account>/dacon-wm/c3/n2
 python -m tools.hf_job start --bucket <account>/dacon-wm --commit <pushed commit> [--check] [--submit]
