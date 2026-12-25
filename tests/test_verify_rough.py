@@ -161,7 +161,6 @@ class RulesTest(unittest.TestCase):
             self.assertEqual((["--" + source], flags), ([folder], others))
         self.assertEqual(set(vr.PAINTERS), set(stage.PAINTERS))
 
-    @mock.patch.object(vr, "DRAWS", 20000)
     def test_which_finder(self):
         near, others, large, right = dict.fromkeys(vr.TWO_ARMS, 39.0), {"a": 10.0, "b": 20.0}, *vr.TWO_ARMS
         first = {"median": {large: 300.0, right: 18.0, **others}, "far": {large: 0.68, right: 0.34}, "told": [0.9, 0.1]}
@@ -185,6 +184,7 @@ class RulesTest(unittest.TestCase):
                 (Path(d) / "rough_finder.json").write_text(json.dumps({"verdict": {"taken": taken}}))
                 self.assertEqual(vr.the_finder(), used)
 
+    @mock.patch.object(vr, "DRAWS", 20000)
     def test_windows_of_one_robot_are_not_independent(self):
         rng = np.random.default_rng(2)
         by_robot = pd.Series(np.tile(rng.normal(size=12), 16) + 1e-3 * rng.normal(size=192), IDS)
