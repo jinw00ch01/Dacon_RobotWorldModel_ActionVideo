@@ -1,5 +1,5 @@
 {
- "about": "Training videos whose picture stands still while the joint commands move: the same mp4 (md5 32bc1c84...) is filed under 46 episodes of one dataset. Found by comparing all 11,132 training videos (docs/STATUS.md 41).",
+ "about": "Training videos whose picture stands still while the joint commands move: episodes 4 to 49 of one dataset. Episodes 3 to 48 are the same mp4 (md5 32bc1c84...), 49 is another still one; 3 is not listed because its commands do not move either. Found by comparing all 11,132 training videos (docs/STATUS.md 41).",
  "videos": [
   "Gano007/so100_medic/videos/chunk-000/observation.images.image/episode_000004.mp4",
   "Gano007/so100_medic/videos/chunk-000/observation.images.image/episode_000005.mp4",
