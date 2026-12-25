@@ -345,6 +345,13 @@ class FinderTest(unittest.TestCase):
                 self.assertEqual((last.shape, bool(last.std() < 1)), ((240, 320, 3), plain))
                 stats = json.loads((data / "made" / "gen_stats.json").read_text())
                 self.assertEqual((stats["not_trusted"], stats["n"]), (["one"] if plain else [], 1))
+                again, calls = data / f"again{used}", []
+                argv[argv.index("--out") + 1] = str(again / "videos")
+                with mock.patch.object(sys, "argv", [*argv, "--repaint", "0.75"]), mock.patch.object(gen, "run", lambda *a: calls.append(a)):
+                    gen.main()  # the rough video is only the start of the model's own, which nobody makes here
+                self.assertEqual([(again / d / "one.mp4").exists() for d in ("videos", "rough")], [plain, not plain])
+                self.assertEqual((calls[0][0], calls[0][calls[0].index("--repaint") + 1], calls[0][calls[0].index("--jump") + 1]),
+                                 ("wmgen.gen_cosmos_ac", str(again / "rough"), "0.75"))
 
     def test_errors_of_a_found_camera(self):
         q, camera = measured(commands()), camera_above()

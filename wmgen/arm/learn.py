@@ -68,17 +68,23 @@ def ahead(frames: Frames, batch: int, steps: int, seed: int):
     rng, out = np.random.default_rng(seed), queue.Queue(4)
 
     def work():
-        with ThreadPoolExecutor(4) as pool:
-            for _ in range(steps):
-                sets = rng.integers(0, len(frames.by), batch)
-                first = np.array([rng.choice(frames.by[d]) for d in sets])
-                same = rng.random(batch) < 0.4
-                other = np.array([rng.choice(frames.by[d if s else rng.integers(0, len(frames.by))]) for d, s in zip(sets, same)])
-                out.put((frames.batch(first, pool), frames.batch(other, pool)["x"]))
+        try:
+            with ThreadPoolExecutor(4) as pool:
+                for _ in range(steps):
+                    sets = rng.integers(0, len(frames.by), batch)
+                    first = np.array([rng.choice(frames.by[d]) for d in sets])
+                    same = rng.random(batch) < 0.4
+                    other = np.array([rng.choice(frames.by[d if s else rng.integers(0, len(frames.by))]) for d, s in zip(sets, same)])
+                    out.put((frames.batch(first, pool), frames.batch(other, pool)["x"]))
+        except Exception as e:  # the training would wait for ever
+            out.put(e)
 
     threading.Thread(target=work, daemon=True).start()
     for _ in range(steps):
-        yield out.get()
+        got = out.get()
+        if isinstance(got, Exception):
+            raise got
+        yield got
 
 
 def turns(yaw: torch.Tensor, pitch: torch.Tensor, roll: torch.Tensor) -> torch.Tensor:
