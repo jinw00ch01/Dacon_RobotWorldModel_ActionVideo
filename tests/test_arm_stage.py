@@ -18,10 +18,11 @@ USER = {i: f"u{k % 4}" for k, i in enumerate(IDS)}
 
 class ArmStageTest(unittest.TestCase):
     def run_stage(self, what: str, gain: float, spread: float = 0.01, movement: float = 1.0, levels: tuple = (0, 0, 0, 0, 0, 0),
-                  more: tuple = (), carried_by: tuple = (), before: float | None = None) -> tuple[dict, list[str]]:
+                  more: tuple = (), carried_by: tuple = (), before: float | None = None, second: list[str] | None = None) -> tuple[dict, list[str]]:
         """gain: how much lower the action error of the rough videos is in the windows that decide, in the others it is higher.
         levels: the same for the two models and three noise levels of `repaint`, on top of it. carried_by: uploaders u0 to u3 who alone
-        have the gain, so much larger that the mean is the same. before: the gain of an earlier gate, whose videos have to be beaten."""
+        have the gain, so much larger that the mean is the same. before: the gain of an earlier gate, whose videos have to be beaten.
+        second: windows in which a new judge has chosen another arm; the others are as in the earlier gate."""
         calls, rng = [], np.random.default_rng(0)
         decides = IDS[8:] if what == "gate" else SHOWN
         again = {f"{painter}_{s}": g for (painter, s), g in zip(((p, s) for p in stage.PAINTERS for s in stage.LEVELS), levels)}
@@ -64,14 +65,19 @@ class ArmStageTest(unittest.TestCase):
                         finished = [i for i in (IDS[1], IDS[9]) if i in ids]
                         for i in finished:
                             (out / f"{i}.mp4").write_text("final")
-                        (out.parent / "gen_stats.json").write_text(json.dumps({"not_trusted": finished, "finished": finished}))
+                        chosen = {} if second is None else {"second": [i for i in second if i in ids]}
+                        (out.parent / "gen_stats.json").write_text(json.dumps({"not_trusted": finished, "finished": finished, **chosen}))
                 elif module == "wmscore.score":
                     dst, ref = Path(opts["--out"]), "reference" in Path(opts["--out"]).name
                     ids = IDS if Path(opts["--holdout"]).name == "full" else SHOWN
                     moves = np.zeros((16, 6))  # the first joint does what it is told, as far as `movement` says, and the second trembles
                     moves[1:, 0], moves[1::2, 1] = 0.4 if ref else 0.4 * movement, 0.3 if ref else 0.1
                     np.savez(dst.with_suffix(".idm_pred.npz"), **{i: moves for i in ids})
-                    table(ids, 0 if ref else gain + again.get(dst.parent.name, 0)).to_csv(dst.with_suffix(".csv"), index=False)
+                    scores = table(ids, 0 if ref else gain + again.get(dst.parent.name, 0))
+                    if second is not None and not ref:
+                        old = pd.read_csv(d / "earlier" / dst.with_suffix(".csv").name)
+                        scores = scores.where(scores["sample_id"].isin(second), old)
+                    scores.to_csv(dst.with_suffix(".csv"), index=False)
 
             def earlier(folder):  # the files of a gate that has been there before, for all windows
                 for part in ("full_v5", "full_v5raw"):
@@ -82,6 +88,7 @@ class ArmStageTest(unittest.TestCase):
                         np.savez(folder / f"{part}_{idm}.idm_pred.npz", **{i: moves for i in IDS})
                         action = [0.5 - before + spread * rng.normal() for _ in IDS]
                         table(IDS, 0).assign(action=action).to_csv(folder / f"{part}_{idm}.csv", index=False)
+                (folder / "full" / "raw" / "gen_stats.json").write_text("{}")
                 return ["--against", *[str(folder)] * (2 if what == "draw" else 1)]
 
             def known(idm):
@@ -162,6 +169,24 @@ class ArmStageTest(unittest.TestCase):
         self.assertAlmostEqual(r["T"]["mean"], -0.06, delta=0.006)
         r, calls = self.run_stage("gate", 0.10, more=("--drawer", "p1"), before=0.10)  # good, but not better
         self.assertEqual((r["PASS"], calls[-1]), (False, "wmscore.score"))
+
+    def test_gate_of_a_new_judge(self):
+        """Only the windows with another arm than before count against the earlier gate, and there have to be some of them."""
+        more = ("--judge", "j1", "--like", "r0_n1", "--level", "0.75", "--painter", "n1")
+        r, calls = self.run_stage("gate", 0.20, more=more, before=0.10, second=[*IDS[2:4], *IDS[10:15]])
+        self.assertEqual((r["PASS"], r["flags"][2:6], calls[-1]), (True, list(more[:4]), "wmgen.v5_run"))
+        self.assertEqual((r["other_arm"]["windows"], r["other_arm"]["sure"]), (IDS[10:15], True))
+        self.assertAlmostEqual(np.mean(list(r["other_arm"]["T"].values())), -0.04, delta=0.01)
+        self.assertGreater(r["against"]["T"]["mean"] + stage.SURE * r["against"]["T"]["se"], -0.02)
+        for change in ({"second": IDS[10:13]}, {"second": IDS[10:15], "gain": 0.09}, {"second": IDS[10:14], "spread": 0.4}):  # few, worse, not sure
+            r, calls = self.run_stage("gate", **{"gain": 0.20, "more": more, "before": 0.10, **change})
+            self.assertEqual((r["PASS"], r["other_arm"]["sure"], calls[-1]), (False, False, "wmscore.score"), change)
+
+    def test_few_windows(self):
+        x = pd.Series([-0.03, -0.01, -0.02, -0.04])  # 3.9 standard errors
+        self.assertTrue(stage.surely_lower_few(x))
+        self.assertFalse(stage.surely_lower_few(x[:3]))
+        self.assertFalse(stage.surely_lower_few(x + 0.005))  # 3.1, and four windows need 3.2
 
     def test_a_gain_from_one_uploader_does_not_pass(self):
         r, _ = self.run_stage("gate", 0.10, carried_by=("u0",))

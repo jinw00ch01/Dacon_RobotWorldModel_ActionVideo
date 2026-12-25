@@ -5,14 +5,16 @@ The camera of every clip is found in its image (wmgen.arm.look), and the arm of 
 
 python -m wmgen.arm.gen --adapter <finder.pt> --eval-root <folder with images/ and actions/> --out <folder for videos>
 --cameras <cameras.json> of an earlier run instead of looking again. Next to the folder for the videos: cameras.json, gen_stats.json.
+With --judge the network of wmgen.arm.match chooses between the arm that is found first and another one.
 With --drawer the network of wmgen.arm.paint draws the arm of the rough videos properly.
 With --repaint the rough videos, or what the drawer has made of them, only are the start: a video model (--painter) draws them again
 from this noise level, so that the arm stays where they have it, but looks like an arm that has turned, and moved things and shadows
-can appear.
+can appear. With --like it leaves alone the clips whose rough video is the same file as in an earlier run with the same settings.
 """
 from __future__ import annotations
 
 import argparse
+import filecmp
 import hashlib
 import json
 import shutil
@@ -41,6 +43,8 @@ FALLBACKS = {  # name of the eval root -> submission 5's videos of its clips; ev
     "eval": SH / "submissions" / "sub5_newer" / "anchor_t20" / "videos",
 }
 DRAWERS = {"p1": SH / "arm" / "paint1" / "paint.pt"}
+JUDGES = {"j1": SH / "arm" / "match" / "judge.pt"}
+EARLIER = {"r0_n1": (SH / "arm_gates" / "r0_n1", SH / "submissions" / "arm_r0_n1")}  # a gate and its submission, see --like
 PAINTERS = {  # who draws rough videos again: program, adapter, its options for the folder with them and for the noise level, others
     "sub5": ("wmgen.gen_cosmos_ac", ADAPTER, "--repaint", "--jump",  # as in sub5_newer
              ["--guidance", "3", "--steps", "30", "--seed", "0", "--abs-mode", "auto", "--convert-newer"]),
@@ -53,9 +57,9 @@ class Maker:
     """The rough video of one clip, in the folder `made`, and the record of its camera. all_clips: also with a camera that is not
     trusted."""
 
-    def __init__(self, finder: Path | None, known: dict, all_clips: bool, root: Path, made: Path, device: str, threads: int = 2):
+    def __init__(self, finder: Path | None, known: dict, all_clips: bool, root: Path, made: Path, device: str, judge: Path | None = None, threads: int = 2):
         torch.set_num_threads(threads)
-        self.seer = look.Looker(finder, device) if finder is not None else None
+        self.seer = look.Looker(finder, device, judge=judge) if finder is not None else None
         self.known, self.all_clips, self.root, self.made = known, all_clips, root, made
 
     def __call__(self, name: str) -> tuple[str, dict]:
@@ -67,6 +71,19 @@ class Maker:
             video, _ = rough.rough_video(picture, q + zero, camera, picture.shape[:2], source=1)
             write_mp4(video.numpy(), self.made / f"{name}.mp4")
         return name, found
+
+
+def made_before(name: str, raw: Path, stats: dict) -> Path:
+    """Where the videos of an earlier gate or its submission lie that belong to this run's folder `raw`: the same clips, made in the same way."""
+    gate, submission = EARLIER[name]
+    folder = next((f for f in (gate / raw.parent.name / raw.name, submission / raw.name) if (f / "gen_stats.json").exists()), None)
+    if folder is None:
+        raise SystemExit(f"{name} has no videos for {raw}")
+    old = json.loads((folder / "gen_stats.json").read_text(encoding="utf-8"))
+    keys = ("adapter", "fallback", "n", "newer", "turned", "sure_points", "drawer_sha256", "repaint", "model", "flags")
+    if other := {k: (old.get(k), stats.get(k)) for k in keys if old.get(k) != stats.get(k)}:
+        raise SystemExit(f"{folder} was made with other settings (then, now): {other}")
+    return folder
 
 
 def begin(*args) -> None:
@@ -85,7 +102,9 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--fallback", default=None, help="folder with a video <id>.mp4 of every clip, or none: every clip gets a rough video")
     ap.add_argument("--cameras", type=Path, default=None)
+    ap.add_argument("--judge", choices=JUDGES, default=None, help="network that chooses between two arms in the picture")
     ap.add_argument("--drawer", choices=DRAWERS, default=None, help="network that draws the arm of the rough videos properly")
+    ap.add_argument("--like", choices=EARLIER, default=None, help="with --repaint: use the videos of this gate again where the rough ones are the same")
     ap.add_argument("--repaint", type=float, default=0.0, help="noise level from which a model draws the rough videos again (0: they stay)")
     ap.add_argument("--painter", choices=PAINTERS, default="sub5", help="which model does that")
     ap.add_argument("--abs-mode", default=None, help="taken from wmgen.v5_run; the geometry always needs the readings as they are")
@@ -95,6 +114,8 @@ def main() -> None:
     if args.fallback is None and args.eval_root.name not in FALLBACKS:
         raise SystemExit(f"which videos are for the clips of {args.eval_root.name} without a camera? --fallback <folder>, or none")
     fallback = FALLBACKS[args.eval_root.name] if args.fallback is None else None if args.fallback == "none" else Path(args.fallback)
+    if args.judge and args.cameras or args.like and not args.repaint:
+        raise SystemExit("--judge is for looking, not for cameras that are known, and --like for videos that are drawn again")
     names = sorted(p.stem for p in (args.eval_root / "images").glob("*.png"))
     if fallback is not None and (missing := [n for n in names if not (fallback / f"{n}.mp4").exists()]):
         raise SystemExit(f"{fallback} has no video of {missing[:3]}")
@@ -106,7 +127,8 @@ def main() -> None:
         folder.mkdir(parents=True, exist_ok=True)
     net = paint.load(DRAWERS[args.drawer], args.device) if args.drawer else None
     known = json.loads(args.cameras.read_text(encoding="utf-8")) if args.cameras else {}
-    setup, start = (None if args.cameras else args.adapter, known, fallback is None, args.eval_root, made, args.device), time.time()
+    judge = JUDGES[args.judge] if args.judge else None
+    setup, start = (None if args.cameras else args.adapter, known, fallback is None, args.eval_root, made, args.device, judge), time.time()
     if args.workers > 1:
         with get_context("spawn").Pool(args.workers, begin, setup) as pool:
             found = dict(pool.imap_unordered(one, names))
@@ -118,9 +140,16 @@ def main() -> None:
     stats = {"adapter": str(args.adapter), "cameras": str(args.cameras) if args.cameras else None, "fallback": str(fallback) if fallback else None,
              "n": len(names), "newer": newer, "turned": [n for n in names if n not in newer and looks_mirrored(counts[n], MIRRORED_AT)],
              "not_trusted": without, "finished": [] if fallback is None else without, "sure_points": look.SURE_POINTS,
+             **({"judge": str(judge), "judge_sha256": hashlib.sha256(judge.read_bytes()).hexdigest(), "second": [n for n in names if found[n]["second"]]}
+                if judge else {}),
              **({"drawer": str(DRAWERS[args.drawer]), "drawer_sha256": hashlib.sha256(DRAWERS[args.drawer].read_bytes()).hexdigest()}
                 if args.drawer else {}),
              **({"repaint": args.repaint, "model": str(PAINTERS[args.painter][1]), "flags": PAINTERS[args.painter][4]} if args.repaint else {})}
+
+    if args.like:
+        before = made_before(args.like, args.out.parent, stats)
+        same = filecmp.cmpfiles(made, before / made.name, [f"{n}.mp4" for n in names if n not in without], shallow=False)[0]  # in both folders
+        stats |= {"like": str(before), "kept": sorted(Path(f).stem for f in same)}
 
     def note() -> None:
         stats["sec_per_sample"] = round((time.time() - start) / max(len(names), 1), 2)
@@ -130,6 +159,8 @@ def main() -> None:
     note()  # before the last videos: whoever finds a video of every clip also finds which of them are finished
     for n in stats["finished"]:
         shutil.copyfile(fallback / f"{n}.mp4", drawn / f"{n}.mp4")
+    for n in stats.get("kept", []):
+        shutil.copyfile(before / "repainted" / "videos" / f"{n}.mp4", drawn / f"{n}.mp4")
     if net is not None:
         for n in names:
             if (made / f"{n}.mp4").exists():
