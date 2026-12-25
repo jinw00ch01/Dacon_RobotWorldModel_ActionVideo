@@ -167,11 +167,11 @@ def commands(root, clip):
     """The clip's commands in the way of counting that the geometry needs (docs/STATUS.md 29, 31 and 40)."""
     from wmgen.mirrored import looks_mirrored, turn_round
 
-    a = np.load(os.path.join(root, "actions", clip + ".npy")).astype(float)
-    if vs.written_newer(root, clip):
+    a = np.load(os.path.join(root, "actions", clip + ".npy"))  # changed in the file's own precision, as the generator does: the last
+    if vs.written_newer(root, clip):  # digit of a joint can decide which pixels GrabCut takes for the arm (12% of them in an eval clip)
         a[:, 1], a[:, 2], a[:, 4] = 90 - a[:, 1], a[:, 2] + 90, -a[:, 4]
-        return a, "newer"
-    return (turn_round(a), "turned") if looks_mirrored(a, vs.MIRRORED_AT) else (a, None)
+        return a.astype(float), "newer"
+    return (turn_round(a).astype(float), "turned") if looks_mirrored(a, vs.MIRRORED_AT) else (a.astype(float), None)
 
 
 def height(camera):
