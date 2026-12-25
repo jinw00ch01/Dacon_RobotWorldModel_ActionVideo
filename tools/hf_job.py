@@ -1,13 +1,17 @@
-"""The training N2 (docs/STATUS.md 42) as a paid Hugging Face job, for when Colab gives no GPU.
+"""The training N2 (docs/STATUS.md 42 and 46) as a paid Hugging Face job, for when Colab gives no GPU.
 
 python -m tools.hf_job pack open.zip train.tar
     A tar of data/train and nothing else: the evaluation inputs and the submission kit stay on this computer (rules 3, 7).
+    It goes to the private bucket as train.tar, and the state to start from (wmgen.c3.carry_on put) as the folder c3/<name>:
+    hf buckets cp train.tar hf://buckets/<account>/dacon-wm/train.tar
+    hf buckets sync "G:/내 드라이브/dacon_wm/c3/n2" hf://buckets/<account>/dacon-wm/c3/n2
 python -m tools.hf_job start --bucket <account>/dacon-wm --commit <pushed commit> [--check] [--submit]
-    Prints the job. With --submit it starts, and costs money from then on. The private bucket holds train.tar and gets the
-    state of the run every 25 minutes in c3/<name>, laid out like the Drive folder of colab/train_cosmos3_nano.ipynb.
+    Prints the job. With --submit it starts, and costs money from then on. It goes on from the state in c3/<name>, which it
+    replaces every 25 minutes, as colab/train_cosmos3_nano.ipynb does in Drive. Without a state it stops, unless --start-new
+    says to begin with the public weights. --take-over is for a job that follows another one within the hour.
     --check runs the preparation alone on the cheapest CPU machine and tries how the bucket takes a state.
 python -m tools.hf_job train --shared /shared
-    The command inside the job. The same job started again goes on from the state in the bucket.
+    The command inside the job.
 """
 from __future__ import annotations
 
@@ -28,6 +32,7 @@ PACKAGES = ["diffusers==0.40.0", "peft==0.21.2", "transformers==5.18.0", "accele
 PRICES = {"rtx-pro-6000": 2.75, "cpu-basic": 0.01}  # dollars an hour, `hf jobs hardware` on 2026-12-25
 TRAIN = "data/train/"
 SPARE = 20  # minutes for the preparation and the last save, on top of --hours
+SWITCHES = ("check", "start_new", "take_over")
 
 
 def pack(archive: Path, out: Path) -> int:
@@ -43,7 +48,8 @@ def pack(archive: Path, out: Path) -> int:
 
 def job(a: argparse.Namespace) -> list[str]:
     inside = ["python", "-m", "tools.hf_job", "train", "--shared", "/shared", "--name", a.name, "--first", str(a.first),
-              "--samples", str(a.samples), "--hours", str(a.hours), *(["--check"] if a.check else [])]
+              "--samples", str(a.samples), "--hours", str(a.hours),
+              *(f"--{x.replace('_', '-')}" for x in SWITCHES if getattr(a, x))]
     steps = ["apt-get -qq update", "apt-get -qq install -y git > /dev/null", f"git clone -q {REPOSITORY} /work/repo",
              "cd /work/repo", f"git checkout -q {a.commit}", " ".join(inside)]
     return ["jobs", "run", "--detach", "--flavor", flavor(a), "--timeout", f"{minutes(a)}m", "--name", f"dacon-{a.name}",
@@ -59,11 +65,19 @@ def minutes(a: argparse.Namespace) -> int:  # the job is stopped after this long
 
 
 def training(a: argparse.Namespace, root: Path, workers: int) -> list[str]:
+    """The module and its options, chosen like in the notebook: from the state in the folder, else from the public weights."""
     from wmgen.c3.n1 import DECIDED
-    return ["--out", str(a.work / "run"), "--mirror", str(a.shared / "c3" / a.name), "--train-root", str(root),
-            "--size", "256", "320", "--first-sample", str(a.first), *DECIDED["flags"], *DECIDED["input"],
-            "--samples", str(a.samples), "--final-clips", "16000", "--finish-in-session", "--max-hours", str(a.hours),
-            "--batch", "8", "--accum", "1", "--workers", str(workers)]  # after the recipe, whose batch is for 8 GB
+    from wmgen.c3.train import Mirror
+    folder, out = a.shared / "c3" / a.name, a.work / "run"
+    end = ["--out", str(out), "--train-root", str(root), "--samples", str(a.samples), "--final-clips", "16000",
+           "--finish-in-session", "--max-hours", str(a.hours),
+           "--batch", "8", "--accum", "1", "--workers", str(workers)]  # after a recipe for 8 GB
+    if Mirror(out, folder, 0).notes():
+        return ["wmgen.c3.carry_on", "go", "--shared", str(folder), *(["--take-over"] if a.take_over else []), *end]
+    if not a.start_new:
+        raise SystemExit(f"{folder} holds no complete state to go on from (--start-new begins with the public weights)")
+    return ["wmgen.c3.train", "--mirror", str(folder), "--size", "256", "320", "--first-sample", str(a.first),
+            *DECIDED["flags"], *DECIDED["input"], *end]
 
 
 def try_state(folder: Path, mib: int = 900) -> None:
@@ -95,14 +109,15 @@ def train(a: argparse.Namespace) -> None:
     if [p.name for p in (data / "data").iterdir()] != ["train"] or not (root / "so100_action_statistics.json").exists():
         raise SystemExit("train.tar must hold data/train and nothing else")
     say(f"{sum(1 for p in root.rglob('*') if p.is_file())} files unpacked")
+    command = training(a, root, min(16, max(2, os.cpu_count() - 2)))  # stops here if there is nothing to go on from
+    say(" ".join(command))
     if a.check:
         try_state(a.shared / "c3" / f"{a.name}_check")
         return say("the preparation works")
     from wmgen.c3 import weights as wt
     run("wmgen.fetch", wt.REPO, "--revision", wt.REVISION, "--include", *wt.NEEDED)
     say("weights here")
-    run("wmgen.c3.train", *training(a, root, min(16, max(2, os.cpu_count() - 2))),
-        env={**os.environ, "WM_ACTION_STATS": str(root / "so100_action_statistics.json")})
+    run(*command, env={**os.environ, "WM_ACTION_STATS": str(root / "so100_action_statistics.json")})
 
 
 def parser() -> argparse.ArgumentParser:
@@ -114,10 +129,11 @@ def parser() -> argparse.ArgumentParser:
     for name in ("start", "train"):
         p = sub.add_parser(name)
         p.add_argument("--name", default="n2")
-        p.add_argument("--first", type=int, default=64_000, help="where the run starts in the clip order")
+        p.add_argument("--first", type=int, default=64_000, help="with --start-new: where the run starts in the clip order")
         p.add_argument("--samples", type=int, default=128_000, help="where it ends")
         p.add_argument("--hours", type=float, default=3.25, help="the training ends by then, with the learning rates let down")
-        p.add_argument("--check", action="store_true")
+        for switch in SWITCHES:
+            p.add_argument(f"--{switch.replace('_', '-')}", action="store_true")
         if name == "start":
             p.add_argument("--bucket", required=True)
             p.add_argument("--commit", required=True)
