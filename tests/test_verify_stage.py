@@ -89,8 +89,45 @@ class JudgeTest(unittest.TestCase):
 
 class SettingsTest(unittest.TestCase):
     def test_guidance_rule(self):
-        self.assertEqual(vs.choose_guidance({0: 0.260, 1: 0.252, 2: 0.2445, 3: 0.2430}), 2)  # close to the best: the smaller one
-        self.assertEqual(vs.choose_guidance({0: 0.260, 1: 0.252, 2: 0.2451, 3: 0.2430}), 3)
+        """STATUS 46: of the settings whose T ties the one that moves like the true videos."""
+        t, moved = {0: 0.260, 1: 0.252, 2: 0.2465, 3: 0.2430}, {0: 0.2, 1: 0.3, 2: 0.34, 3: 0.42}
+        self.assertEqual(vs.choose_guidance(t, moved, 0.40), 3)
+        self.assertEqual(vs.choose_guidance(t, moved, 0.35), 2)
+        self.assertEqual(vs.choose_guidance(t, moved, 0.30), 2)  # 1 moves just right, but its T is too high
+        self.assertEqual(vs.choose_guidance({**t, 2: 0.2471}, moved, 0.35), 3)
+        self.assertEqual(vs.choose_guidance(t, {**moved, 2: 0.5, 3: 0.25}, 0.375), 2)  # as near: the smaller one
+
+    def sweep(self, t, moved, true, made, choice, off=0.0):
+        """check_sweep on made-up scores. made: the guidances with videos; choice: what the gate wrote down; off: the error of its T."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for g in made:
+                (Path(tmp) / f"g{g}").mkdir()
+            lead = {"T": {g: t[g] + off for g in made}, "moved": {g: moved[g] for g in made}, "true": true, "margin": 0.004, "guidance": choice}
+            (Path(tmp) / "choice.json").write_text(json.dumps(lead))
+
+            def score(prefix, holdout, arms):
+                for a in arms:
+                    x = np.zeros((16, 6))
+                    x[1:] = (true if a == "true" else moved[int(a[1])]) * 16 / 15
+                    np.savez(Path(tmp) / f"{prefix}_{a}_idm_v2_cpu.pred.npz", a=x + 1, b=2 - x)
+                return {(a, m): scores(64).set_index("sample_id").assign(T=0 if a == "true" else t[int(a[1])]) for a in arms for m in vs.IDMS}
+
+            asked = []
+            with mock.patch.multiple(vs, score=score, SCORES=tmp, check_settings=lambda folder, model, want, *_: asked.append(want["guidance"]) or []):
+                bad, facts = vs.check_sweep(tmp, "x_sweep", "a.pt", dict(vs.SETTINGS), {})
+            return bad, facts, asked
+
+    def test_the_choice_of_the_guidance_is_repeated(self):
+        t, moved = {0: 0.27, 1: 0.26, 2: 0.25, 3: 0.247, 4: 0.249}, {0: 0.2, 1: 0.28, 2: 0.33, 3: 0.37, 4: 0.39}
+        bad, facts, asked = self.sweep(t, moved, 0.40, range(5), 4)
+        self.assertEqual((bad, facts["guidance"], asked), ([], 4, [0, 1, 2, 3, 4]))  # 3 wins the first round, 4 the second
+        self.assertAlmostEqual(facts["moved"][2], 0.33)
+        self.assertEqual(self.sweep(t, moved, 0.32, range(4), 2)[::2], ([], [0, 1, 2, 3]))  # 2 wins, so nobody asks for 4
+        for made, choice, off, n in ((range(4), 3, 0, 1),  # 4 is missing
+                                     (range(5), 3, 0, 1),  # the wrong one of the five
+                                     (range(5), 4, 0.01, 5)):  # other scores than ours
+            self.assertEqual(len(self.sweep(t, moved, 0.40, made, choice, off)[0]), n, (made, choice, off))
+        self.assertEqual(len(self.sweep(t, moved, 0.32, range(5), 2)[0]), 1)  # 4 took part although 2 had won
 
     def test_a_set_generated_another_way_is_found(self):
         want = {**vs.SETTINGS, "adapter_step": [1, 2], "abs_mode": "rel"}
