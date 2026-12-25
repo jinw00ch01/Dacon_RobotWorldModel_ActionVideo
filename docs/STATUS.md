@@ -589,9 +589,10 @@
      | 3. 나머지 10대의 중앙값 오차의 비 (기하 평균) | 1 | 0.932 | 1.1 까지 | 넘음 |
      | 4. 말해 준 팔을 찾은 비율의 평균 (above, below) | 0.448 (0.659, 0.237) | 0.541 (0.590, 0.493) | 처음보다 높음 | 넘음 |
 
+     - 검증 에이전트가 자기 도구(`tools/verify/verify_rough.py finder`)로 따로 잰 값도 네 조건을 모두 넘는다 (18:35). 조건 1 과 2 의 새 신경망 값은 표와 같고, 조건 3 은 0.930, 조건 4 는 두 팔 그림 384장에서 0.459 에서 0.550 으로 올랐다 (위 0.60, 아래 0.50). 파일의 sha256 과 등록한 학습 설정도 맞다.
      - 나머지 10대의 중앙값 오차 (화소): `so100_pick_charger` 11.9 → 11.4, `so100_tape` 18.5 → 13.0, 체스 33.1 → 34.8, `left_arm` 9.6 → 8.6, `left_arm` 보라 9.0 → 8.0, `so100largediffcam` 25.6 → 18.2, `so100_base_env` 29.6 → 31.1, `so100_legocube_50` 23.8 → 28.7, `so100_pick_cube_in_box` 23.8 → 23.3, `so100_stack_cube_error` 13.0 → 12.7. `so100_legocube_50` 은 100화소 넘는 프레임도 7% 에서 13% 로 늘었다.
      - 오려 붙인 두 팔 그림에서 틀리는 일은 줄었을 뿐 없어지지 않았다. 이제 어느 팔이 위에 있는지에는 크게 기대지 않는다 (above 와 below 의 차이가 0.42 에서 0.10 으로 줄었다).
-     - (마)는 이 신경망으로 돌린다: `python -m wmgen.arm.stage gate --finder C:/Dacon/WM_Shared/arm/finder2/finder.pt --out C:/Dacon/WM_Shared/arm_gates/r0 --submission C:/Dacon/WM_Shared/submissions/arm_r0`. 이 줄을 적는 때까지 128창의 카메라도 점수도 보지 않았다.
+     - (마)는 이 신경망으로 돌린다: `python -m wmgen.arm.stage gate --finder C:/Dacon/WM_Shared/arm/finder2/finder.pt --out C:/Dacon/WM_Shared/arm_gates/r0 --submission C:/Dacon/WM_Shared/submissions/arm_r0`. 이 줄을 적는 때까지 128창의 카메라 오차도 점수도 보지 않았다.
 
 ## Blocked
 
