@@ -62,7 +62,27 @@ python -m wmgen.make_kit_csv --videos C:/Dacon/WM_Shared/submissions/arm_r0_n1/a
 
 `.venv-kit` 의 `open/submission_kit/make_submission_csv.py` 를 그대로 부른다. 제출킷의 코드와 체크포인트는 고치지 않았다.
 
-## 5. 똑같이 나오지 않을 수 있는 곳
+## 5. 후보 R1 은 무엇이 다른가
+
+R1 (STATUS 48 바, 고)은 거친 영상을 다시 그리는 대신 입력으로 받는 모델이다. 1번과 2번을 그대로 마친 뒤 N1 의 상태에서 이어 배운다.
+
+| 단계 | 산출물 | 걸린 시간 |
+|---|---|---|
+| 이어 배우기 (커밋 `f2095b9`) | `c3/runs/r1/adapter_0064000.pt`, sha256 `d6f10fb4a18abc645a556bea5f9efada298208094ab931355f107c56a54514ee` | GPU 17.8시간 |
+| 평가 영상 (커밋 `7674570`) | `submissions/c3_r1` | GPU 65분 (클립마다 17.9초) |
+
+학습하는 클립의 카메라는 저장소의 `configs/arm_cameras.npz` 에 있다. 점을 찾는 첫 번째 신경망으로 `wmgen.arm.label` 이 만든 표다 (STATUS 48 하). 배우기 전에 `arm/finder2/finder.pt` 와 `runs/n1w/plan.npz` 를 `runs/r1` 에 복사해 둔다.
+
+```
+python -m wmgen.c3.train --size 256 320 --batch 4 --accum 2 --workers 2 --seed 0 --lr 1e-4 --small-lr 5e-5 --action-lr 3e-4 --ema 0.999 --warmup 50 --action-input pose:bridge_orig_lerobot:scaled:-90 --view ego_view --fix-mirrored --fix-wrist --skip-frozen --rough --rough-dropout 0.1 --rough-only 0.5 --rough-lr 1e-4 --rough-start 0.1 --init-adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0016000.pt --first-sample 16000 --samples 64000 --final-clips 16000 --save-latents C:/Dacon/WM_Shared/c3/latents_256x320 --read-latents C:/Dacon/WM_Shared/c3/latents_256x320 --out C:/Dacon/WM_Shared/c3/runs/r1
+python -m wmgen.c3.gen --adapter C:/Dacon/WM_Shared/c3/runs/r1/adapter_0064000.pt --eval-root open/data/eval --out C:/Dacon/WM_Shared/submissions/c3_r1/raw/videos --guidance 2 --steps 30 --seed 0 --abs-mode auto --rough-only
+python -m wmgen.apply_anchor --pred C:/Dacon/WM_Shared/submissions/c3_r1/raw/videos --eval-root open/data/eval --out C:/Dacon/WM_Shared/submissions/c3_r1/anchor_t20/videos --threshold 20
+python -m wmgen.make_kit_csv --videos C:/Dacon/WM_Shared/submissions/c3_r1/anchor_t20/videos --out C:/Dacon/WM_Shared/submissions/c3_r1/submission_c3_r1_guidance_2_steps_30_seed_0_abs-mode_auto_rough-only_anchor_t20.csv
+```
+
+GPU 시간을 1번과 2번의 것까지 모두 더하면 이 노트북에서 약 24시간이다. 65분은 8GB 에 들어가지 않는 가중치를 RAM 에서 흘려 넣으며 잰 시간이다. 추론의 한도 1시간은 RTX PRO 6000 기준이고, 그 기기에서는 재 보지 않았다. 학습은 첫 확인 때 한 번 멈췄다가 이어서 했다.
+
+## 6. 똑같이 나오지 않을 수 있는 곳
 
 - 첫 그림에서 팔의 화소를 고르는 일은 OpenCV 의 GrabCut 이 한다. OpenCV 의 버전이 다르거나 명령의 마지막 자리만 달라도 고른 화소가 조금 달라지는 클립이 있다. 같은 영상을 다시 만들려면 opencv-python 5.0.0.93 을 쓰고, 추론이 남긴 `raw/cameras.json` 을 `--cameras` 로 준다.
 - GPU 의 종류나 드라이버가 다르면 셈의 끝자리가 달라 영상이 조금 다를 수 있다.
