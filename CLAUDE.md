@@ -1,6 +1,6 @@
 # DACON 로봇 월드모델 (행동 조건 영상 생성) — 작업 규칙
 
-목표: DACON 리더보드 **Public 1위** (2026-12-25 에 1위 0.08919, 우리 최고 0.1886. 낮을수록 좋음). 단계별 목표와 지표별 참고 목표는 `docs/TARGETS.md`.
+목표: DACON 리더보드 **Public 1위** (2026-12-26 에 1위 0.08919, 우리 최고 0.1573. 낮을수록 좋음). 단계별 목표와 지표별 참고 목표는 `docs/TARGETS.md`.
 근거 문서: `docs/DATA_ANALYSIS.md`, `docs/MODEL_PLAN.md`, `docs/OPERATIONS.md`.
 현재 진행 상황과 다음 일은 `docs/STATUS.md` 에 있다. 작업을 시작할 때 먼저 읽고, 끝날 때 갱신한다.
 
