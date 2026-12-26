@@ -1,15 +1,15 @@
 """The board reading and the component budget must reproduce what docs/STATUS.md already recorded."""
 import unittest
 
-from tools.targets import (BASELINE, FIRST_PLACE, FLOOR, HOLDOUT, REGISTERED, SUBMISSION_5, WEIGHTS, budget, combined, read_board,
-                           read_registered, total)
+from tools.targets import (BASELINE, FIRST_PLACE, FLOOR, HOLDOUT, REGISTERED, SUB5_NEWER, SUBMISSION_5, WEIGHTS, budget,
+                           combined, read_board, read_registered, total)
 
 
 class TargetsTest(unittest.TestCase):
     def test_combined_score_matches_the_recorded_submissions(self):
         recorded = {(0.3021, 0.3341): 0.3245, (0.2816, 0.2604): 0.2668, (0.2273, 0.2258): 0.2262,
-                    (0.2474, 0.2303): 0.2354, (0.2263, 0.2141): 0.2178, (0.2463, 0.2341): 0.2378, BASELINE: 0.2028,
-                    (0.19501, 0.19170): 0.1927}
+                    (0.2474, 0.2303): 0.2354, (0.2263, 0.2141): 0.2178, (0.2463, 0.2341): 0.2378, SUB5_NEWER: 0.2028,
+                    (0.19501, 0.19170): 0.1927, BASELINE: 0.1713}
         for scores, c in recorded.items():
             self.assertAlmostEqual(combined(*scores), c, delta=1e-4)
 
@@ -18,10 +18,14 @@ class TargetsTest(unittest.TestCase):
         self.assertEqual((all_clips["win_at"], all_clips["loss_at"]), (0.2001, 0.2355))
         some_clips = read_board(0.2263, 0.2141, 33, SUBMISSION_5)  # STATUS 9
         self.assertEqual((some_clips["win_at"], some_clips["loss_at"]), (0.2109, 0.2247))
-        converted = read_board(*BASELINE, 62, SUBMISSION_5)  # STATUS 31, and how it was read
+        converted = read_board(*SUB5_NEWER, 62, SUBMISSION_5)  # STATUS 31, and how it was read
         self.assertEqual((converted["win_at"], converted["loss_at"], converted["verdict"]), (0.2083, 0.2272, "win"))
-        redrawn = read_board(0.19501, 0.19170, 212, band=0.0231)  # STATUS 48 (R0n), read in 49
+        redrawn = read_board(0.19501, 0.19170, 212, SUB5_NEWER, band=0.0231)  # STATUS 48 (R0n), read in 49
         self.assertEqual((redrawn["win_at"], redrawn["loss_at"], redrawn["verdict"]), (0.1797, 0.2259, "tie"))
+        r1 = read_board(*BASELINE, 216, SUB5_NEWER, band=0.0231)  # STATUS 48 (R1), read in 52
+        self.assertEqual((r1["win_at"], r1["loss_at"], r1["verdict"]), (0.1797, 0.2259, "win"))
+        r3 = read_board(0.15, 0.16, 216)  # STATUS 51: the same model trained longer is read against R1
+        self.assertEqual((r3["win_at"], r3["loss_at"]), (0.1536, 0.189))
 
     def test_candidates_registered_against_submission_5_keep_their_limits(self):
         """STATUS 25 (v5), 26 (n1) and 39 (n12): seeing the score of another candidate does not move them."""
@@ -30,10 +34,11 @@ class TargetsTest(unittest.TestCase):
         for name, (win, loss) in limits.items():
             row = read_registered(name, 0.19, 0.20)
             self.assertEqual((row["win_at"], row["loss_at"]), (win, loss), name)
-            self.assertLess(row["win_at"], combined(*BASELINE))  # so whoever wins also has the lowest C so far
-        row = read_registered("n1", 0.19, 0.196)
+        row = read_registered("n1", 0.19, 0.196)  # better than submission 5, but not than R1
+        self.assertEqual((row["verdict"], row["new_baseline"], row["clearly_better"]), ("win", False, False))
+        row = read_registered("n1", 0.15, 0.16)
         self.assertEqual((row["verdict"], row["new_baseline"], row["clearly_better"]), ("win", True, False))
-        self.assertTrue(read_registered("n1", 0.17, 0.18)["clearly_better"])
+        self.assertTrue(read_registered("n1", 0.13, 0.14)["clearly_better"])
         self.assertEqual(read_registered("n1", 0.20, 0.21)["verdict"], "tie")
         self.assertFalse(read_registered("n1", 0.10, 0.2141)["new_baseline"])  # Private has to improve too
 

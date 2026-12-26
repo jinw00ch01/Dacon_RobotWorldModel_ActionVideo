@@ -20,7 +20,8 @@ import math
 PUBLIC_CLIPS, PRIVATE_CLIPS = 65, 151
 SIGMA = 0.13  # per-clip board noise of a paired difference (RMS over submissions 2-5)
 SUBMISSION_5 = (0.2263, 0.2141)
-BASELINE = (0.18858, 0.20894)  # submission 5 with the joint conversion (submissions/sub5_newer), since 2026-12-25
+SUB5_NEWER = (0.18858, 0.20894)  # submission 5 with the joint conversion, the baseline from 2026-12-25 until R1
+BASELINE = (0.15733, 0.17729)  # R1 (submissions/c3_r1), since 2026-12-26 (docs/STATUS.md 52)
 # Candidates registered before that one was read: reference, tie band, band that a win needs (docs/STATUS.md 23, 25, 26, 33).
 # Of all winners the one with the lowest C is the new baseline.
 REGISTERED = {"v5_24k": (SUBMISSION_5, 0.0177, 0.0202), "v5_32k": (SUBMISSION_5, 0.0177, 0.0177),
@@ -29,7 +30,7 @@ FIRST_PLACE = 0.08919  # Public rank 1 on 2026-12-25; read the board again befor
 TARGETS = (0.200, 0.175, 0.150, 0.139, FIRST_PLACE)
 
 WEIGHTS = {"dino": 0.3, "r3d": 0.3, "action": 0.4}
-HOLDOUT = {"dino": 0.2204, "r3d": 0.0629, "action": 0.4319}  # 16k model, holdout_v1 192 windows, idm_v2
+HOLDOUT = {"dino": 0.1264, "r3d": 0.0416, "action": 0.2856}  # R1, guidance 2, t20 anchor, holdout_v1 192 windows, idm_v2
 # What a perfect generator would still score: Wan VAE round trip at 240x320, and idm_v2 on the true videos.
 FLOOR = {"dino": 0.0397, "r3d": 0.0042, "action": 0.184}
 
