@@ -1,7 +1,7 @@
 """Independent check of candidate R3 (docs/STATUS.md 51): R1 trained on, with a loss for the motion that a frozen network, the reader, sees in
 its videos. The settings and the limits are written here from the text, before the first video of R3 was made.
 
-  python tools/verify/verify_r3.py reader     may the training use the reader? Its errors on the 64 windows are measured again
+  python tools/verify/verify_r3.py reader     which reader may the training use, if any? The errors of both are measured again
   python tools/verify/verify_r3.py start      has the training begun where R1 ended, with the registered settings?
   python tools/verify/verify_r3.py look       after 72,000 clips: do the videos say that the motion loss does harm?
   python tools/verify/verify_r3.py later      after 96,000 clips: is a second look needed?
@@ -11,7 +11,7 @@ its videos. The settings and the limits are written here from the text, before t
 --no-motion: for a training without the motion loss, if `reader` or `look` has said so. --run, --gate, --submission: other folders than r3.
 Writes C:/Dacon/WM_Shared/verify_scores/c3_r3_<what>.json, the gate c3_gates_r3.json; exits non-zero on any problem.
 """
-import argparse, json, os, sys
+import argparse, glob, json, os, sys
 
 import numpy as np, pandas as pd
 
@@ -20,17 +20,20 @@ from tools.verify import verify_rough as vr, verify_stage as vs
 
 C3 = os.path.join(vs.SH, "c3")
 RUN, R1 = (os.path.join(C3, "runs", name) for name in ("r3", "r1"))
-READER, READ64 = os.path.join(C3, "reader", "reader_v1.pt"), os.path.join(C3, "latents_sub64_256x320.pt")
+READERS = {name: os.path.join(C3, "reader", f"reader_{name}.pt") for name in ("v1", "v2")}
+LATENTS, READ64 = os.path.join(C3, "latents_256x320"), os.path.join(C3, "latents_sub64_256x320.pt")
 PROBES = {"r3_72k": 72000, "r1_48k": 48000}  # folders of wmgen.c3.probe, and the clips of their models
-LEARNED = {"steps": "10000", "minutes": "0", "pool": "16000", "seed": "0", "fix_mirrored": "True", "fix_wrist": "True", "skip_frozen": "True",  # (나): the reader's
-           "clips": "None", "batch": "64", "lr": "0.001", "weight_decay": "0.05", "width": "128", "dim": "256", "blocks": "2", "layers": "2",  # training, all
-           "shift": "3.0", "clean": "0.2", "move": "2", "ema": "0.999"}  # else as it comes
+LEARNED = {"minutes": "0", "pool": "16000", "seed": "0", "fix_mirrored": "True", "fix_wrist": "True", "skip_frozen": "True", "batch": "64",  # of a reader, all
+           "lr": "0.001", "weight_decay": "0.05", "width": "128", "dim": "256", "blocks": "2", "layers": "2", "clean": "0.2", "move": "2", "ema": "0.999"}  # else as it comes
+OWN_WAY = {"v1": {"steps": "10000", "shift": "3.0", "clips": "None"},  # (나)
+           "v2": {"steps": "20000", "shift": "1.0", "clips": "[0, 62000]", "loss": "even"}}  # (사), because the first one hardly reads the gripper
+FRESH = (62000, 64000)  # clips that the second reader has not learned from, but the first one has: there it has to have the lower error
 END = 128000
 TRAINED = {"size": [256, 320], "batch": 4, "accum": 2, "seed": 0, "rank": 64, "lr": 1e-4, "small_lr": 5e-5, "action_lr": 3e-4, "rough_lr": 1e-4,  # (가), (마)
            "warmup": 50, "samples": END, "final_clips": 16000, "shift": 5.0, "grid_prob": 0.5, "ema": 0.999, "action_dropout": 0.1, "pose_dropout": 0.0,
            "joint_prob": 0.0, "joint_weight": 0.1, "action_input": "pose:bridge_orig_lerobot:scaled:-90", "view": "ego_view", "fix_mirrored": True,
            "fix_wrist": True, "skip_frozen": True, "rough": True, "rough_dropout": 0.1, "rough_only": 0.5, "rough_start": 0.1, "drawer": None}
-MOTION = {"motion_loss": 0.1, "motion_noise": [0.1, 0.7], "motion_reader": READER}
+MOTION = {"motion_loss": 0.1, "motion_noise": [0.1, 0.7]}  # and the reader that `reader` has chosen
 STILL = {"motion_loss": 0.0, "motion_noise": [0.1, 0.7], "motion_reader": None}
 # what need not be as in the training of R1: the registered changes, where files are, how often it saves
 OWN = {"samples", "motion_loss", "motion_reader", "out", "commit", "train_root", "milestone", "change_settings", "init_adapter", "first_sample", "save_minutes"}
@@ -38,7 +41,9 @@ LIMITS = {"reader": 0.85, "T": 0.005, "visual": 0.003}  # (나): the reader's er
 
 
 def trained(args):
-    return {**TRAINED, **(STILL if args.no_motion else MOTION)}
+    """The settings that the training has to have. The reader is the one that our own measurement has chosen."""
+    said = {} if args.no_motion else vs.read_json(vs.SCORES, "c3_r3_reader.json")["verdict"]
+    return {**TRAINED, **(STILL if args.no_motion else {**MOTION, "motion_reader": READERS.get(said["reader"])})}
 
 
 def log_of(run):
@@ -46,45 +51,92 @@ def log_of(run):
         return f.read()
 
 
+def relative(commands):
+    """(clips, 16, 6) commands -> the motion since the first frame, in z units, without this frame"""
+    std = np.array(vs.read_json(vs.REPO, "open", "data", "train", "so100_action_statistics.json")["std"])
+    z = np.asarray(commands, float) / std
+    return (z - z[:, :1])[:, 1:]
+
+
+def fresh_clips():
+    """The saved latents and the commanded motion of the clips at the positions FRESH, without videos that stand still."""
+    import torch
+    from wmgen.c3.clips import frozen_clips
+    from wmgen.c3.pose import Corrections
+
+    plan, seen, latents, commands = dict(np.load(os.path.join(R1, "plan.npz"))), [], [], []
+    still = frozen_clips(plan)
+    for path in sorted(glob.glob(os.path.join(LATENTS, "clips_*.pt"))):
+        first, last = (int(x) for x in os.path.basename(path)[6:-3].split("_"))
+        if last < FRESH[0] or first >= FRESH[1]:
+            continue
+        shard = torch.load(path, map_location="cpu", weights_only=True)
+        clips = shard["clip"].tolist()
+        rows = [i for i, c in enumerate(clips) if FRESH[0] <= c < FRESH[1] and not still[c] and c not in seen]
+        seen += [clips[i] for i in rows]
+        latents.append(shard["latents"][rows])
+        commands.append(shard["actions"][rows].float())
+    told = Corrections(plan["names"], True, True)(torch.cat(commands), plan["dataset"][seen])  # as the reader has learned them
+    return torch.cat(latents), relative(told.numpy())
+
+
+def reads(net, x0, want, seeds):
+    """The error of the motion that a reader sees behind noise of the level 0.3: the mean, that of every joint over the error of "nothing moves", and
+    how much of the commanded motion it sees. x0: latents; want: the motion"""
+    import torch
+
+    seen = []
+    with torch.no_grad():
+        for seed in seeds:
+            noise = torch.Generator().manual_seed(100 + seed)
+            for x in x0.split(16):
+                x = x.float()
+                xt = 0.7 * x + 0.3 * torch.randn(x.shape, generator=noise)
+                xt[:, :, 0] = x[:, :, 0]  # the given picture
+                seen.append(net(xt, torch.full((len(x),), 0.3))[0][:, 1:].double().numpy())
+    seen, want = np.concatenate(seen), np.concatenate([want] * len(seeds))
+    off, still = np.abs(seen - want), np.abs(want)
+    return {"0.3": float(off.mean()), "still": float(still.mean()), "error_by_joint": (off.mean((0, 1)) / still.mean((0, 1))).round(3).tolist(),
+            "seen_by_joint": ((seen * want).sum((0, 1)) / (want**2).sum((0, 1))).round(3).tolist(), "clips": len(x0)}
+
+
 def reader(report, args):
+    """(나) and (사). Reader v2 is used if it passes both conditions, else v1 if this passes the first, else there is no motion loss."""
     import torch
     from wmgen.c3 import reader as rd
 
-    bad, saved = report["problems"], torch.load(READER, map_location="cpu", weights_only=False)
-    bad += [f"the reader was trained with {k} {saved['args'].get(k)}, registered {v}" for k, v in LEARNED.items() if saved["args"].get(k) != v]
-    for k, path in (("plan", os.path.join(R1, "plan.npz")), ("val_latents", READ64)):
-        if not vs.same_file(saved["args"].get(k, ""), path):
-            bad.append(f"the reader was trained with {k} {saved['args'].get(k)}, registered {path}")
-    if saved["args"]["latents"].count("Path(") != 1 or "latents_256x320" not in saved["args"]["latents"]:  # the clips that R1 has learned
-        bad.append(f"the reader has learned from {saved['args']['latents']}")
-    last = saved["log"][-1]
-    if not last.get("final") or last["step"] != 10000:
-        bad.append(f"the reader's last line is {last}")
-    windows, there = pd.read_csv(os.path.join(vs.SUB64, "windows.csv")), torch.load(READ64, map_location="cpu", weights_only=False)
-    std = np.array(vs.read_json(vs.REPO, "open", "data", "train", "so100_action_statistics.json")["std"])
+    bad, windows, there = report["problems"], pd.read_csv(os.path.join(vs.SUB64, "windows.csv")), torch.load(READ64, map_location="cpu", weights_only=False)
     told = np.stack([np.load(os.path.join(vs.SUB64, "actions", i + ".npy"))[:16] for i in windows.sample_id])
     apart = np.abs(told - there["actions"].numpy()).max((1, 2)) > 1e-3
     if there["names"] != (windows.user + "/" + windows.dataset).tolist() or apart.sum() > 1:  # hold_000132 ends with its episode: a frame earlier
-        bad.append(f"the reader was judged on other windows, or on other commands in {int(apart.sum())}")
-    net = rd.Reader(**saved["config"])
-    net.load_state_dict(saved["ema"])
-    net.eval()
-    x0, want = there["latents"].float(), there["actions"].numpy().astype(float) / std
-    want, errors = (want - want[:, :1])[:, 1:], []
-    with torch.no_grad():
-        for seed in range(4):
-            noise = torch.randn(x0.shape, generator=torch.Generator().manual_seed(100 + seed))
-            xt = 0.7 * x0 + 0.3 * noise
-            xt[:, :, 0] = x0[:, :, 0]  # the given picture
-            read = torch.cat([net(x, torch.full((len(x),), 0.3))[0] for x in xt.split(8)]).double().numpy()
-            errors.append(float(np.abs(read[:, 1:] - want).mean()))
-    ours, theirs = {"0.3": float(np.mean(errors)), "still": float(np.abs(want).mean())}, {k: last["val"][k] for k in ("0.3", "still")}
-    report.update(ours={**ours, "by_noise": errors, "share": ours["0.3"] / ours["still"]}, lead={**theirs, "share": theirs["0.3"] / theirs["still"]})
-    report["verdict"] = {"motion loss": theirs["0.3"] <= LIMITS["reader"] * theirs["still"]}  # by the reader's own last line, as registered
-    bad += [f"the reader's error at {k} is {theirs[k]}, ours {v:.4f}" for k, v in ours.items() if abs(theirs[k] - v) > 0.01]
-    if (ours["0.3"] <= LIMITS["reader"] * ours["still"]) != report["verdict"]["motion loss"]:
-        bad.append("by our own errors the answer is another one")
-    report["sha256"] = vr.sha256(READER)
+        bad.append(f"the readers were judged on other windows, or on other commands in {int(apart.sum())}")
+    fresh, good = fresh_clips(), {}
+    for name, path in READERS.items():
+        if not os.path.exists(path):
+            continue
+        saved = torch.load(path, map_location="cpu", weights_only=False)
+        had, last = saved["args"], saved["log"][-1]
+        wanted = {**LEARNED, **OWN_WAY[name]}
+        bad += [f"reader {name} was trained with {k} {had.get(k)}, registered {v}" for k, v in wanted.items() if had.get(k) != v]
+        for k, right in (("plan", os.path.join(R1, "plan.npz")), ("val_latents", READ64)):
+            if not vs.same_file(had.get(k, ""), right):
+                bad.append(f"reader {name} was trained with {k} {had.get(k)}, registered {right}")
+        if had["latents"].count("Path(") != 1 or "latents_256x320" not in had["latents"]:  # the clips that R1 has learned
+            bad.append(f"reader {name} has learned from {had['latents']}")
+        if not last.get("final") or str(last["step"]) != wanted["steps"]:
+            bad.append(f"the last line of reader {name} is {last}")
+        net = rd.Reader(**saved["config"])
+        net.load_state_dict(saved["ema"])
+        net.eval()
+        one = report[name] = {"sha256": vr.sha256(path), "lead": {k: last["val"][k] for k in ("0.3", "still")},
+                              "sub64": reads(net, there["latents"], relative(there["actions"]), range(4)), "fresh": reads(net, *fresh, [0])}
+        bad += [f"reader {name}: the error at {k} is {v}, ours {one['sub64'][k]:.4f}" for k, v in one["lead"].items() if abs(one["sub64"][k] - v) > 0.01]
+        good[name] = one["lead"]["0.3"] <= LIMITS["reader"] * one["lead"]["still"]  # by the reader's own last line, as registered
+        if good[name] != (one["sub64"]["0.3"] <= LIMITS["reader"] * one["sub64"]["still"]):
+            bad.append(f"reader {name}: by our own errors the answer to the first condition is another one")
+    if good.get("v2"):
+        good["v2"] = report["v2"]["fresh"]["0.3"] < report["v1"]["fresh"]["0.3"]
+    report["verdict"] = {"reader": next((name for name in ("v2", "v1") if good.get(name)), None)}
 
 
 def start(report, args):
@@ -103,7 +155,8 @@ def start(report, args):
         bad.append(f"the training began at the clips {began}, not at the end of R1")
     if not args.no_motion:
         said = vs.read_json(vs.SCORES, "c3_r3_reader.json")
-        if not said["verdict"]["motion loss"] or said["sha256"] != vr.sha256(READER):
+        name = said["verdict"]["reader"]
+        if name is None or said[name]["sha256"] != vr.sha256(READERS[name]):
             bad.append("the reader is not the one that was measured and accepted")
 
 
