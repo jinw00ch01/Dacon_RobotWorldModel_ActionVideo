@@ -121,6 +121,14 @@ def nll(mean: torch.Tensor, scale: torch.Tensor, want: torch.Tensor, soft: float
     return (err * torch.exp(-scale) + scale)[:, 1:].mean(dim=(1, 2))
 
 
+def even_loss(mean: torch.Tensor, scale: torch.Tensor, want: torch.Tensor) -> torch.Tensor:
+    """The mean learns every joint with the same weight, the scale learns how far off this mean is -> (B,). Under nll a joint that
+    is hard to read gets a wide scale, and a wide scale takes the weight from its mean: the first reader gave up the gripper
+    even on the clips that it learned from (docs/STATUS.md 51)."""
+    off = F.smooth_l1_loss(mean[:, 1:], want[:, 1:], beta=0.05, reduction="none").mean(dim=(1, 2))
+    return off + 0.1 * nll(mean.detach(), scale, want, soft=0.02)
+
+
 def log_likelihood_grad(reader: Reader, x: torch.Tensor, sigma: torch.Tensor, want: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """d log p(actions | x_t) / d x_t and each clip's mean absolute error; the first latent frame gets no gradient."""
     with torch.enable_grad():
@@ -252,6 +260,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--steps", type=int, default=10_000)
     ap.add_argument("--minutes", type=float, default=0, help="end the schedule after this long instead of after --steps")
+    ap.add_argument("--loss", choices=("nll", "even"), default="nll", help="even: every joint counts the same, see even_loss")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight-decay", type=float, default=0.05)
@@ -343,7 +352,8 @@ def main() -> None:
         sigma = draw_sigma(len(x0), args.shift, args.clean, gen, device)
         with amp:
             mean, scale = model(noised(x0, sigma, gen), sigma)
-        loss = nll(mean.float(), scale.float(), relative_z(act, std_t), soft=0.02).mean()
+        want = relative_z(act, std_t)
+        loss = (even_loss(mean.float(), scale.float(), want) if args.loss == "even" else nll(mean.float(), scale.float(), want, soft=0.02)).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -355,7 +365,7 @@ def main() -> None:
             for a, p in zip(ema.parameters(), model.parameters()):
                 a.lerp_(p, 1 - d)
         if step % args.log_every == 0:
-            log.append({"step": step, "nll": round(float(np.mean(losses)), 4), "val": validate(ema), "sec": round(time.time() - t0)})
+            log.append({"step": step, args.loss: round(float(np.mean(losses)), 4), "val": validate(ema), "sec": round(time.time() - t0)})
             losses = []
             print(json.dumps(log[-1]), flush=True)
     log.append({"step": step, "final": True, "val": validate(ema), "sec": round(time.time() - t0)})

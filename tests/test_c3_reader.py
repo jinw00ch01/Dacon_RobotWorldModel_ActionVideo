@@ -1,4 +1,5 @@
 """wmgen.c3.reader and its uses in wmgen.c3.gen on small synthetic inputs (CPU)."""
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -237,6 +238,17 @@ class ReaderTest(unittest.TestCase):
         step = grad / grad.flatten(1).norm(dim=1).view(-1, 1, 1, 1, 1)
         after = rd.log_likelihood_grad(model, xt + 2 * step, sigma, want)[1]
         self.assertLess(float(after.mean()), float(before.mean()))
+
+    def test_a_hard_joint_keeps_its_weight(self):
+        """The same error of a joint with a wide scale moves its mean less under nll, and as much as any other under even_loss."""
+        mean, scale = torch.zeros(2, 16, 6), torch.zeros(2, 16, 6)
+        scale[..., 5] = 1.5
+        for loss, share in ((lambda m, s, w: rd.nll(m, s, w, soft=0.02), math.exp(-1.5)), (rd.even_loss, 1.0)):
+            m, s = mean.clone().requires_grad_(), scale.clone().requires_grad_()
+            loss(m, s, torch.ones(2, 16, 6)).sum().backward()
+            self.assertAlmostEqual(float(m.grad[0, 3, 5] / m.grad[0, 3, 0]), share, places=5)
+            self.assertEqual(float(m.grad[:, 0].abs().max()), 0.0)  # the first step is zero by definition
+            self.assertGreater(float(s.grad[0, 3, 5]), float(s.grad[0, 3, 0]))  # an error of 1 wants a scale of log 1 = 0
 
     def test_both_shard_layouts(self):
         with tempfile.TemporaryDirectory() as d:
