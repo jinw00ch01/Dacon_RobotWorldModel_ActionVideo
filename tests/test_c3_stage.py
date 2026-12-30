@@ -40,6 +40,22 @@ class StageTest(unittest.TestCase):
             self.assertEqual(flags, " ".join([f"--guidance {best} --steps 30 --seed 0 --abs-mode auto", *more]))
             self.assertTrue(all(("--rough-only" in a) == bool(more) for m, a in calls if m == stage.GENERATOR))
 
+    def test_a_guidance_that_was_chosen_before_needs_no_sweep(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            torch.save({"args": {}}, d / "a.pt")
+            argv = ["stage", "--adapter", str(d / "a.pt"), "--out", str(d / "r1s"), "--submission", str(d / "sub"), "--guidance", "0"]
+            with mock.patch.object(stage, "run", lambda *cmd: calls.append(cmd)):
+                with mock.patch("sys.argv", argv):
+                    stage.main()
+                for alone in (["--reader", str(d / "a.pt")], ["--reader-weight", "1"]):
+                    with mock.patch("sys.argv", [*argv, *alone]), self.assertRaises(SystemExit):
+                        stage.main()
+            self.assertFalse((d / "r1s_guidance").exists())
+        ((module, *cmd),) = calls
+        self.assertEqual((module, cmd[cmd.index("--gen-flags") + 1]), ("wmgen.v5_run", "--guidance 0 --steps 30 --seed 0 --abs-mode auto"))
+
     def whole_run(self, true: float, *more: str) -> tuple[dict, int, list]:
         calls = []
         with tempfile.TemporaryDirectory() as d:

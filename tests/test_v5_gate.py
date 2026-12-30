@@ -182,15 +182,17 @@ class V5RunPipelineTest(unittest.TestCase):
         self.assertNotIn("wmgen.gen_cosmos_ac", [module for module, *_ in seen])
         self.assertIn("--net-blowups", next(o for module, o, _ in seen if module == "wmgen.v5_gate"))
 
-    def hand_over(self, **trained) -> list[tuple]:
-        """What this script does when wmgen.c3.stage calls it for an adapter with these training options. The stage gets there
+    def hand_over(self, *more, **trained) -> list[tuple]:
+        """What this script does when wmgen.c3.stage calls it for an adapter with these training options (more: options of the stage). It gets there
         after an hour of guidance clips, so a renamed option would cost a night."""
         handed = []
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "n1_guidance").mkdir()
             torch.save({"args": trained}, tmp / "a.pt")
-            argv = ["stage", "--adapter", str(tmp / "a.pt"), "--out", str(tmp / "n1"), "--submission", str(tmp / "sub")]
+            (tmp / "reader_v0.pt").touch()
+            argv = ["stage", "--adapter", str(tmp / "a.pt"), "--out", str(tmp / "n1"), "--submission", str(tmp / "sub"),
+                    *(str(tmp / m) if m == "reader_v0.pt" else m for m in more)]
             with mock.patch.multiple(stage, sweep=lambda *_: {"guidance": 2}, run=lambda *cmd: handed.append(cmd)), \
                     mock.patch.object(sys, "argv", argv):
                 stage.main()
@@ -212,10 +214,20 @@ class V5RunPipelineTest(unittest.TestCase):
             if more:  # against the true clips, which the original commands describe
                 self.assertEqual([folder for module, o, folder in seen if module == "wmscore.score" and "newer_v5" in o["--out"]], ["clean64"] * 4)
 
+    def test_a_reader_reaches_every_set(self):
+        """The CSV's name is made of the flags, and a path cannot be a part of it."""
+        seen = self.hand_over("--reader", "reader_v0.pt", "--reader-weight", "3", "--guidance", "1", action_input="pose:x:scaled:-90")
+        made = [(Path(o["--reader"]).name, o["--reader-weight"], o["--guidance"]) for module, o, _ in seen if module == "wmgen.c3.gen"]
+        self.assertEqual(made, [("reader_v0.pt", "3", "1")] * 5)
+        name = Path(seen[-1][1]["--out"]).name
+        self.assertEqual(name, "submission_sub_guidance_1_steps_30_seed_0_abs-mode_auto_reader_reader_v0_reader-weight_3_anchor_t20.csv")
+
     def test_both_generators_take_the_flags(self):
         argv = ["gen", "--adapter", "a.pt", "--eval-root", "x", "--out", "y", "--guidance", "2", "--steps", "30", "--seed", "0",
                 "--abs-mode", "auto", "--abs-mode", "rel"]
-        for main, owner, first_step in ((gen_cosmos_ac.main, gen_cosmos_ac, "load_adapted"), (c3_gen.main, c3_gen.wt, "find_snapshot")):
+        steered = [*argv, "--reader", "r.pt", "--reader-weight", "3"]
+        for main, owner, first_step, argv in ((gen_cosmos_ac.main, gen_cosmos_ac, "load_adapted", argv), (c3_gen.main, c3_gen.wt, "find_snapshot", argv),
+                                              (c3_gen.main, c3_gen.wt, "find_snapshot", steered)):
             with mock.patch.object(sys, "argv", argv), mock.patch.object(owner, first_step, side_effect=KeyError):
                 with self.assertRaises(KeyError):  # argparse would have exited before
                     main()

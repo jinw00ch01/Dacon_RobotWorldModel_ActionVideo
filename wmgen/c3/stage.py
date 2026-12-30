@@ -8,6 +8,8 @@ Only these 64 holdout windows are looked at.
 The adapter says how its actions go in: one that gets the gripper's path is judged with --true-angles (docs/STATUS.md 31).
 --rough-only, for a model that takes rough videos as an input: wmgen.c3.gen gives it the numbers only where the camera is not known.
 --judge, for such a model too: with this network of wmgen.arm.match both arms move where nobody knows which one is commanded.
+--reader with --reader-weight: a motion reader steers the sampler (wmgen.c3.gen), in the sweep, the gate and the eval build.
+--guidance: no sweep, because the same adapter had one that chose this value (docs/STATUS.md 53).
 
 python -m wmgen.c3.stage --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0064000.pt --out C:/Dacon/WM_Shared/c3_gates/n1 \
     --submission C:/Dacon/WM_Shared/submissions/c3_n1
@@ -88,15 +90,23 @@ def main() -> None:
     ap.add_argument("--submission", type=Path, required=True)
     ap.add_argument("--rough-only", action="store_true")
     ap.add_argument("--judge", choices=JUDGES, default=None)
+    ap.add_argument("--reader", type=Path, default=None)
+    ap.add_argument("--reader-weight", type=float, default=0.0)
+    ap.add_argument("--guidance", type=int, default=None)
     args = ap.parse_args()
-    flags = [*FLAGS, *(["--rough-only"] if args.rough_only else []), *(["--judge", args.judge] if args.judge else [])]
-    assert args.adapter.exists(), args.adapter
+    if (args.reader is None) != (args.reader_weight == 0):
+        raise SystemExit("--reader and --reader-weight belong together")
+    flags = [*FLAGS, *(["--rough-only"] if args.rough_only else []), *(["--judge", args.judge] if args.judge else []),
+             *(["--reader", args.reader.as_posix(), "--reader-weight", f"{args.reader_weight:g}"] if args.reader else [])]
+    assert args.adapter.exists() and (args.reader is None or args.reader.exists()), (args.adapter, args.reader)
     rule = ["--true-angles"] if needs_true_angles(args.adapter) else []
-    folder = args.out.with_name(args.out.name + "_guidance")
-    choice = sweep(args.adapter, folder, flags)
-    g = choice["guidance"]
-    (folder / "choice.json").write_text(json.dumps(choice, indent=1), encoding="utf-8")
-    print(f"guidance {g}: {choice}", flush=True)
+    g = args.guidance
+    if g is None:
+        folder = args.out.with_name(args.out.name + "_guidance")
+        choice = sweep(args.adapter, folder, flags)
+        g = choice["guidance"]
+        (folder / "choice.json").write_text(json.dumps(choice, indent=1), encoding="utf-8")
+        print(f"guidance {g}: {choice}", flush=True)
     run("wmgen.v5_run", "--generator", GENERATOR, "--soup", str(args.adapter), "--gen-flags", " ".join(["--guidance", str(g), *flags]),
         "--out", str(args.out), "--submission", str(args.submission), *rule)
 

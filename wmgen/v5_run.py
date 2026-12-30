@@ -101,7 +101,7 @@ def main() -> None:
     raw, anchored = gen_anchor(args.generator, args.soup, EVAL, args.submission, flags)
     anchor = verdict["anchor_choice"]["anchor"]
     videos = raw if anchor == "none" else anchored
-    tag = "_".join(f.lstrip("-") for f in flags) + ("_noanchor" if anchor == "none" else f"_anchor_t{THRESHOLD}")
+    tag = "_".join(Path(f).stem if "/" in f else f.lstrip("-") for f in flags) + ("_noanchor" if anchor == "none" else f"_anchor_t{THRESHOLD}")
     csv = args.submission / f"submission_{args.submission.name}_{tag}.csv"
     if not csv.exists():
         run("wmgen.make_kit_csv", "--videos", str(videos), "--out", str(csv))
