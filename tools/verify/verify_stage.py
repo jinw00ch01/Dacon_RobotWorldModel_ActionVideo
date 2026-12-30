@@ -16,9 +16,11 @@ what its training was registered with, and --sweep <folder> to repeat the choice
 videos as an input (STATUS 48) also the cameras are checked, the network that found them and whether the model had to get the
 actions as numbers too, and its windows are compared with those of submission 5 and of the candidates R0n and R1 for the hand-over.
 --beat R1: a candidate that has to be better than this one too (STATUS 51); the gate does not know this rule and makes the CSV anyway.
+--beat-outside: and also on the windows outside of holdout_v1_sub64, for a candidate that was thought of because of its scores there (STATUS 53).
+--steer <reader> <weight>: a motion reader has pushed the sampler in all videos but those that chose the guidance (STATUS 53, verify_steer.py).
 Writes C:/Dacon/WM_Shared/verify_scores/<gate folder, "/" as "_">.json after each part; exits non-zero on any problem.
 """
-import argparse, filecmp, glob, hashlib, json, os, subprocess, sys, time
+import argparse, filecmp, glob, hashlib, json, os, shlex, subprocess, sys, time
 
 import numpy as np, pandas as pd
 
@@ -40,9 +42,10 @@ POSE_PARTS = {**PARTS, "newer": (NEW64, SUB64, "auto")}  # one more set for a mo
 MIRRORED_AT = 3.0  # STATUS 29: threshold for a robot that counts lift and elbow backwards
 RULE = {"ANCHOR_MARGIN": 0.003, "G1_MAX_DT": 0.005, "G1_MAX_VISUAL": 0.005, "G1_MAX_BLOWUPS": 4, "DINO_BLOWUP": 0.15,
         "G2_MAX_DT": 0.005, "G3_MAX_DT": 0.02}  # copied from the text, not from wmgen.v5_gate
-BEAT = {"gain": 0.005, "followed": 0.95}  # STATUS 51 (라): what a candidate has to do better than an earlier one, see `beats`
+BEAT = {"gain": 0.005, "followed": 0.95}  # STATUS 51 (라) and 53: what a candidate has to do better than an earlier one, see `beats`
 SAME_SCORE = 0.003  # means over 64 windows from the GPU and from our code on the CPU have differed by up to 0.001
 SETTINGS = {"steps": 30, "guidance": 3.0, "seed": 0, "size": [240, 320]}
+UNUSED = dict.fromkeys(("reader", "reader_weight", "choose", "repaint", "jump", "rough"))  # ways of making videos that have to be registered
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
@@ -107,21 +110,21 @@ def score_part(gate, tag, part, full=None):
     return score(f"{tag}_{part}", POSE_PARTS[part][1], {a: arms[a] for a in ((better_anchor(full)[0],) if full else arms)})
 
 
-def score_ahead(gate, sweep, tag, parts, poll=60):
-    """Scores each set as soon as the gate has made it, until the verdict is there: together they take longer than the eval videos do. It
-    judges nothing. `score` finds these results again, and does those anew whose videos were made anew."""
-    todo, full = [*(f"g{g}" for g in range(5) if sweep), *parts], None
-    folder = lambda s: os.path.join(gate if s in parts else sweep, s)
-    while todo and not os.path.exists(os.path.join(gate, "verdict.json")):
-        now = next((s for s in todo if os.path.exists(os.path.join(folder(s), "anchor_t20", "anchor.json"))), None)  # written last
+def score_ahead(folder, tag, parts, end, poll=60):
+    """Scores each set of a gate, or each guidance of a sweep if there are no parts, as soon as it is made and until the file `end` is there:
+    together they take longer than the eval videos do. It judges nothing. `score` finds these results again, and does those anew whose
+    videos were made anew."""
+    todo, full = list(parts) or [f"g{g}" for g in range(5)], None
+    while todo and not os.path.exists(end):
+        now = next((s for s in todo if os.path.exists(os.path.join(folder, s, "anchor_t20", "anchor.json"))), None)  # written last
         if now is None:
             time.sleep(poll)
             continue
         if now in parts:
-            found = score_part(gate, tag, now, full)
+            found = score_part(folder, tag, now, full)
             full = found if now == "full" else full
         else:
-            score(f"{tag}_sweep", SUB64, {now: arms_of(folder(now))["t20"], **({"true": TRUE64} if now == "g0" else {})})
+            score(swept(folder), SUB64, {now: arms_of(os.path.join(folder, now))["t20"], **({"true": TRUE64} if now == "g0" else {})})
         todo.remove(now)
 
 
@@ -164,10 +167,32 @@ def judge(sets, bases, net_blowups=False, pose=False):
     return out
 
 
-def beats(d):
+def beats(d, outside=None):
     """STATUS 51 (라). d: verify_rough.compare of the 192 windows with those of an earlier candidate. T, the mean of both IDMs, has to be lower
-    by more than the gain, and at least so many times its share of the commanded motion has to be there, by idm_v2."""
-    return d["n"] == 192 and d["T"]["mean"] < -BEAT["gain"] and d["followed"] >= BEAT["followed"]
+    by more than the gain, and at least so many times its share of the commanded motion has to be there, by idm_v2.
+    outside (STATUS 53): the same of the 128 windows that are not in SUB64. There T only has to be lower."""
+    good = d["n"] == 192 and d["T"]["mean"] < -BEAT["gain"] and d["followed"] >= BEAT["followed"]
+    return good and (outside is None or (outside["n"] == 128 and outside["T"]["mean"] < 0))
+
+
+def named(folder):
+    return os.path.relpath(folder, SH).replace(os.sep, "_")
+
+
+def swept(folder):
+    """The prefix of our scores of a guidance sweep: two candidates may share one."""
+    return named(folder).removesuffix("_guidance") + "_sweep"
+
+
+def on_sub64(prefix, guidance):
+    """T of every window of a guidance sweep, the mean of both IDMs"""
+    return sum(table(os.path.join(SCORES, f"{prefix}_g{guidance}_{m}_cpu.csv"))["T"] for m in IDMS) / len(IDMS)
+
+
+def first_look(t, before):
+    """STATUS 53, 1: does the chosen guidance beat the earlier candidate on SUB64 by more than the gain? The lead stops the gate by its own numbers."""
+    d = t - before
+    return {"n": int(d.notna().sum()), "T": float(d.mean(skipna=False)), "se": float(d.std() / len(d) ** 0.5), "PASS": bool(d.mean(skipna=False) < -BEAT["gain"])}
 
 
 def movement(readings):
@@ -291,6 +316,11 @@ def expected_notes(root, mode, trained, converts, last=None, without=()):
             **({"turned": turned, "pose_hidden": hidden, "mirrored_at": MIRRORED_AT} if pose else {})}
 
 
+def pushed(reader, weight):
+    """What gen_stats.json has to say about videos that a motion reader has steered (STATUS 53: all but the strength as it comes)"""
+    return {"reader": os.path.normpath(reader), "reader_weight": float(weight), "reader_limit": 0.5, "reader_range": [0.2, 0.99], "samples": 1}
+
+
 def check_settings(folder, model, want, root=None, trained=None, made="raw", without=()):
     """-> problems: what gen_stats.json says about the videos in folder against the registered settings, and against the
     reading of the commands in root. trained, without: see expected_notes; trained is None for v5, whose generator converts only
@@ -304,23 +334,42 @@ def check_settings(folder, model, want, root=None, trained=None, made="raw", wit
         from tools.verify.verify_rough import check_cameras, numbers_left_out
 
         bad, lost = check_cameras(folder, root, made)
-        want = {"rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None, **want, "without_camera": lost}
+        want = {**UNUSED, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None, **want, "without_camera": lost}
     bad += [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
         bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
     return bad
 
 
-def check_run(gate, model, guidance):
+def options(flags):
+    """{option: its values} of a command line. Numbers and paths may be written in more than one way."""
+    out, name = {}, ""
+    for x in shlex.split(flags, posix=False):
+        if x.startswith("--"):
+            name = x
+            out[name] = []
+        else:
+            try:
+                x = float(x)
+            except ValueError:
+                x = os.path.normcase(os.path.normpath(x.strip("\"'")))
+            out.setdefault(name, []).append(x)
+    return out
+
+
+def check_run(gate, model, want):
     """-> problems of a gate for a model that takes rough videos as an input: the generator must have run with the registered options alone,
     and with the network that finds the cameras which was accepted. The sets themselves do not say which one it was. With the option --judge
     two arms could move, which was decided against before the first video of such a model (docs/VERIFY_C3_GATE.md 9)."""
     from tools.verify.verify_rough import same_bytes, the_finder
 
     run, made = read_json(gate, "run_args.json"), read_json(gate, "full", "raw", "gen_stats.json")
-    want = {"generator": "wmgen.c3.gen", "true_angles": True,
-            "gen_flags": f"--guidance {guidance} --steps 30 --seed 0 --abs-mode auto" + " --rough-only" * bool(made["rough_only"])}
-    bad = [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in want.items() if run.get(k) != v]
+    flags = f"--guidance {want['guidance']} --steps 30 --seed 0 --abs-mode auto" + " --rough-only" * bool(made["rough_only"])
+    if want.get("reader"):
+        flags += f" --reader {want['reader']} --reader-weight {want['reader_weight']}"
+    bad = [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in (("generator", "wmgen.c3.gen"), ("true_angles", True)) if run.get(k) != v]
+    if options(run.get("gen_flags", "")) != options(flags):
+        bad.append(f"the gate ran with gen_flags {run.get('gen_flags')}, registered {flags}")
     beside, finder = os.path.join(os.path.dirname(model), "finder.pt"), the_finder()
     return bad + ([] if same_bytes(beside, finder) else [f"{beside} is not the accepted network {finder}"])
 
@@ -385,15 +434,19 @@ def main():
     ap.add_argument("--expect", nargs="*", default=[], metavar="KEY=JSON", help=f"registered settings other than {SETTINGS}")
     ap.add_argument("--trained", nargs="*", default=[], metavar="KEY=JSON", help="with --adapter: registered settings of its training")
     ap.add_argument("--beat", help="an earlier candidate (verify_rough.RIVALS) that this one has to beat, see `beats`")
+    ap.add_argument("--steer", nargs=2, metavar=("READER", "WEIGHT"), help="with --sweep: a motion reader pushes the sampler, but not in the sweep")
+    ap.add_argument("--beat-outside", action="store_true", help="with --beat and --sweep: T has to be lower on the 128 windows outside of SUB64 too")
     args = ap.parse_args()
     os.environ.setdefault("OMP_NUM_THREADS", "3")  # a training may need the other cores
     sys.path.insert(0, REPO)
     if args.beat:  # fail now, not at night, if nobody knows it
         from tools.verify.verify_rough import RIVALS
 
-        RIVALS[args.beat]
-    tag = os.path.relpath(args.gate, SH).replace(os.sep, "_")
-    want = {**SETTINGS, **settings(args.expect)}
+        rival = RIVALS[args.beat][1]
+        if args.beat_outside:
+            before = on_sub64(rival + "_sweep", read_json(SCORES, rival + ".json")["guidance"]["guidance"])
+    tag = named(args.gate)
+    want, steer = {**SETTINGS, **settings(args.expect)}, pushed(*args.steer) if args.steer else {}
     if args.adapter:
         model, sources = args.adapter, []
     else:
@@ -414,9 +467,20 @@ def main():
     pose = trained is not None and trained.get("action_input", "joints") != "joints"
     parts = POSE_PARTS if pose else PARTS
     save("scoring what the gate has made")
-    score_ahead(args.gate, args.sweep, tag, parts)
-    save("waiting for the gate")
+    if args.sweep:
+        chosen = os.path.join(args.sweep, "choice.json")
+        score_ahead(args.sweep, tag, (), chosen)  # one that was made for another candidate is scored already
+        wait(lambda: os.path.exists(chosen))
+        time.sleep(5)
+        bad, report["guidance"] = check_sweep(args.sweep, swept(args.sweep), model, want, trained)
+        report["problems"] += bad
+        want.update(steer, guidance=report["guidance"]["guidance"])
+        if args.beat_outside:
+            report["first"] = first_look(on_sub64(swept(args.sweep), want["guidance"]), before)
+        save("guidance checked, scoring what the gate has made")
     verdict = os.path.join(args.gate, "verdict.json")
+    score_ahead(args.gate, tag, parts, verdict)
+    save("waiting for the gate")
     wait(lambda: os.path.exists(verdict))
     time.sleep(5)
     lead = read_json(verdict)
@@ -432,10 +496,6 @@ def main():
                            if lead["thresholds"].get(k) != v]
     if bool(lead["thresholds"].get("true_angles")) != pose:
         report["problems"].append(f"the gate used the rule for {'joint' if pose else 'pose'} inputs")
-    if args.sweep:
-        bad, report["guidance"] = check_sweep(args.sweep, f"{tag}_sweep", model, want, trained)
-        report["problems"] += bad
-        want["guidance"] = report["guidance"]["guidance"]
     sets = {}
     for part, (inputs, _, abs_mode) in parts.items():
         folder = os.path.join(args.gate, part)
@@ -447,7 +507,7 @@ def main():
     ours = report["ours"] = judge(sets, bases, args.net_blowups, pose)
     arm = "raw" if ours["anchor"] == "none" else "t20"
     if (trained or {}).get("rough"):
-        report["problems"] += check_run(args.gate, model, want["guidance"])
+        report["problems"] += check_run(args.gate, model, want)
     if (trained or {}).get("rough") or args.beat:
         from tools.verify.verify_rough import beside
 
@@ -462,9 +522,11 @@ def main():
         save("done: the gate failed, no submission")
         return 1 if report["problems"] else 0
     if args.beat:
-        d = report["beside"][args.beat]["192"]
-        report["beats"] = {"candidate": args.beat, "limits": BEAT, "T": d["T"]["mean"], "followed": d["followed"], "PASS": beats(d)}
-        if not beats(d):
+        d, outside = (report["beside"][args.beat][n] for n in ("192", "128"))
+        good = beats(d, outside if args.beat_outside else None)
+        report["beats"] = {"candidate": args.beat, "limits": BEAT, "T": d["T"]["mean"], "followed": d["followed"], "T_outside": outside["T"]["mean"],
+                           "outside_counts": args.beat_outside, "PASS": good}
+        if not good:
             save(f"done: the gate passed, but the candidate does not beat {args.beat}, no submission")
             return 1 if report["problems"] else 0
     save("gate checked, waiting for the submission CSV")

@@ -194,7 +194,7 @@ def gate(args):
     wanted = {**trained(args), "step": 14000, "seen": END}
     sys.argv = ["verify_stage.py", "--gate", args.gate, "--submission", args.submission, "--adapter", os.path.join(args.run, f"adapter_{END:07d}.pt"),
                 "--sweep", args.gate + "_guidance", "--net-blowups", "--beat", "R1", "--expect", "size=[256, 320]", "shift=5.0", f"adapter_clips={END}",
-                "--trained", *(f"{k}={json.dumps(v)}" for k, v in wanted.items())]
+                *["rough_only=false"] * args.numbers, "--trained", *(f"{k}={json.dumps(v)}" for k, v in wanted.items())]
     return vs.main()
 
 
@@ -202,6 +202,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", choices=["reader", "start", "look", "later", "gate"])
     ap.add_argument("--no-motion", action="store_true")
+    ap.add_argument("--numbers", action="store_true", help="gate: R1n has passed, so the model gets the commands as numbers beside the rough video (STATUS 53)")
     ap.add_argument("--run", default=RUN)
     ap.add_argument("--gate", default=os.path.join(vs.SH, "c3_gates", "r3"))
     ap.add_argument("--submission", default=os.path.join(vs.SH, "submissions", "c3_r3"))
