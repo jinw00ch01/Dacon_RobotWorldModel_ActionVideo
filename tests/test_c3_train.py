@@ -471,7 +471,8 @@ class TrainAndGenerateTest(unittest.TestCase):
         with mock.patch.object(reader, "load_action_stats", lambda: (np.zeros(6, np.float32), np.ones(6, np.float32))):
             for pool in (0, 4):
                 call(reader, "--latents", ahead, "--plan", out / "plan.npz", "--clips", 0, 10, "--val-latents", self.root / "holdout.pt",
-                     "--steps", 3, "--batch", 4, "--width", 16, "--dim", 64, "--log-every", 2, "--pool", pool, "--out", self.root / "r.pt")
+                     "--steps", 3, "--batch", 4, "--width", 16, "--dim", 64, "--log-every", 2, "--pool", pool, "--loss", "even" if pool else "nll",
+                     "--out", self.root / "r.pt")
             held = io.StringIO()
             with mock.patch.object(reader.cl, "frozen_clips", lambda plan: np.arange(len(plan["episode"])) < 7), contextlib.redirect_stdout(held):
                 call(reader, "--latents", ahead, "--plan", out / "plan.npz", "--clips", 0, 10, "--val-latents", self.root / "holdout.pt",
