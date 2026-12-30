@@ -14,7 +14,8 @@ Another backbone (STATUS 26), judged by one checkpoint: --adapter <file> instead
 registered settings that differ from v5's, such as --expect "size=[256, 320]" adapter_clips=64000, --trained fix_wrist=true for
 what its training was registered with, and --sweep <folder> to repeat the choice of the guidance. For a model that takes rough
 videos as an input (STATUS 48) also the cameras are checked, the network that found them and whether the model had to get the
-actions as numbers too, and its windows are compared with those of submission 5 and of the candidate R0n for the hand-over.
+actions as numbers too, and its windows are compared with those of submission 5 and of the candidates R0n and R1 for the hand-over.
+--beat R1: a candidate that has to be better than this one too (STATUS 51); the gate does not know this rule and makes the CSV anyway.
 Writes C:/Dacon/WM_Shared/verify_scores/<gate folder, "/" as "_">.json after each part; exits non-zero on any problem.
 """
 import argparse, filecmp, glob, hashlib, json, os, subprocess, sys, time
@@ -29,7 +30,7 @@ FULL, SUB64 = os.path.join(SH, "holdout_v1"), os.path.join(SH, "holdout_v1_sub64
 EVAL = os.path.join(REPO, "open", "data", "eval")
 EARLIER = os.path.join(SH, "submissions", "sub7")  # accepted by the board: reference for the anchor and the CSV format
 BASE = os.path.join(SH, "submissions", "sub5")
-BEST = os.path.join(SH, "submissions", "sub5_newer", "anchor_t20", "videos")  # what the board compares a candidate with
+BEST = os.path.join(SH, "submissions", "c3_r1", "anchor_t20", "videos")  # what the board compares a candidate with
 IDMS = ("idm_v2", "idm_v1")
 TRUE64 = os.path.join(SUB64, "gt_videos")
 D1 = os.path.join(SH, "holdout_v1_sub64_d1")  # SUB64 with shifted commands
@@ -39,6 +40,7 @@ POSE_PARTS = {**PARTS, "newer": (NEW64, SUB64, "auto")}  # one more set for a mo
 MIRRORED_AT = 3.0  # STATUS 29: threshold for a robot that counts lift and elbow backwards
 RULE = {"ANCHOR_MARGIN": 0.003, "G1_MAX_DT": 0.005, "G1_MAX_VISUAL": 0.005, "G1_MAX_BLOWUPS": 4, "DINO_BLOWUP": 0.15,
         "G2_MAX_DT": 0.005, "G3_MAX_DT": 0.02}  # copied from the text, not from wmgen.v5_gate
+BEAT = {"gain": 0.005, "followed": 0.95}  # STATUS 51 (라): what a candidate has to do better than an earlier one, see `beats`
 SAME_SCORE = 0.003  # means over 64 windows from the GPU and from our code on the CPU have differed by up to 0.001
 SETTINGS = {"steps": 30, "guidance": 3.0, "seed": 0, "size": [240, 320]}
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -162,6 +164,12 @@ def judge(sets, bases, net_blowups=False, pose=False):
     return out
 
 
+def beats(d):
+    """STATUS 51 (라). d: verify_rough.compare of the 192 windows with those of an earlier candidate. T, the mean of both IDMs, has to be lower
+    by more than the gain, and at least so many times its share of the commanded motion has to be there, by idm_v2."""
+    return d["n"] == 192 and d["T"]["mean"] < -BEAT["gain"] and d["followed"] >= BEAT["followed"]
+
+
 def movement(readings):
     """How far the joints that an IDM read from the videos (score_arms.py) are from their place in frame 0, on average."""
     with np.load(readings) as z:
@@ -224,10 +232,11 @@ def check_soup(soup, sources):
 
 
 def trained_with(adapter):
-    """The settings that a one-file adapter was trained with."""
+    """The settings that a one-file adapter was trained with, and its optimizer step and place in the order of the clips."""
     import torch
 
-    return torch.load(adapter, map_location="cpu", weights_only=False, mmap=True)["args"]
+    saved = torch.load(adapter, map_location="cpu", weights_only=False, mmap=True)
+    return {**saved["args"], **{k: saved.get(k) for k in ("step", "seen")}}
 
 
 def settings(pairs):
@@ -295,7 +304,7 @@ def check_settings(folder, model, want, root=None, trained=None, made="raw", wit
         from tools.verify.verify_rough import check_cameras, numbers_left_out
 
         bad, lost = check_cameras(folder, root, made)
-        want = {**want, "without_camera": lost, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None}
+        want = {"rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None, **want, "without_camera": lost}
     bad += [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
         bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
@@ -375,9 +384,14 @@ def main():
     ap.add_argument("--net-blowups", action="store_true", help="registered for this candidate, as in wmgen.v5_gate")
     ap.add_argument("--expect", nargs="*", default=[], metavar="KEY=JSON", help=f"registered settings other than {SETTINGS}")
     ap.add_argument("--trained", nargs="*", default=[], metavar="KEY=JSON", help="with --adapter: registered settings of its training")
+    ap.add_argument("--beat", help="an earlier candidate (verify_rough.RIVALS) that this one has to beat, see `beats`")
     args = ap.parse_args()
     os.environ.setdefault("OMP_NUM_THREADS", "3")  # a training may need the other cores
     sys.path.insert(0, REPO)
+    if args.beat:  # fail now, not at night, if nobody knows it
+        from tools.verify.verify_rough import RIVALS
+
+        RIVALS[args.beat]
     tag = os.path.relpath(args.gate, SH).replace(os.sep, "_")
     want = {**SETTINGS, **settings(args.expect)}
     if args.adapter:
@@ -433,9 +447,10 @@ def main():
     ours = report["ours"] = judge(sets, bases, args.net_blowups, pose)
     arm = "raw" if ours["anchor"] == "none" else "t20"
     if (trained or {}).get("rough"):
+        report["problems"] += check_run(args.gate, model, want["guidance"])
+    if (trained or {}).get("rough") or args.beat:
         from tools.verify.verify_rough import beside
 
-        report["problems"] += check_run(args.gate, model, want["guidance"])
         report["beside"] = beside({m: sets["full"][arm, m] for m in IDMS}, f"{tag}_full_{arm}")
     gates = [g for g in ("G1", "G2", "G3") if g in ours]
     report["lead"] = {"anchor": lead["anchor_choice"]["anchor"], **{g: lead.get(g, {}).get("pass") for g in gates}, "PASS": lead["PASS"],
@@ -446,6 +461,12 @@ def main():
     if not lead["PASS"]:
         save("done: the gate failed, no submission")
         return 1 if report["problems"] else 0
+    if args.beat:
+        d = report["beside"][args.beat]["192"]
+        report["beats"] = {"candidate": args.beat, "limits": BEAT, "T": d["T"]["mean"], "followed": d["followed"], "PASS": beats(d)}
+        if not beats(d):
+            save(f"done: the gate passed, but the candidate does not beat {args.beat}, no submission")
+            return 1 if report["problems"] else 0
     save("gate checked, waiting for the submission CSV")
     csv = wait(lambda: glob.glob(os.path.join(args.submission, "submission*.csv")))[0]
     size = -1

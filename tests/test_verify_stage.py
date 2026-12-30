@@ -265,8 +265,9 @@ class WholeCheckTest(unittest.TestCase):
 
     STEPS = ("g0", "g1", "g2", "g3", "choice", "full", "shift", "rel", "newer", "verdict")  # as the gate writes them
 
-    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True):
-        """-> exit code, report, what was scored, the guidances and ways of reading that the sets were compared with"""
+    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True, beat=(), against=(-0.02, 1.0)):
+        """-> exit code, report, what was scored, the guidances and ways of reading that the sets were compared with.
+        beat: the option of this name. against: T minus that of R1, and how many times its share of the commanded motion"""
         with tempfile.TemporaryDirectory() as tmp:
             root, asked, compared, steps = Path(tmp), [], [], iter(self.STEPS)
             gate, sweep, run, sub = (root / n for n in ("c3_gates/r1", "c3_gates/r1_guidance", "runs/r1", "sub"))
@@ -307,12 +308,13 @@ class WholeCheckTest(unittest.TestCase):
 
             base = {p: {m: scores(n).set_index("sample_id").drop(columns="user").assign(T=0.2, visual=0.1) for m in vs.IDMS} for p, n in (("full", 192), ("shift", 64), ("rel", 64))}
             settings = lambda folder, model, want, *_: compared.append((want["guidance"], want["abs_mode"], want["adapter_clips"])) or []
-            command = ["verify_stage.py", "--gate", str(gate), "--submission", str(sub), "--adapter", str(run / "a.pt"), "--sweep", str(sweep), "--net-blowups",
+            beside = lambda found, name: {"name": name, "R1": {"192": {"n": 192, "T": {"mean": against[0]}, "followed": against[1]}}}
+            command = ["verify_stage.py", "--gate", str(gate), "--submission", str(sub), "--adapter", str(run / "a.pt"), "--sweep", str(sweep), "--net-blowups", *beat,
                        "--expect", "size=[256, 320]", "shift=5.0", "adapter_clips=64000", "--trained", *(f"{k}={json.dumps(v)}" for k, v in self.TRAINED.items())]
             trained = {**self.TRAINED, "action_input": "pose:bridge_orig_lerobot:scaled:-90"}
             with mock.patch.multiple(vs, SH=tmp, SCORES=tmp, BEST=str(root / "best"), score=score, baselines=lambda: base, trained_with=lambda _: trained, check_settings=settings,
                                      check_eval=lambda sub, anchor, how_made: (how_made(sub), {"anchor": anchor})), \
-                    mock.patch.multiple(verify_rough, the_finder=lambda: str(root / "finder.pt"), beside=lambda found, name: {"name": name}), \
+                    mock.patch.multiple(verify_rough, the_finder=lambda: str(root / "finder.pt"), beside=beside), \
                     mock.patch.object(vs.time, "sleep", lambda s: works(s) if s == 60 else None), mock.patch.object(vs.sys, "argv", command), \
                     mock.patch("builtins.print"):
                 code = vs.main()
@@ -327,7 +329,8 @@ class WholeCheckTest(unittest.TestCase):
         both = lambda calls: {(prefix, a) for prefix, arms in calls for a in arms}
         self.assertEqual(both(asked[8:]), both(ahead))  # and the check itself asks for nothing else
         self.assertEqual(compared, [*((g, "auto", 64000) for g in range(4)), *((2, mode, 64000) for mode in ("auto", "keep", "rel", "auto", "auto"))])
-        self.assertEqual((report["guidance"]["guidance"], report["eval"], report["beside"]), (2, {"anchor": "none", "changed": 2}, {"name": "c3_gates_r1_full_raw"}))
+        self.assertEqual((report["guidance"]["guidance"], report["eval"], report["beside"]["name"]), (2, {"anchor": "none", "changed": 2}, "c3_gates_r1_full_raw"))
+        self.assertNotIn("beats", report)
 
     def test_a_gate_that_is_over_before_all_is_scored(self):
         with mock.patch.object(vs, "score_ahead", lambda *_: [vs.time.sleep(60) for _ in self.STEPS]):  # as if the check began now
@@ -339,6 +342,16 @@ class WholeCheckTest(unittest.TestCase):
             code, report, *_ = self.check(passed=False)
         self.assertEqual((report["problems"], "eval" in report), (["anchor: ours t20, lead none"], False))
         self.assertIn("no submission", report["state"])
+
+    def test_a_candidate_that_has_to_beat_an_earlier_one(self):
+        """STATUS 51 (라): T has to be lower by more than 0.005 and at least 0.95 times the share of the command be there. The gate has passed in any case."""
+        for against, better in (((-0.0051, 0.95), True), ((-0.0049, 1.2), False), ((-0.03, 0.949), False), ((0.01, 1.0), False)):
+            code, report, *_ = self.check(beat=("--beat", "R1"), against=against)
+            self.assertEqual((code, report["problems"], report["beats"]["PASS"], "eval" in report), (0, [], better, better), against)
+            self.assertEqual("no submission" in report["state"], not better)
+        self.assertFalse(vs.beats({"n": 128, "T": {"mean": -0.1}, "followed": 1.0}))  # all windows have to be there
+        with self.assertRaises(KeyError):
+            self.check(beat=("--beat", "r1"))
 
     def test_a_generator_that_ran_in_another_way(self):
         for change, n in (({"flags": self.FLAGS + " --finder other.pt"}, 1), ({"flags": self.FLAGS.replace("2", "3")}, 1), ({"finder": "another"}, 1),
