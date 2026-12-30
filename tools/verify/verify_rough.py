@@ -57,6 +57,7 @@ FURTHER = "n1 0.9"  # a second candidate next to the rough videos as they are, w
 R0N, FIRST = os.path.join(vs.SH, "arm_gates", "r0_n1"), "gate_" + FURTHER.replace(" ", "_")  # its gate, and the name of our report on it
 R0N_SETS = {**{root: os.path.join(R0N, part) for root, part in ((vs.FULL, "full"), (vs.NEW64, "newer"), (vs.D1, "shift"), (vs.SUB64, "rel"))},
             vs.EVAL: os.path.join(vs.SH, "submissions", "arm_r0_n1")}  # where its videos of the clips of a folder are
+RIVALS = {"R0n": (R0N, f"{NAME}_{FIRST}"), "R1": (os.path.join(vs.SH, "c3_gates", "r1"), "c3_gates_r1")}  # their gates, and our names of the scores
 JUDGE = os.path.join(ARM, "match", "judge.pt")  # says which of two arms is bent like the readings (STATUS 48 (퍼)), and its registered training
 JUDGED = {"steps": "6000", "batch": "40", "lr": "0.0003", "cut": "0.7", "most": "300", "seed": "0"}
 JUDGES = {"j1": JUDGE}
@@ -631,13 +632,20 @@ def check_cameras(folder, root, made="raw"):
     return bad, lost
 
 
+def validation(run, clips):
+    """The mean errors of a training's last validation at this clip, over its noise levels: {"act": with the actions, "noact": without, "rough":
+    with the rough video alone, "bare": with the numbers alone}, or None."""
+    with open(os.path.join(run, "log.jsonl"), encoding="utf-8") as f:
+        val = {r["clip"]: r["val"] for r in map(json.loads, f) if "val" in r}.get(clips)
+    of = lambda kind: [v for k, v in val.items() if k.startswith(kind + "_") and k[len(kind) + 1 :].replace(".", "").isdigit()]
+    return None if val is None else {kind: float(np.mean(of(kind))) for kind in ("act", "noact", "rough", "bare") if of(kind)}
+
+
 def numbers_left_out(adapter, clips):
     """docs/STATUS.md 48 (바): where a camera is known such a model gets the rough video without the actions as numbers if this has the lower
     mean error in the validation at the end of its training. None: there was no validation at this clip."""
-    with open(os.path.join(os.path.dirname(adapter), "log.jsonl"), encoding="utf-8") as f:
-        val = {r["clip"]: r["val"] for r in map(json.loads, f) if "val" in r}.get(clips)
-    mean = lambda kind: np.mean([v for k, v in val.items() if k.startswith(kind + "_") and k[len(kind) + 1 :].replace(".", "").isdigit()])
-    return None if val is None else bool(mean("rough") < mean("act"))
+    val = validation(os.path.dirname(adapter), clips)
+    return None if val is None else val["rough"] < val["act"]
 
 
 def camera_errors(cameras, root, draws=4):
@@ -675,19 +683,20 @@ def reference():
     return vs.baselines()["full"], readings("rough_reference_kept", "route5_auto")
 
 
-def rival(folder, what):
-    """The scores and the readings of an earlier candidate's 192 windows, with the better anchor."""
-    scores = vs.score(f"{NAME}_{what}_full", vs.FULL, arms_of(os.path.join(folder, "full")))  # does nothing if its gate was checked
+def rival(folder, name):
+    """The scores and the readings of an earlier candidate's 192 windows, with the better anchor. name: of its scores"""
+    scores = vs.score(f"{name}_full", vs.FULL, arms_of(os.path.join(folder, "full")))  # does nothing if its gate was checked
     anchor, _ = better_anchor(scores)
-    return {m: scores[anchor, m] for m in vs.IDMS}, readings(f"{NAME}_{what}_full_{anchor}")
+    return {m: scores[anchor, m] for m in vs.IDMS}, readings(f"{name}_full_{anchor}")
 
 
 def beside(found, name):
-    """For the hand-over of a model that takes rough videos as an input, no part of its rule: its 192 windows, and the 128 of them that have not
-    chosen its guidance, against those of submission 5 and of R0n. found: {idm: table}; name: of its readings."""
+    """For the hand-over of a model that takes rough videos as an input: its 192 windows, and the 128 of them that have not chosen its guidance,
+    against those of submission 5 and of the RIVALS. Part of its rule only if one of them has to be beaten (verify_stage.beats).
+    found: {idm: table}; name: of its readings."""
     who, read, shown, every = windows(), readings(name), set(clips(vs.SUB64)), clips(vs.FULL)
     return {other: {n: compare(found, base, read, usual, ids, who) for n, ids in (("192", every), ("128", [i for i in every if i not in shown]))}
-            for other, (base, usual) in (("submission 5", reference()), ("R0n", rival(R0N, FIRST)))}
+            for other, (base, usual) in (("submission 5", reference()), *((k, rival(*v)) for k, v in RIVALS.items()))}
 
 
 def differs(name, ours, lead, at=vs.SAME_SCORE):
@@ -772,7 +781,7 @@ def draw(report, args, drawer="p1"):
     if not vs.same_file(lead["against"], R0N):
         bad.append(f"the ways were compared with {lead['against']}")
     for key, folder, what in (("minus_r0_n1", R0N, FIRST), ("minus_r0", GATE, "gate")):
-        base, usual = rival(folder, what)
+        base, usual = rival(folder, f"{NAME}_{what}")
         report[key] = {way: compare(table[way], base, read[way], usual, ids, who) for way in names}
         for way, d in report[key].items():
             theirs = told.get(folder, {}).get(names[way], {})
@@ -868,13 +877,13 @@ def gate(report, args):
     report["verdict"] = {"anchor": "none" if anchor == "raw" else "t20", "PASS": judge_unseen(d)}
     bad += differs("128 windows", numbers(d), means(lead)) + differs("128 windows", motions(d), lead, 0.01)
     if drawer:  # these windows have judged others before, so it has to be surely better than the candidate before it
-        before, theirs = rival(R0N, FIRST), lead.get("against", {})
+        before, theirs = rival(R0N, f"{NAME}_{FIRST}"), lead.get("against", {})
         d = report["minus_r0_n1"] = compare(found, before[0], read, before[1], ids, who)
         report["verdict"]["PASS"] = report["verdict"]["PASS"] and surely_lower(d["T"], by=RULE["sure"])
         bad += differs("against R0n", numbers(d), means(theirs)) + differs("against R0n", motions(d), theirs, 0.01)
         bad += [] if vs.same_file(theirs.get("gate", ""), R0N) else [f"the gate has compared the videos with {theirs.get('gate')}"]
     elif judge:  # in a few windows two arms move; the others have the very videos of the candidate before
-        before, theirs, own = rival(R0N, FIRST), lead.get("against", {}), arms_of(os.path.join(args.gate, "full"))[anchor]
+        before, theirs, own = rival(R0N, f"{NAME}_{FIRST}"), lead.get("against", {}), arms_of(os.path.join(args.gate, "full"))[anchor]
         d = report["minus_r0_n1"] = compare(found, before[0], read, before[1], ids, who)
         changed = [i for i in ids if not same_bytes(os.path.join(own, i + ".mp4"), os.path.join(arms_of(os.path.join(R0N, "full"))[anchor], i + ".mp4"))]
         each = pd.DataFrame({m: (found[m]["T"] - before[0][m]["T"]).loc[changed] for m in vs.IDMS})
@@ -888,7 +897,7 @@ def gate(report, args):
         elif changed:
             bad += differs("windows in which two arms move", {"mean": few["sum"] / len(changed)}, {"mean": sum(told["T"].values()) / len(changed)}, 0.01)
     elif way:
-        before = rival(GATE, "gate")
+        before = rival(GATE, f"{NAME}_gate")
         d = report["minus_rough_as_they_are"] = compare(found, before[0], read, before[1], ids, who)
         report["verdict"]["if_both_pass"] = judge_two(d)
     bad += differs("128 windows", {k: report["verdict"][k] for k in ("anchor", "PASS")}, lead)
