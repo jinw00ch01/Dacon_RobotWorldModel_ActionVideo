@@ -395,8 +395,13 @@ def careful(finder, judge):
     from wmgen.arm import look as looking
 
     looker = looking.Looker(finder, device="cpu", judge=judge)
-    net = looker.net
-    looker.net = lambda x, told: tuple(torch.cat(t) for t in zip(*(net(a, b) for a, b in zip(x.split(2), told.split(2)))))
+    looker.rounds, net = False, looker.net
+
+    def two_at_a_time(x, told):
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=looker.rounds):
+            return tuple(torch.cat(t).float() for t in zip(*(net(a, b) for a, b in zip(x.split(2), told.split(2)))))
+
+    looker.net = two_at_a_time
     return looker
 
 
@@ -415,15 +420,39 @@ def two_answers(looker, picture, q, again=10):
     return first, second, np.array([b - a for a, b in (looker.judge(picture, q, pair) for pair in pairs)])  # one by one, for the memory
 
 
+def rounded_answers(looker, picture, q):
+    """The same from a network that rounds its numbers as it does on the GPU. Where few points agree with an answer, that alone can lead the
+    search for the second arm to another place (docs/VERIFY_C3_GATE.md 12)."""
+    looker.rounds = True
+    try:
+        return two_answers(looker, picture, q, again=0)
+    finally:
+        looker.rounds = False
+
+
+def agreement(look, q, c):
+    """c, what the generator has kept of its answers for a picture, against ours: "same" if one of ours says the same of the second arm, and the
+    cameras that it trusts lie within 5 pixels of ours; "rounding" if ours are not all the same, or only those of a network that rounds agree;
+    else "other". look: rounds? -> two_answers; q: the clip's first readings, (1, 6)"""
+    for rounds in (False, True):
+        *found, better = look(rounds)
+        use = (np.asarray(better) > 0) & (min(int(r["used"].sum()) for r in found) >= RULE["sure_points"])
+        far = [off(q, r["camera"], r["zero"], k)[0] > 5 for r, k in zip(found, (c, c["second"])) if k and k["used"] >= RULE["sure_points"]]
+        if bool(c["second"]) in use and not any(far):
+            return "rounding" if rounds or len(set(use)) > 1 else "same"
+    return "other"
+
+
 NEAR = 2e-4  # moves the arm by about a tenth of a pixel of 640, as far as a run on the GPU sees it from where one on the CPU does
-LOOKED = {}  # (clip, its first readings) -> two_answers: the sets of a gate show the same windows again
+LOOKED = {}  # (rounded?, clip, its first readings) -> our answers: the sets of a gate show the same windows again
 
 
-def two_arms(folder, root, judge, made="raw", every=8):
+def two_arms(folder, root, judge, made="raw", every=8, notes=None, may_differ=0.1):
     """-> problems, the clips in which a second arm moves too (docs/STATUS.md 48 (노)): enough points agree with both answers, and the judge
     prefers the second. Looks again at these pictures, at those in which only the points can have prevented it, since nobody writes down how
-    many agreed with an answer that is not used, and at every 8th of the others. One in ten may differ, since the generator rounds its
-    numbers in another way on the GPU. A choice that hangs on rounding is not another answer (see `two_answers`)."""
+    many agreed with an answer that is not used, and at every 8th of the others. A choice that hangs on rounding is not another answer (see
+    `two_answers`, `rounded_answers`). A share of `may_differ` may have one, since we cannot round as the GPU of the generator does. notes: a
+    dict for the counts and the names."""
     import torch
     from PIL import Image
     from wmgen.c3.pose import measured
@@ -437,22 +466,25 @@ def two_arms(folder, root, judge, made="raw", every=8):
     wrong = [i for i in second if more[i] < 0 or min(cameras[i]["used"], cameras[i]["second"]["used"]) < sure]
     bad = [f"{folder}: two arms move in {len(wrong)} clips against the rule, e.g. {wrong[:3]}"] if wrong else []
     points = [i for i in more if i not in second and more[i] > 0 and cameras[i]["used"] >= sure]
-    mine, other, unsure, looker = second + points + [i for i in more if i not in second + points][::every], [], [], None
+    mine, said, looker = second + points + [i for i in more if i not in second + points][::every], {}, None
+
+    def look(i, q, rounds):
+        nonlocal looker
+        if (key := (rounds, i, *q[0].numpy().round(2))) not in LOOKED:
+            looker = looker or careful(network, judge)  # not kept: the scores that come next need the memory
+            picture = np.asarray(Image.open(os.path.join(root, "images", i + ".png")).convert("RGB"))
+            LOOKED[key] = (rounded_answers if rounds else two_answers)(looker, picture, q[0])
+        return LOOKED[key]
+
     for i in mine:
         q = measured(torch.from_numpy(commands(root, i, told.get(i))[0]))[:1]
-        if (key := (i, *q[0].numpy().round(2))) not in LOOKED:
-            looker = looker or careful(network, judge)  # not kept: the scores that come next need the memory
-            LOOKED[key] = two_answers(looker, np.asarray(Image.open(os.path.join(root, "images", i + ".png")).convert("RGB")), q[0])
-        *found, better = LOOKED[key]
-        use = (np.asarray(better) > 0) & (min(int(r["used"].sum()) for r in found) >= sure)
-        theirs = [c for c in (cameras[i], cameras[i]["second"]) if c and c["used"] >= sure]
-        if (i in second) not in use or any(off(q, r["camera"], r["zero"], c)[0] > 5 for r, c in zip(found, theirs)):
-            other.append(i)
-        elif len(set(use)) > 1:
-            unsure.append(i)
+        said[i] = agreement(lambda rounds: look(i, q, rounds), q, cameras[i])
+    other, unsure = ([i for i in mine if said[i] == word] for word in ("other", "rounding"))
     print(f"{folder}: two arms move in {len(second)} of {len(more)} clips; looked again at {len(mine)} pictures, another answer in {other}, "
           f"the choice hangs on rounding in {len(unsure)}: {unsure}", flush=True)
-    return bad + ([f"{folder}: {len(other)} of {len(mine)} pictures have another answer here, e.g. {other[:3]}"] if len(other) > max(1, 0.1 * len(mine)) else []), second
+    if notes is not None:
+        notes.update(two_arms=len(second), looked_at=len(mine), another_answer=other, rounding_decides=unsure)
+    return bad + ([f"{folder}: {len(other)} of {len(mine)} pictures have another answer here, e.g. {other[:3]}"] if len(other) > max(1, may_differ * len(mine)) else []), second
 
 
 def together(first, *more):

@@ -11,8 +11,9 @@ A window is split if one of our eleven answers says that the model does not have
 nothing (verify_rough.two_answers), so these are also the windows in which rounding decides. The second condition has to hold as it is, and
 once more with every improvement in such a window counted as none and every loss as it is.
 Writes C:/Dacon/WM_Shared/verify_scores/which_look.json and which.json, with the names of these windows; exits non-zero on any problem.
+verify_stage.py --ask checks the videos of a candidate that uses the rule (`may_ask`, `check_asked`).
 """
-import argparse, filecmp, hashlib, json, os, shlex, sys, time
+import argparse, contextlib, filecmp, hashlib, io, json, os, shlex, sys, time
 
 import numpy as np, pandas as pd
 
@@ -25,6 +26,7 @@ WINDOWS = os.path.join(vs.REPO, "configs", "splits", "holdout_v1_which_windows.c
 LISTED = "14d779ef5b75312aaaa5294f88b7a1917ba2d2214c73c9150a1b99352725e72a"  # sha256 of the registered list, with LF
 MODEL = os.path.join(vs.SH, "c3", "runs", "r1", "adapter_0064000.pt")
 SWEEP = os.path.join(vs.SH, "c3_gates", "r1n_guidance")  # has chosen the guidance (STATUS 53)
+STEERED = [vs.pushed(os.path.join(vs.SH, "c3", "reader", "reader_v2.pt"), w) for w in (1, 3)]  # so may the videos be made too, if that test is passed
 SEEN, REPORT = (os.path.join(vs.SCORES, name + ".json") for name in ("which_look", "which"))
 ASKED = {"levels": [0.95, 0.9], "seeds": 8, "lines": [-200.0, -50.0], "hold": {"wider": 0.03, "share": 0.5, "near": 4, "same": 0.3}}
 SETTINGS = {"steps": 30, "seed": 0, "size": [256, 320], "shift": 5.0, "adapter_clips": 64000, "abs_mode": "auto", "rough_only": False}
@@ -85,6 +87,13 @@ def look(w):
 def write(path, what):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(what, f, indent=1)
+
+
+def answer(kept):
+    """An answer of `look` as the search gives it"""
+    import torch
+
+    return {**{k: torch.tensor(kept[k], dtype=torch.float64) for k in ("camera", "zero")}, "used": torch.ones(kept["used"])}
 
 
 def asks(one):
@@ -173,43 +182,89 @@ def check_found(found):
 
 
 def compared(w, seen, found, actions):
-    """What our own search says of the windows: (split, those in which rounding decides here, those with another answer). actions: {window: (16, 6)}"""
-    import torch
+    """What our own search says of the windows: (split, those in which rounding decides, those with another answer). Where it says something else than
+    the generator we look again with a network that rounds as the GPU does; that explains a window, but does not make it less split.
+    actions: {window: (16, 6)}"""
+    said, looker = {}, None
 
-    split, rounding, other = [], [], []
+    def look_at(i, q, rounds):
+        nonlocal looker
+        if not rounds:
+            return (*map(answer, seen[i]["arms"]), seen[i]["better"])
+        looker = looker or vr.careful(vr.the_finder(), vr.JUDGE)
+        return vr.rounded_answers(looker, recorded(w.loc[i])[0], q[0])
+
     for i in w.index:
-        ours, theirs = asks(seen[i]), bool(found[i]["second"])
-        split += [i] if theirs and not ours.all() else []
-        rounding += [i] if len(set(ours)) > 1 else []
         q = measured(actions[i])[:1]
-        pairs = [(a, b) for a, b in zip(seen[i]["arms"], (found[i], found[i]["second"])) if b and min(a["used"], b["used"]) >= vr.RULE["sure_points"]]
-        far = [vr.off(q, *(torch.tensor(a[k], dtype=torch.float64) for k in ("camera", "zero")), b)[0] > 5 for a, b in pairs]
-        other += [i] if ours[0] != theirs or any(far) else []
-    return split, rounding, other
+        said[i] = vr.agreement(lambda rounds: look_at(i, q, rounds), q, found[i])
+    split = [i for i in w.index if found[i]["second"] and not asks(seen[i]).all()]
+    return split, *([i for i in w.index if said[i] == word] for word in ("rounding", "other"))
+
+
+def rule():
+    """What gen_stats.json says of videos that were made with the rule"""
+    return {"judge": vr.JUDGE, "judge_sha256": vr.sha256(vr.JUDGE), "asked": ASKED}
+
+
+def named(found):
+    """And which clips it has to name, by their cameras"""
+    return {"second": sorted(i for i, c in found.items() if c["second"]), "moves": {m: sorted(i for i, c in found.items() if c.get("moves") == m) for m in ("first", "second", "both")}}
+
+
+def may_ask(model, want):
+    """-> problems, unless the rule was accepted here, with the judge that is there now, for this model and with these settings"""
+    r = vs.read_json(REPORT) if os.path.exists(REPORT) else {}
+    if r.get("state") != "done" or "settings" not in r or not r["verdict"]["accepted"]:
+        return ["the model may say which arm moves, but our own check of that has not accepted it"]
+    bad = [f"the check of which arm moves has problems of its own: {r['problems']}"] if r["problems"] else []
+    if r["judge_sha256"] != vr.sha256(vr.JUDGE) or not vs.same_file(model, MODEL):
+        bad.append(f"which arm moves was checked with another judge, or for another model than {model}")
+    other = {k: want.get(k) for k in {**r["settings"], **vs.pushed("", 0)} if want.get(k) != r["settings"].get(k)}
+    return bad + ([f"which arm moves was checked with {r['settings']}, but the candidate has {other}"] if other else [])
+
+
+def check_asked(folder, root, notes=None, made="raw"):
+    """-> problems of a candidate's videos that were made with the rule: does it say of every clip what its cameras and the evidence say, and are they
+    asked about where our own search would ask? That one sees the clips with two arms and every 8th of the others (verify_rough.two_arms), and
+    writes into notes what it has found. Which arm moves in the eval clips is neither shown nor counted (STATUS 56); since nobody can look for the
+    reason there, more of them may differ."""
+    found, g, hide = vs.read_json(folder, made, "cameras.json"), vs.read_json(folder, made, "gen_stats.json"), vs.same_file(root, vs.EVAL)
+    with contextlib.redirect_stdout(io.StringIO()) if hide else contextlib.nullcontext():
+        bad = check_found(found) + vr.two_arms(folder, root, vr.JUDGE, made, notes=None if hide else notes, may_differ=0.25 if hide else 0.1)[0]
+    bad += [f"{k} is {g.get(k)}, expected {v}" for k, v in named(found).items() if g.get(k) != v]
+    return [f"{folder}: " + ("the rule for two arms was not used as registered" if hide else "; ".join(bad))] if bad else []
+
+
+def flags_of(line):
+    """{option: its values, as they are written} of a command line"""
+    out = {}
+    for x in shlex.split(line, posix=False):
+        if x.startswith("--"):
+            out[x] = values = []
+        else:
+            values.append(x)
+    return out
 
 
 def check_made(made, found, lead):
-    """-> problems of how the arms were looked for and the videos made. lead: check.json"""
-    trained, settings = vs.trained_with(MODEL), dict(SETTINGS)
-    moves = {m: sorted(i for i, c in found.items() if c.get("moves") == m) for m in ("first", "second", "both")}
-    judged = {"judge": vr.JUDGE, "judge_sha256": vr.sha256(vr.JUDGE), "second": sorted(i for i, c in found.items() if c["second"]), "asked": ASKED, "moves": moves}
-    bad = vs.check_settings(made, MODEL, {**settings, **judged, "guidance": 0}, os.path.join(made, "clips"), trained, "asked")
-    chosen, words = vs.read_json(SWEEP, "choice.json")["guidance"], shlex.split(lead["flags"], posix=False)
+    """-> (problems of how the arms were looked for and the videos made, what had to be chosen before). lead: check.json"""
+    trained = vs.trained_with(MODEL)
+    bad = vs.check_settings(made, MODEL, {**SETTINGS, **rule(), **named(found), "guidance": 0}, os.path.join(made, "clips"), trained, "asked")
+    chosen, given = vs.read_json(SWEEP, "choice.json")["guidance"], flags_of(lead["flags"])
     if lead["guidance"] != chosen:
         bad.append(f"the videos were made with guidance {lead['guidance']}, chosen was {chosen}")
-    path, given = os.path.join(vs.SCORES, "c3_gates_r1n_steer.json"), dict(zip(words[::2], words[1::2]))
-    tested = vs.read_json(path) if os.path.exists(path) else {"weight": None}  # by verify_steer.py; the model thread goes by its own numbers
-    steer = vs.pushed(given.pop("--reader"), given.pop("--reader-weight")) if "--reader" in given else {}
-    if given or steer != (vs.pushed(tested["reader"], tested["weight"]) if tested["weight"] else {}):
-        bad.append(f"the videos were made with the flags '{lead['flags']}', our own steering test has chosen {tested['weight']}")
+    steer = vs.pushed(given.pop("--reader")[0], given.pop("--reader-weight")[0]) if "--reader" in given else {}
+    if given or steer and steer not in STEERED:
+        bad.append(f"the videos were made with the flags '{lead['flags']}', which nobody has registered")
+    settings = {**steer, "guidance": chosen, "size": SETTINGS["size"]}
     for way in ("on", "off"):
         folder = os.path.join(made, way)
-        bad += vs.check_settings(folder, MODEL, {**settings, **steer, "guidance": chosen}, os.path.join(made, "changed"), trained)
+        bad += vs.check_settings(folder, MODEL, {**SETTINGS, **settings}, os.path.join(made, "changed"), trained)
         if vs.read_json(folder, "raw", "cameras.json") != vs.read_json(folder, "known.json"):  # the number of held places is found again
             bad.append(f"{folder}: the cameras or the held places are not those that were found")
     if not vr.same_bytes(os.path.join(os.path.dirname(MODEL), "finder.pt"), vr.the_finder()):
         bad.append("the arms were not looked for with the accepted network")
-    return bad
+    return bad, settings
 
 
 def main():
@@ -234,7 +289,8 @@ def main():
     vs.wait(lambda: os.path.exists(os.path.join(args.made, "check.json")))
     time.sleep(5)
     lead, found = vs.read_json(args.made, "check.json"), vs.read_json(args.made, "asked", "cameras.json")
-    bad += check_inputs(args.made, w, seen, found) + check_found(found) + check_made(args.made, found, lead)
+    more, report["settings"] = check_made(args.made, found, lead)
+    bad += check_inputs(args.made, w, seen, found) + check_found(found) + more
     actions = {i: np.load(os.path.join(args.made, "clips", "actions", i + ".npy")) for i in w.index}
     split, rounding, other = compared(w, seen, found, actions)
     report["ours"] = {"asked": sum(bool(x[0]) for x in ours.values()), "split": split, "rounding_decides": rounding, "another_answer": other}
@@ -248,7 +304,9 @@ def main():
     scores = vs.score("which", os.path.join(args.made, "changed"), {way: os.path.join(args.made, way, "anchor_t20", "videos") for way in ("on", "off")})
     gain = {m: scores["on", m]["T"] - scores["off", m]["T"] for m in vs.IDMS}
     report["verdict"] = judge(asked, gain, asked.robot + " " + asked.episode.astype(str), split)
+    steering = os.path.join(vs.SCORES, "c3_gates_r1n_steer.json")  # by verify_steer.py; the model thread has decided by its own numbers
     report["for_information"] = {"arm, without split windows": finds(asked[~asked.split]),
+                                 "reader_weight that our own steering test has chosen": vs.read_json(steering)["weight"] if os.path.exists(steering) else "not there",
                                  "half of the noise samples says something else": sorted(i for i in asked.index if says(found[i]["evidence"][:4]) != says(found[i]["evidence"][4:])),
                                  "T_by_robot": {r: [round(float(x.mean()), 4), len(x)] for r, x in pd.DataFrame(gain).mean(axis=1).groupby(asked.robot[changed])}}
     asked.join(pd.DataFrame(gain).rename(columns="{} on - off".format)).to_csv(os.path.join(vs.SCORES, "which_windows.csv"))

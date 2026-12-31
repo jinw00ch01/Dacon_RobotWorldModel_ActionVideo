@@ -18,6 +18,7 @@ actions as numbers too, and its windows are compared with those of submission 5 
 --beat R1: a candidate that has to be better than this one too (STATUS 51); the gate does not know this rule and makes the CSV anyway.
 --beat-outside: and also on the windows outside of holdout_v1_sub64, for a candidate that was thought of because of its scores there (STATUS 53).
 --steer <reader> <weight>: a motion reader has pushed the sampler in all videos but those that chose the guidance (STATUS 53, verify_steer.py).
+--ask: in the same videos the model itself was asked which of two arms moves, and the other one was held still (STATUS 56, verify_which.py).
 Writes C:/Dacon/WM_Shared/verify_scores/<gate folder, "/" as "_">.json after each part; exits non-zero on any problem.
 """
 import argparse, filecmp, glob, hashlib, json, os, shlex, subprocess, sys, time
@@ -334,7 +335,7 @@ def check_settings(folder, model, want, root=None, trained=None, made="raw", wit
         from tools.verify.verify_rough import check_cameras, numbers_left_out
 
         bad, lost = check_cameras(folder, root, made)
-        want = {**UNUSED, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None, **want, "without_camera": lost}
+        want = {**UNUSED, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None, "asked": None, **want, "without_camera": lost}
     bad += [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
         bad.append(f"{folder}: videos come from {g['adapter']}, not {model}")
@@ -360,13 +361,16 @@ def options(flags):
 def check_run(gate, model, want):
     """-> problems of a gate for a model that takes rough videos as an input: the generator must have run with the registered options alone,
     and with the network that finds the cameras which was accepted. The sets themselves do not say which one it was. With the option --judge
-    two arms could move, which was decided against before the first video of such a model (docs/VERIFY_C3_GATE.md 9)."""
+    alone two arms could move, which was decided against before the first video of such a model (docs/VERIFY_C3_GATE.md 9); with --ask-model
+    too the model says which one does (12)."""
     from tools.verify.verify_rough import same_bytes, the_finder
 
     run, made = read_json(gate, "run_args.json"), read_json(gate, "full", "raw", "gen_stats.json")
     flags = f"--guidance {want['guidance']} --steps 30 --seed 0 --abs-mode auto" + " --rough-only" * bool(made["rough_only"])
     if want.get("reader"):
         flags += f" --reader {want['reader']} --reader-weight {want['reader_weight']}"
+    if want.get("asked"):
+        flags += " --judge j1 --ask-model"
     bad = [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in (("generator", "wmgen.c3.gen"), ("true_angles", True)) if run.get(k) != v]
     if options(run.get("gen_flags", "")) != options(flags):
         bad.append(f"the gate ran with gen_flags {run.get('gen_flags')}, registered {flags}")
@@ -435,8 +439,11 @@ def main():
     ap.add_argument("--trained", nargs="*", default=[], metavar="KEY=JSON", help="with --adapter: registered settings of its training")
     ap.add_argument("--beat", help="an earlier candidate (verify_rough.RIVALS) that this one has to beat, see `beats`")
     ap.add_argument("--steer", nargs=2, metavar=("READER", "WEIGHT"), help="with --sweep: a motion reader pushes the sampler, but not in the sweep")
+    ap.add_argument("--ask", action="store_true", help="with --sweep: the model was asked which of two arms moves, but not in the sweep")
     ap.add_argument("--beat-outside", action="store_true", help="with --beat and --sweep: T has to be lower on the 128 windows outside of SUB64 too")
     args = ap.parse_args()
+    if (args.steer or args.ask) and not args.sweep:
+        ap.error("--steer and --ask need --sweep")
     os.environ.setdefault("OMP_NUM_THREADS", "3")  # a training may need the other cores
     sys.path.insert(0, REPO)
     if args.beat:  # fail now, not at night, if nobody knows it
@@ -466,6 +473,11 @@ def main():
     trained = trained_with(model) if args.adapter else None
     pose = trained is not None and trained.get("action_input", "joints") != "joints"
     parts = POSE_PARTS if pose else PARTS
+
+    def made_right(folder, inputs, abs_mode, notes=None):
+        bad = check_settings(folder, model, {**want, "abs_mode": abs_mode}, inputs, trained)
+        return bad + (verify_which.check_asked(folder, inputs, notes) if args.ask else [])
+
     save("scoring what the gate has made")
     if args.sweep:
         chosen = os.path.join(args.sweep, "choice.json")
@@ -475,6 +487,12 @@ def main():
         bad, report["guidance"] = check_sweep(args.sweep, swept(args.sweep), model, want, trained)
         report["problems"] += bad
         want.update(steer, guidance=report["guidance"]["guidance"])
+        if args.ask:
+            from tools.verify import verify_which
+
+            report["problems"] += verify_which.may_ask(model, want)
+            want.update(verify_which.rule())
+            report["asked"] = {}
         if args.beat_outside:
             report["first"] = first_look(on_sub64(swept(args.sweep), want["guidance"]), before)
         save("guidance checked, scoring what the gate has made")
@@ -502,7 +520,7 @@ def main():
         if not os.path.isdir(folder):  # a gate started from older code
             report["problems"].append(f"the gate has no {part} set")
             continue
-        report["problems"] += check_settings(folder, model, {**want, "abs_mode": abs_mode}, inputs, trained)
+        report["problems"] += made_right(folder, inputs, abs_mode, report["asked"].setdefault(part, {}) if args.ask else None)
         sets[part] = score_part(args.gate, tag, part, sets.get("full"))
     ours = report["ours"] = judge(sets, bases, args.net_blowups, pose)
     arm = "raw" if ours["anchor"] == "none" else "t20"
@@ -535,8 +553,7 @@ def main():
     while os.path.getsize(csv) != size:  # still being written
         size = os.path.getsize(csv)
         time.sleep(30)
-    bad, report["eval"] = check_eval(args.submission, ours["anchor"],
-                                     lambda folder: check_settings(folder, model, {**want, "abs_mode": "auto"}, EVAL, trained))
+    bad, report["eval"] = check_eval(args.submission, ours["anchor"], lambda folder: made_right(folder, EVAL, "auto"))
     report["problems"] += bad
     _, *other = filecmp.cmpfiles(arms_of(args.submission)[arm], BEST, os.listdir(BEST), shallow=False)
     report["eval"]["changed"] = sum(map(len, other))

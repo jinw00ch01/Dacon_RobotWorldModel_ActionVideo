@@ -751,23 +751,29 @@ class VideosTest(unittest.TestCase):
         one = lambda scores=(0.0, -0.5), **kw: kept(camera, scores=list(scores), second=None, **kw)
         two = lambda other=moved, points=9, scores=(0.0, 0.5): kept(camera, scores=list(scores), second=kept(other, used=points))
 
-        def problems(cameras, better=0.5, points=9, times=1):
-            """better: by how much our judge prefers the second answer, or what it says when it is asked several times
+        def problems(cameras, better=0.5, points=9, times=1, notes=None, rounded=None):
+            """better: by how much our judge prefers the second answer, or what it says when it is asked several times; rounded: this and the
+            points of a network that rounds, if it says something else
             -> number of problems, of clips in which two arms move, and of pictures that we have looked at"""
             looked, answer = [], lambda camera, points=9: {"camera": camera, "zero": zero, "used": torch.ones(points)}
-            look_again = lambda looker, picture, q: looked.append(1) or (answer(camera), answer(moved, points), np.atleast_1d(better))
+            ours = lambda better, points: (answer(camera), answer(moved, points), np.atleast_1d(better))
             (made / "cameras.json").write_text(json.dumps(cameras))
-            with mock.patch.multiple(vr, careful=lambda *a: None, two_answers=look_again, the_finder=lambda: "finder.pt", LOOKED={}), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.multiple(vr, careful=lambda *a: None, two_answers=lambda *a: looked.append(1) or ours(better, points),
+                                     rounded_answers=lambda *a: ours(*(rounded or (better, points))), the_finder=lambda: "finder.pt", LOOKED={}), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 for _ in range(times):
-                    bad, second = vr.two_arms(str(self.d / "set"), str(root), "judge.pt")
+                    bad, second = vr.two_arms(str(self.d / "set"), str(root), "judge.pt", notes=notes)
             return len(bad), len(second), len(looked)
 
         self.assertEqual(problems({i: one() for i in ids}, better=-0.5), (0, 0, 3))  # every 8th
         self.assertEqual(problems({i: two() for i in ids}), (0, 20, 20))  # all with two arms
         self.assertEqual(problems({i: two() for i in ids}, times=3), (0, 20, 20))  # and only once
         self.assertEqual(problems({i: two() for i in ids}, better=-0.1), (1, 20, 20))  # the first answer is better
-        self.assertEqual(problems({i: two() for i in ids}, better=[-0.1, -0.2, 0.1]), (0, 20, 20))  # nobody knows: rounding decides
+        self.assertEqual(problems({i: two() for i in ids}, better=[-0.1, -0.2, 0.1], notes=(seen := {})), (0, 20, 20))  # nobody knows: rounding decides
+        self.assertEqual(seen, {"two_arms": 20, "looked_at": 20, "another_answer": [], "rounding_decides": ids})
         self.assertEqual(problems({i: two() for i in ids}, points=4), (1, 20, 20))
+        self.assertEqual(problems({i: two() for i in ids}, points=4, rounded=(0.5, 9), notes=seen), (0, 20, 20))  # the GPU rounds, and so do we then
+        self.assertEqual((seen["another_answer"], seen["rounding_decides"]), ([], ids))
         self.assertEqual(problems({i: two() for i in ids}, better=[-0.1, -0.2, 0.1], points=4), (1, 20, 20))
         self.assertEqual(problems({i: two(other=camera) for i in ids}), (1, 20, 20))  # another second arm
         self.assertEqual(problems({i: two(other=camera if i in ids[:2] else moved) for i in ids}), (0, 20, 20))
