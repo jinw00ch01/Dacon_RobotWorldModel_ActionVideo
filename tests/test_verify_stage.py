@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -212,6 +213,33 @@ class ReadingTest(unittest.TestCase):
             (self.root / "raw" / "gen_stats.json").write_text(json.dumps({**notes, **change}))
             self.assertEqual(len(vs.check_settings(self.root, "x/a.pt", want, self.root, self.POSE)), problems, change)
 
+    def test_a_set_that_was_drawn_twice(self):
+        """STATUS 60: the second drawing begins with the first one's videos, keeps its cameras and arms, is larger and has no guidance."""
+        want = {**vs.SETTINGS, "size": [256, 320], "guidance": 2, "abs_mode": "auto"}
+        notes = {**want, "n": 5, "adapter": "x/a.pt", **vs.expected_notes(self.root, "auto", self.POSE, True)}
+        second = {**notes, "size": [480, 640], "guidance": 0.0, "rough": str(self.root / "first" / "videos"), "again": 0.85, "rough_level": 0.85, "rough_hold": 0.0}
+        seen = {n: {"camera": [1.0], "used": 9, "moves": "second", "held": 40} for n in ("a_mean", "b_pan")}
+
+        def problems(cameras=None, clips=("a_mean", "b_pan"), later="raw", first=seen, **stats):
+            for d, there in (("first", ("a_mean", "b_pan")), ("raw", clips)):
+                shutil.rmtree(self.root / d, ignore_errors=True)
+                (self.root / d / "videos").mkdir(parents=True)
+                for n in there:
+                    (self.root / d / "videos" / f"{n}.mp4").write_text("x")
+                    os.utime(self.root / d / "videos" / f"{n}.mp4", (2000, 2000) if d == later else (1000, 1000))
+            larger = {n: {**c, "held": 150} for n, c in seen.items()}  # the same arm stands still in more places of a larger picture
+            for d, x, y in (("first", notes, first), ("raw", {**second, **stats}, {**larger, **(cameras or {})})):
+                (self.root / d / "gen_stats.json").write_text(json.dumps(x))
+                (self.root / d / "cameras.json").write_text(json.dumps(y))
+            return vs.check_again(self.root, "x/a.pt", want, self.root, self.POSE, 0.85)
+
+        self.assertEqual(problems(), [])
+        for change in ({"guidance": 2.0}, {"size": [384, 480]}, {"rough_level": 0.7}, {"again": 0.7}, {"rough_hold": 0.5}, {"judge": "j1.pt"}, {"rough": "another/first/videos"}, {"routed": {}},
+                       {"cameras": {"b_pan": {**seen["b_pan"], "moves": "first"}}}, {"cameras": {"b_pan": {**seen["b_pan"], "camera": [2.0]}}},
+                       {"first": {"b_pan": seen["b_pan"]}},  # a first drawing that was taken up again writes down the cameras of its last run alone
+                       {"clips": ("a_mean",)}, {"later": "first"}):
+            self.assertEqual(len(problems(**change)), 1, change)
+
     def test_a_model_that_drew_only_some_of_the_clips(self):
         """As the painters of wmgen.arm.gen: a folder of their own, and nothing about the clips that they did not get."""
         (self.root / "raw" / "second").mkdir(parents=True)
@@ -286,6 +314,7 @@ class WholeCheckTest(unittest.TestCase):
                     (folder / f"{i}.mp4").write_text(text if i else "the same")
             write = lambda folder, name, x: (folder.mkdir(parents=True, exist_ok=True), (folder / name).write_text(json.dumps(x)))
             write(root, "c3_gates_r1.json", {"guidance": {"guidance": 1}})
+            [write(sub / d, "gen_stats.json", {"sec_per_sample": s}) for d, s in (("first", 20.0), ("raw", 18.0))]
             sheet = lambda name, t: scores(64).assign(dino=0.0, r3d=0.0, action=t / 0.4).to_csv(root / f"{name}_cpu.csv", index=False)
             for m in vs.IDMS:
                 sheet(f"c3_gates_r1_sweep_g1_{m}", self.T["g2"] - first)
@@ -339,7 +368,7 @@ class WholeCheckTest(unittest.TestCase):
         together = [("c3_gates_new_sweep", ["g0", "g1", "g2", "g3", "true"])]
         self.assertEqual(asked, sweep + together + parts + parts)  # each as soon as it was there, and the check itself asks for nothing else
         self.assertEqual(compared, [*((g, "auto", 64000) for g in range(4)), *((2, mode, 64000) for mode in ("auto", "keep", "rel", "auto", "auto"))])
-        self.assertEqual((report["guidance"]["guidance"], report["eval"], report["beside"]["name"]), (2, {"anchor": "none", "changed": 2}, "c3_gates_new_full_raw"))
+        self.assertEqual((report["guidance"]["guidance"], report["eval"], report["beside"]["name"]), (2, {"anchor": "none", "changed": 2, "sec_per_clip": 18.0}, "c3_gates_new_full_raw"))
         self.assertFalse({"beats", "first"} & set(report))
 
     def test_a_gate_that_is_over_before_all_is_scored(self):
@@ -391,10 +420,11 @@ class WholeCheckTest(unittest.TestCase):
 
     def test_a_candidate_whose_model_was_asked(self):
         """STATUS 56: which of two arms moves. The guidance was chosen without that, and nobody uses it unless our own check has accepted it."""
-        flags, looked, says = self.FLAGS + " --judge j1 --ask-model", [], []
+        flags, looked, says, drawn = self.FLAGS + " --judge j1 --ask-model", [], [], set()
 
-        def look(folder, root, notes):
+        def look(folder, root, notes, made):
             looked.append(root)
+            drawn.add(made)
             if notes is not None:
                 notes["n"] = 1
             return []
@@ -406,6 +436,7 @@ class WholeCheckTest(unittest.TestCase):
             self.assertEqual([x[3] for x in compared], [None] * 4 + ["j1.pt"] * 5)
             self.assertEqual(looked, [vs.FULL, vs.D1, vs.SUB64, vs.NEW64, vs.EVAL])
             self.assertEqual(report["asked"], {part: {"n": 1} for part in ("full", "shift", "rel", "newer")})  # nothing of the eval clips
+            self.assertEqual(drawn, {"raw"})
             for other in (self.FLAGS, flags.replace(" --ask-model", ""), flags.replace("j1", "j2")):
                 self.assertEqual(len(self.check(beat=("--ask",), flags=other)[1]["problems"]), 1, other)
             self.assertEqual(len(self.check(flags=flags)[1]["problems"]), 1)  # not without the option
@@ -414,6 +445,23 @@ class WholeCheckTest(unittest.TestCase):
             self.assertEqual(self.check(beat=both, flags=flags + " --reader C:/r.pt --reader-weight 3")[1]["problems"], ["2 3.0"])
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()), mock.patch.object(vs.sys, "argv", ["x", "--gate", "g", "--submission", "s", "--ask"]):
             vs.main()
+
+    def test_a_candidate_that_was_drawn_twice(self):
+        """STATUS 60: the guidance was chosen on videos that were drawn once. The model is asked about the arms in the first drawing alone."""
+        drawn, asked = [], []
+        again = lambda folder, model, want, root, trained, level: drawn.append((root, want["guidance"], want["abs_mode"], level)) or []
+        ask = lambda folder, root, notes, made: asked.append((root, made)) or []
+        sets = [(vs.FULL, "auto"), (vs.D1, "keep"), (vs.SUB64, "rel"), (vs.NEW64, "auto"), (vs.EVAL, "auto")]
+        with mock.patch.object(vs, "check_again", again), mock.patch.multiple(verify_which, rule=lambda: {"asked": {"seeds": 8}}, check_asked=ask, may_ask=lambda *_: []):
+            code, report, _, compared = self.check(beat=("--ask", "--again", "0.85"), flags=self.FLAGS + " --judge j1 --ask-model --again 0.85")
+            self.assertEqual((code, report["problems"], report["state"], report["eval"]["sec_per_clip"]), (0, [], "done", 38.0))
+            self.assertEqual((len(compared), drawn), (9, [(root, 2, mode, 0.85) for root, mode in sets]))
+            self.assertEqual(asked, [(root, "first") for root, _ in sets])
+            for other in (self.FLAGS, self.FLAGS + " --again 0.7", self.FLAGS + " --again 0.85 --again-size 384 480"):
+                self.assertEqual(len(self.check(beat=("--again", "0.85"), flags=other)[1]["problems"]), 1, other)
+        self.assertEqual(len(self.check(flags=self.FLAGS + " --again 0.85")[1]["problems"]), 1)  # not without the option
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.check(beat=("--again", "0.85", "--steer", "C:/r.pt", "3"))
 
     def test_a_setting_that_the_text_says(self):
         """R1n gets the commands as numbers, though the rule of R1 leaves them out: what the text says is given to every comparison."""
