@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
+import pandas as pd
 import torch
 
 from tests.test_v5_gate import scores
@@ -223,7 +224,7 @@ class ReadingTest(unittest.TestCase):
         second = {**notes, "size": [480, 640], "guidance": 0.0, "rough": str(self.root / "first" / "videos"), "again": 0.85, "rough_level": 0.85, "rough_hold": 0.0}
         seen = {n: {"camera": [1.0], "used": 9, "moves": "second", "held": 40} for n in ("a_mean", "b_pan")}
 
-        def problems(cameras=None, clips=("a_mean", "b_pan"), later="raw", first=seen, **stats):
+        def problems(cameras=None, clips=("a_mean", "b_pan"), later="raw", first=seen, want=want, finisher=None, **stats):
             for d, there in (("first", ("a_mean", "b_pan")), ("raw", clips)):
                 shutil.rmtree(self.root / d, ignore_errors=True)
                 (self.root / d / "videos").mkdir(parents=True)
@@ -234,7 +235,7 @@ class ReadingTest(unittest.TestCase):
             for d, x, y in (("first", notes, first), ("raw", {**second, **stats}, {**larger, **(cameras or {})})):
                 (self.root / d / "gen_stats.json").write_text(json.dumps(x))
                 (self.root / d / "cameras.json").write_text(json.dumps(y))
-            return vs.check_again(self.root, "x/a.pt", want, self.root, self.POSE, 0.85)
+            return vs.check_again(self.root, "x/a.pt", want, self.root, self.POSE, 0.85, finisher)
 
         self.assertEqual(problems(), [])
         for change in ({"guidance": 2.0}, {"size": [384, 480]}, {"rough_level": 0.7}, {"again": 0.7}, {"rough_hold": 0.5}, {"judge": "j1.pt"}, {"rough": "another/first/videos"}, {"routed": {}},
@@ -242,6 +243,33 @@ class ReadingTest(unittest.TestCase):
                        {"first": {"b_pan": seen["b_pan"]}},  # a first drawing that was taken up again writes down the cameras of its last run alone
                        {"clips": ("a_mean",)}, {"later": "first"}):
             self.assertEqual(len(problems(**change)), 1, change)
+
+        # STATUS 66: other weights draw the second time, with their own model of the arm. If they know the joints from another network, they look for the arm themselves
+        want = {**want, "adapter_clips": 64000, "solid": "s.npz", "solid_sha256": "of the first"}
+        by, elsewhere = {"adapter": "f/b.pt", "adapter_clips": 58000}, {"cameras": {"b_pan": {**seen["b_pan"], "camera": [2.0]}}}
+        for joints, change, n in ((None, {}, 0), (None, elsewhere, 1), ("n", elsewhere, 0), ("n", {"adapter": "x/a.pt"}, 1), ("n", {"adapter_clips": 64000}, 1),
+                                  ("n", {"guidance": 2.0}, 1), ("n", {"later": "first"}, 1)):
+            weights = "f/b.pt", {**self.POSE, "seen": 58000, "solid": "of the second", "joints": joints}
+            self.assertEqual(len(problems(want=want, finisher=weights, **{**by, **change})), n, (joints, change))
+
+    def test_first_drawings_that_were_taken_over(self):
+        """STATUS 66: they and what was written down about them are the files of the earlier candidate, whatever their names and times say."""
+        for top in ("new", "old"):
+            (self.root / top / "first" / "videos").mkdir(parents=True)
+            for f, text in (("videos/a.mp4", "video a"), ("videos/b.mp4", "video b"), ("cameras.json", "{}"), ("gen_stats.json", "[]")):
+                (self.root / top / "first" / f).write_text(text)
+        say = lambda: vs.check_copied(self.root / "new", self.root / "old")
+        self.assertEqual(say(), [])
+        for f, text in (("videos/b.mp4", "video c"), ("cameras.json", "[]"), ("videos/c.mp4", "one more")):
+            there = (self.root / "new" / "first" / f).read_text() if (self.root / "new" / "first" / f).exists() else None
+            (self.root / "new" / "first" / f).write_text(text)
+            self.assertRegex(say()[0], "^1 of")
+            (self.root / "new" / "first" / f).unlink() if there is None else (self.root / "new" / "first" / f).write_text(there)
+        (self.root / "new" / "first" / "videos" / "a.mp4").unlink()
+        self.assertRegex(say()[0], "^1 of 4 files")
+        shutil.rmtree(self.root / "old")
+        shutil.rmtree(self.root / "new")
+        self.assertRegex(say()[0], "^0 of 0 files")
 
     def test_a_model_that_drew_only_some_of_the_clips(self):
         """As the painters of wmgen.arm.gen: a folder of their own, and nothing about the clips that they did not get."""
@@ -298,18 +326,21 @@ class WholeCheckTest(unittest.TestCase):
 
     STEPS = ("g0", "g1", "g2", "g3", "choice", "full", "shift", "rel", "newer", "verdict")  # as the gate writes them
 
-    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True, beat=(), against=(-0.02, 1.0), outside=-0.01, first=-0.01, expect=(), swept="new", ruined=0, short=False):
+    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True, beat=(), against=(-0.02, 1.0), outside=-0.01, first=-0.01, expect=(), swept="new", ruined=0, short=False,
+              taken=None, before=("done", [])):
         """-> exit code, report, what was scored, the guidances and ways of reading that the sets were compared with.
         beat: the options of this name. against: T minus that of R1, and how many times its share of the commanded motion; outside: the first of
         them on the 128 windows that are not in SUB64; first: on those of SUB64, with the guidance that was chosen for each of the two.
         swept: the candidate that the guidance was chosen for, None: it was chosen before. ruined: by how many more windows are ruined than saved.
-        short: the gate has made only the sets that it judges"""
+        short: the gate has made only the sets that it judges. taken: the folders from which it says that it took the first drawings; before: state
+        and problems of our report on the first of them"""
         with tempfile.TemporaryDirectory() as tmp:
             root, asked, compared, steps, only = Path(tmp), [], [], iter(x for x in self.STEPS if not short or x not in ("shift", "rel")), {"judged_only": True} if short else {}
             gate, sweep, run, sub = (root / n for n in ("c3_gates/new", f"c3_gates/{swept}_guidance", "runs/r1", "sub"))
             for folder in (gate, sweep, run, sub):
                 folder.mkdir(parents=True)
             (run / "finder.pt").write_text(finder)
+            (root / "c3_gates_old.json").write_text(json.dumps(dict(zip(("state", "problems"), before))))
             (root / "finder.pt").write_text("accepted")
             (sub / "submission_x.csv").write_text("x")
             for folder, text in ((root / "best", "the same"), (sub / "raw" / "videos", "another")):
@@ -322,7 +353,7 @@ class WholeCheckTest(unittest.TestCase):
             sheet = lambda name, t: scores(64).assign(dino=0.0, r3d=0.0, action=t / 0.4).to_csv(root / f"{name}_cpu.csv", index=False)
             for m in vs.IDMS:
                 sheet(f"c3_gates_r1_sweep_g1_{m}", self.T["g2"] - first)
-            write(gate, "run_args.json", {"soup": str(run / "a.pt"), "gen_flags": flags, "generator": "wmgen.c3.gen", "true_angles": True, **only})
+            write(gate, "run_args.json", {"soup": str(run / "a.pt"), "gen_flags": flags, "generator": "wmgen.c3.gen", "true_angles": True, **only, **({"first_from": taken} if taken else {})})
             same = {m: {"dT": 0.0} for m in vs.IDMS}
 
             def works(_):
@@ -420,7 +451,7 @@ class WholeCheckTest(unittest.TestCase):
 
     def test_a_guidance_that_was_chosen_before(self):
         """STATUS 61: R1a is drawn as R1n was, once or twice, and nothing is chosen anew."""
-        again, drawn = lambda folder, model, want, root, trained, level: drawn.append((want["guidance"], level)) or [], []
+        again, drawn = lambda folder, model, want, root, trained, level, finisher: drawn.append((want["guidance"], level)) or [], []
         with mock.patch.object(vs, "check_again", again):
             for twice in ((), ("--again", "0.85")):
                 code, report, asked, compared = self.check(beat=twice, flags=" ".join([self.FLAGS, *twice]), swept=None, expect=("guidance=2",))
@@ -473,7 +504,7 @@ class WholeCheckTest(unittest.TestCase):
     def test_a_candidate_that_was_drawn_twice(self):
         """STATUS 60: the guidance was chosen on videos that were drawn once. The model is asked about the arms in the first drawing alone."""
         drawn, asked = [], []
-        again = lambda folder, model, want, root, trained, level: drawn.append((root, want["guidance"], want["abs_mode"], level)) or []
+        again = lambda folder, model, want, root, trained, level, finisher: drawn.append((root, want["guidance"], want["abs_mode"], level)) or []
         ask = lambda folder, root, notes, made: asked.append((root, made)) or []
         sets = [(vs.FULL, "auto"), (vs.D1, "keep"), (vs.SUB64, "rel"), (vs.NEW64, "auto"), (vs.EVAL, "auto")]
         with mock.patch.object(vs, "check_again", again), mock.patch.multiple(verify_which, rule=lambda: {"asked": {"seeds": 8}}, check_asked=ask, may_ask=lambda *_: []):
@@ -486,6 +517,70 @@ class WholeCheckTest(unittest.TestCase):
         self.assertEqual(len(self.check(flags=self.FLAGS + " --again 0.85")[1]["problems"]), 1)  # not without the option
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.check(beat=("--again", "0.85", "--steer", "C:/r.pt", "3"))
+
+    def test_a_candidate_that_other_weights_finish(self):
+        """STATUS 66: the first drawings are those of an earlier candidate that we have checked, and the second ones were made by a finisher."""
+        with tempfile.TemporaryDirectory() as tmp:
+            f, old, copied, drawn, lines = Path(tmp) / "b.pt", ("c3_gates/old", "submissions/old"), [], [], {"T": True, "ruined": True}
+            (f.parent / "finder.pt").write_text("accepted")
+            again = lambda folder, model, want, root, trained, level, finisher: drawn.append((Path(model).name, finisher[0], finisher[1]["seed"])) or []
+            both = ("--again", "0.85", "--again-adapter", str(f), "--first-from", *old, "--judged-only", "--beat", "R1")
+            flags = f"{self.FLAGS} --again 0.85 --again-adapter {f.as_posix()}"
+
+            def result(beat=both, flags=flags, taken=old, **more):
+                copied.clear(), drawn.clear()
+                with mock.patch.multiple(vs, check_again=again, check_copied=lambda folder, source: copied.append((Path(folder).name, source)) or [], finishes=lambda d, outside: lines,
+                                         named=lambda folder, usual=vs.named: "c3_gates_old" if folder == old[0] else usual(folder)):
+                    code, report, *_ = self.check(beat=beat, flags=flags, taken=taken, swept=None, expect=("guidance=2",), short=True, **more)
+                return code, report["problems"], report
+
+            code, problems, report = result()
+            self.assertEqual((code, problems, report["state"], report["beats"]["lines"], report["beats"]["PASS"], report["beats"]["limits"]), (0, [], "done", lines, True, vs.FINISH))
+            self.assertEqual(copied, [("full", os.path.join(old[0], "full")), ("newer", os.path.join(old[0], "newer")), ("sub", old[1])])
+            self.assertEqual(drawn, [("a.pt", str(f), 0)] * 3)
+            told = lambda **more: result(beat=(*both, "--again-trained", *(f"{k}={json.dumps(v)}" for k, v in more.items())))[1]
+            self.assertEqual((told(seed=0), len(told(seed=1, window=[1, 2]))), ([], 2))
+            for how, words in (({"flags": f"{self.FLAGS} --again 0.85"}, "gen_flags"), ({"flags": flags.replace("b.pt", "c.pt")}, "gen_flags"), ({"taken": None}, "first drawings from"),
+                               ({"taken": old[::-1]}, "first drawings from"), ({"before": ("done", ["x"])}, "our check of"), ({"before": ("waiting", [])}, "our check of")):
+                problems = result(**how)[1]
+                self.assertTrue(len(problems) == 1 and words in problems[0], (how, problems))
+            (f.parent / "finder.pt").write_text("another")
+            self.assertIn("not the accepted network", result()[1][0])
+            (f.parent / "finder.pt").write_text("accepted")
+            lines["ruined"] = False
+            code, problems, report = result()
+            self.assertEqual((code, problems, report["beats"]["PASS"], "eval" in report), (0, [], False, False))
+            self.assertIn("does not beat", report["state"])
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.check(beat=both[2:])
+
+    def test_the_limits_of_a_finisher(self):
+        """STATUS 66, 1 to 3. The windows of one episode are alike: two standard errors are those of 64 episodes, not of 192 windows."""
+        ids = [f"hold_{i:06d}" for i in range(192)]
+        who = pd.DataFrame({"robot": [f"r{i // 12}" for i in range(192)], "user": [f"u{i // 48}" for i in range(192)], "episode": [f"e{i // 3}" for i in range(192)]}, index=ids)
+        told = np.repeat(np.repeat(np.linspace(0, 2, 16)[None, :, None], 6, 2), 192, 0)
+        swing = np.repeat(np.tile([1.0, -1.0], 32), 3)
+
+        def says(T=-0.0031, action=(0.0, 0.0), follows=1.0, more=0.0, outside=-0.001, worse=0):
+            table = lambda t, a: pd.DataFrame({"dino": 0.0, "r3d": 0.0, "action": a, "visual": 0.0, "T": t}, index=ids)
+            base = {m: table(0.2, 0.3) for m in vs.IDMS}
+            new = {m: table(0.2 + T + np.where(np.arange(192) < worse, 0.2, 0), 0.3 + a) for m, a in zip(vs.IDMS, action)}
+            noise = np.random.default_rng(0).normal(size=told.shape) * (told > 0)
+            read = lambda s, n: dict(zip(ids, s * told + n * noise))
+            with mock.patch.object(verify_rough, "DRAWS", 10):
+                d = verify_rough.compare(new, base, read(follows, more), read(1.0, 0.0), ids, who, told)
+            return [k for k, v in vs.finishes(d, {"n": 128, "T": {"mean": outside}}).items() if not v]
+
+        self.assertEqual(says(), [])
+        self.assertEqual(says(T=-0.0029), ["T"])
+        self.assertEqual((says(T=-0.005 + 0.019 * swing), says(T=-0.005 + 0.021 * swing)), ([], ["T"]))  # their standard error is 0.126 of it, that of windows would be 0.072
+        self.assertEqual(says(outside=0.0001), ["T_outside"])
+        self.assertEqual((says(action=(0.0049, -0.1)), says(action=(-0.1, 0.0051)), says(action=(0.0051, -0.1))), ([], ["action"], ["action"]))
+        self.assertEqual((says(follows=0.951), says(follows=0.949)), ([], ["followed", "movement"]))
+        self.assertEqual(says(follows=0.94, more=0.8), ["followed"])  # it moves as much, but not as commanded
+        self.assertEqual((says(T=-0.02, worse=4), says(T=-0.02, worse=5)), ([], ["ruined"]))
+        self.assertFalse(vs.finishes({"n": 191, "T": {"mean": -0.1, "episodes": {"se": 0.001}}, "action_idm_v1": {"mean": 0}, "action_idm_v2": {"mean": 0}, "followed": 1, "movement": 1,
+                                      "ruined": 0}, {"n": 128, "T": {"mean": -0.1}})["T"])
 
     def test_a_candidate_with_a_model_of_the_arm(self):
         """STATUS 62: it draws the rough videos of weights that have learned with capsules, but not those that chose the guidance."""
