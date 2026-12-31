@@ -5,6 +5,8 @@ cameras with the same errors as wmgen.c3.guide.Scenes draws for the clip, and th
 
 python -m wmgen.c3.shapes --plan <run>/plan.npz --solid solid.npz --joints joints.pt --first 48000 --last 64000 --out <run>/shapes
 
+With --device cuda --batch 32 --threads 6 many clips at once, for longer trainings.
+
 A stopped run goes on after its last piece. A clip is known by its file and its first frame, so a training with another order can
 use the same answers.
 """
@@ -37,8 +39,9 @@ def names(plan: dict, clips) -> list[str]:
     return [f"{plan['parquet'][plan['episode'][i]]}:{plan['start'][i]}" for i in clips]
 
 
-def one(clip: int, plan: dict, root: Path, scenes: guide.Scenes, solid: sd.Solid, how: dict) -> dict[str, np.ndarray] | None:
-    """What wmgen.c3.guide.scene needs of the solid model for a clip of the plan. None if the camera of its episode is not known."""
+def begin(clip: int, plan: dict, root: Path, scenes: guide.Scenes) -> tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Where the search begins for a clip of the plan: its first picture (H, W, 3), the joints there (6,), the camera (7,) and the errors of
+    the joints' zero points (6,). None if the camera of its episode is not known."""
     cv2.setNumThreads(1)
     e, s = int(plan["episode"][clip]), int(plan["start"][clip])
     commands = torch.from_numpy(wdata.read_actions(root / str(plan["parquet"][e]))[s : s + cl.STEPS].astype(np.float32))
@@ -47,11 +50,27 @@ def one(clip: int, plan: dict, root: Path, scenes: guide.Scenes, solid: sd.Solid
         return None
     commands, camera, zero = found
     picture = wdata.decode_frames(root / str(plan["video"][e]), range(s, s + 1))[0]
-    q0 = (scenes.joints(commands.double())[:1] + zero).float()
-    shape = sd.fitted(solid, [picture], q0, camera[None], seed=clip, **how)[0]
-    shape["zero"] = shape["zero"] + zero.float()  # so that the joints as they are and the shape are enough
-    ok, mask = cv2.imencode(".png", shape["mask"].numpy().astype(np.uint8) * 255)
-    return {**{k: shape[k].numpy().astype(np.float32) for k in KEPT}, "mask": mask.reshape(-1)}
+    return picture, (scenes.joints(commands.double())[0] + zero).float(), camera, zero
+
+
+def several(clips: list[int], plan: dict, root: Path, scenes: guide.Scenes, solid: sd.Solid, how: dict) -> list[dict[str, np.ndarray] | None]:
+    """What wmgen.c3.guide.scene needs of the solid model for some clips of the plan, None for those without a known camera. They are worked
+    out at once, which is what a GPU is good at; the rays are drawn by chance for all of them, so the answer for a clip depends a little
+    on the others."""
+    asked = [begin(i, plan, root, scenes) for i in clips]
+    there, out = [n for n, a in enumerate(asked) if a is not None], [None] * len(clips)
+    if there:
+        pictures, joints, camera, zero = zip(*(asked[n] for n in there))
+        shapes = sd.fitted(solid, list(pictures), torch.stack(joints), torch.stack(camera), seed=clips[0], **how)
+        for n, shape, z in zip(there, shapes, zero):
+            shape["zero"] = shape["zero"] + z.float()  # so that the joints as they are and the shape are enough
+            ok, mask = cv2.imencode(".png", shape["mask"].numpy().astype(np.uint8) * 255)
+            out[n] = {**{k: shape[k].numpy().astype(np.float32) for k in KEPT}, "mask": mask.reshape(-1)}
+    return out
+
+
+def one(clip: int, plan: dict, root: Path, scenes: guide.Scenes, solid: sd.Solid, how: dict) -> dict[str, np.ndarray] | None:
+    return several([clip], plan, root, scenes, solid, how)[0]
 
 
 def write(path: Path, plan: dict, clips: list[int], answers: list[dict | None]) -> None:
@@ -109,13 +128,15 @@ def main() -> None:
         ap.add_argument(f"--{name}", type=type(usual), default=usual, help="of wmgen.arm.solid.align")
     ap.add_argument("--seed", type=int, default=0, help="that of the training, for the errors of the cameras")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--batch", type=int, default=1, help="clips that are worked out at once, by each of the threads")
     ap.add_argument("--known", type=Path, nargs="+", default=[], help="folders with answers for clips that need not be worked out again")
     args = ap.parse_args()
     torch.set_num_threads(1)
-    root, plan, solid = args.root.resolve(), dict(np.load(args.plan)), sd.load(args.solid, "cpu")
+    root, plan, solid = args.root.resolve(), dict(np.load(args.plan)), sd.load(args.solid, args.device)
     joints, sha = (measured, "") if args.joints is None else (shown.load(args.joints), hashlib.sha256(args.joints.read_bytes()).hexdigest())
     how = {name: getattr(args, name) for name in sd.QUICK}
-    made = {"solid": solid.sha256, "joints": sha, "seed": args.seed, **how}
+    made = {"solid": solid.sha256, "joints": sha, "seed": args.seed, **how, **({"batch": args.batch} if args.batch > 1 else {})}
     args.out.mkdir(parents=True, exist_ok=True)
     note = args.out / "made.json"
     if note.exists() and json.loads(note.read_text(encoding="utf-8")) != made:
@@ -125,18 +146,22 @@ def main() -> None:
     wanted = list(range(args.first, args.last))
     if args.known:
         wanted = Shapes(args.known, plan, solid.sha256, sha).missing(wanted)
-    begin, done = time.time(), 0
+    start, done = time.time(), 0
     with ThreadPoolExecutor(args.threads, initializer=torch.set_num_threads, initargs=(1,)) as pool:
         for k in range(0, len(wanted), PIECE):
             piece = wanted[k : k + PIECE]
             path = args.out / f"{piece[0]:06d}.npz"
             if path.exists():
                 continue
-            answers = list(pool.map(lambda i: one(i, plan, root, scenes, solid, how), piece))
+            if args.batch == 1:
+                answers = list(pool.map(lambda i: one(i, plan, root, scenes, solid, how), piece))
+            else:
+                parts = [piece[i : i + args.batch] for i in range(0, len(piece), args.batch)]
+                answers = [a for part in pool.map(lambda c: several(c, plan, root, scenes, solid, how), parts) for a in part]
             write(path, plan, piece, answers)
             done += len(piece)
             errors = np.array([a["error"] for a in answers if a is not None])
-            pace = (time.time() - begin) / done
+            pace = (time.time() - start) / done
             print(json.dumps({"clip": piece[-1] + 1, "known": len(errors), "error": [round(float(e), 4) for e in errors.mean(0)] if len(errors) else None,
                               "s_per_clip": round(pace, 2), "hours_to_go": round((len(wanted) - k - len(piece)) * pace / 3600, 1)}), flush=True)
 

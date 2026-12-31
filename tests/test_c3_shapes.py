@@ -114,6 +114,21 @@ class ShapesTest(unittest.TestCase):
         self.assertEqual(both.missing(range(6)), [1, 4])
         self.assertTrue(torch.equal(both(0)["camera"], both(5)["camera"]))
 
+    def test_many_clips_at_once(self):
+        self.run_it("one", 0, 6)
+        with mock.patch.object(shapes, "PIECE", 6):
+            self.run_it("many", 0, 6, "--batch", "4")
+        made = [json.loads((self.root / d / "made.json").read_text()) for d in ("one", "many")]
+        self.assertEqual(made[1], {**made[0], "batch": 4})
+        one, many = (shapes.Shapes([self.root / d], self.plan, made[0]["solid"], made[0]["joints"]) for d in ("one", "many"))
+        self.assertEqual(many.missing(range(6)), [1, 4])
+        for clip in (0, 3, 5):
+            a, b = one(clip), many(clip)
+            self.assertLess(float(b["error"][1]), float(b["error"][0]))
+            self.assertLess(float((a["camera"] - b["camera"]).abs().max()), 0.05)
+            both, either = (a["mask"] & b["mask"]).sum(), (a["mask"] | b["mask"]).sum()
+            self.assertGreater(float(both / either), 0.85)
+
 
 if __name__ == "__main__":
     unittest.main()
