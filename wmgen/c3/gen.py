@@ -18,7 +18,8 @@ which one it is (wmgen.c3.which). If that is the second one, it moves alone, and
 --only-look stops there: it writes cameras.json and makes no videos.
 --again L draws every video twice (docs/STATUS.md 60): first as the other flags say, into <folder>/first/videos if --out is
 <folder>/raw/videos, then again from noise level L of that video at --again-size and without guidance. The first time decides the motion,
-the second one the look. The second time takes the cameras and the answers of the first. --again-adapter: other weights for it.
+the second one the look. The second time takes the cameras and the answers of the first. --again-adapter: other weights for it, which look
+for the cameras themselves if they count the joints in another way (wmgen.arm.shown).
 Without --adapter the untouched release makes the videos, with the actions as --action-input says (wmgen.c3.pose).
 """
 from __future__ import annotations
@@ -26,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -240,18 +242,30 @@ def rough_videos(folder: Path, images: list[Path], height: int, width: int) -> n
     return np.stack(out)
 
 
-def drawn_once(args: argparse.Namespace) -> argparse.Namespace:
-    """--again: makes the first videos, in a process of its own because of the memory. -> what is left to do with them."""
+def of_the_first(flags: list[str]) -> list[str]:
+    """What the first of two drawings is made with: these flags without those that --again keeps for the second one."""
     own = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     own.add_argument("--again")
     own.add_argument("--again-size", nargs=2)
     own.add_argument("--again-adapter")
+    return own.parse_known_args(flags)[1]
+
+
+def drawn_once(args: argparse.Namespace) -> argparse.Namespace:
+    """--again: makes the first videos, in a process of its own because of the memory. -> what is left to do with them. The cameras of the
+    first weights are taken over, unless the second ones count the joints in another way: then these look for the cameras themselves."""
+    before, after = ({} if a is None else torch.load(a, map_location="cpu", weights_only=False, mmap=True)["args"]
+                     for a in (args.adapter, args.again_adapter or args.adapter))
+    alike = (before.get("joints") or "") == (after.get("joints") or "")
+    if args.which_arm is not None and not alike:
+        raise SystemExit("--which-arm: these two weights count the joints in different ways, so the second might move another arm than the first")
     first = args.out.parents[1] / "first" / "videos"
-    run("wmgen.c3.gen", *own.parse_known_args()[1], "--out", str(first))  # of two --out the last one counts
+    run("wmgen.c3.gen", *of_the_first(sys.argv[1:]), "--out", str(first))  # of two --out the last one counts
     cameras = first.parent / "cameras.json"
     then = {"size": args.again_size, "guidance": 0.0, "guided_above": 0.0, "rough": first, "rough_level": args.again, "rough_hold": 0.0,
-            "adapter": args.again_adapter or args.adapter, "finder": None, "judge": None, "ask_model": False, "which_arm": None}
-    return argparse.Namespace(**{**vars(args), **then, "cameras": cameras if cameras.exists() else None})
+            "adapter": args.again_adapter or args.adapter, "finder": None, "judge": None, "ask_model": False, "which_arm": None,
+            "solid": None if after.get("solid") else args.solid}
+    return argparse.Namespace(**{**vars(args), **then, "cameras": cameras if alike and cameras.exists() else None})
 
 
 def main() -> None:

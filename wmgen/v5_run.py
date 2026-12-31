@@ -11,6 +11,8 @@ Another backbone: --generator wmgen.c3.gen, a module that takes --adapter, --eva
 wmgen.gen_cosmos_ac and writes the same gen_stats.json. G1 then counts ruined windows net (wmgen.v5_gate --net-blowups).
 --true-angles, for a model that gets the gripper's path: one more set and the rule of the same name in wmgen.v5_gate.
 --judged-only beside it: without the two sets that this rule does not judge.
+--first-from GATE SUBMISSION, for flags with --again: the first drawings are those of this earlier run, which had the same model and the
+same flags but for the second drawing (docs/STATUS.md 66).
 """
 from __future__ import annotations
 
@@ -66,6 +68,21 @@ def gen_anchor(generator: str, adapter: Path, root: Path, out: Path, flags: list
     return raw, anchored
 
 
+def take_first(old: Path, new: Path, run_args: dict, parts=("",)) -> None:
+    """Copies the first drawings (wmgen.c3.gen --again) of an earlier gate or eval build, if they were made as this run would make them."""
+    from wmgen.c3.gen import of_the_first
+
+    way = lambda r: (r["soup"], r["generator"], of_the_first(shlex.split(r["gen_flags"])))
+    theirs = json.loads((old / "run_args.json").read_text())
+    if way(theirs) != way(run_args):
+        raise SystemExit(f"the first drawings in {old} were made in another way: {way(theirs)}, not {way(run_args)}")
+    for part in parts:
+        src, dst = old / part / "first", new / part / "first"
+        if not dst.exists():
+            shutil.copytree(src, dst.with_name("first.part"), dirs_exist_ok=True)  # keeps the times of the files
+            dst.with_name("first.part").rename(dst)
+
+
 def score(pred: Path, targets: Path, dst_dir: Path, name: str) -> None:
     for idm_name, idm in IDMS.items():
         dst = dst_dir / f"{name}_{idm_name}.json"
@@ -80,6 +97,7 @@ def main() -> None:
     ap.add_argument("--generator", default=GENERATOR)
     ap.add_argument("--true-angles", action="store_true")
     ap.add_argument("--judged-only", action="store_true")
+    ap.add_argument("--first-from", type=Path, nargs=2, metavar=("GATE", "SUBMISSION"), default=None)
     ap.add_argument("--out", type=Path, default=SH / "v5_gates")
     ap.add_argument("--submission", type=Path, default=SH / "submissions" / "sub8")
     args = ap.parse_args()
@@ -87,12 +105,18 @@ def main() -> None:
     if args.judged_only and not args.true_angles:
         raise SystemExit("--judged-only belongs to --true-angles: without that rule every set is judged")
     flags = shlex.split(args.gen_flags)
+    if args.first_from and "--again" not in flags:
+        raise SystemExit("--first-from is for videos that are drawn twice (--again)")
     run_args = {"soup": str(args.soup), "gen_flags": args.gen_flags, "generator": args.generator,
-                **({"true_angles": True} if args.true_angles else {}), **({"judged_only": True} if args.judged_only else {})}
+                **({"true_angles": True} if args.true_angles else {}), **({"judged_only": True} if args.judged_only else {}),
+                **({"first_from": [str(f) for f in args.first_from]} if args.first_from else {})}
     claim(args.submission, run_args, write=False)  # stop now rather than after the gate
     claim(args.out, run_args)
     parts = [p for p in PARTS if p[0] not in NOT_JUDGED] if args.judged_only else PARTS
-    for part, root, targets, abs_mode in (*parts, *(TRUE_ANGLES if args.true_angles else ())):
+    parts = (*parts, *(TRUE_ANGLES if args.true_angles else ()))
+    if args.first_from:
+        take_first(args.first_from[0], args.out, run_args, [p[0] for p in parts])
+    for part, root, targets, abs_mode in parts:
         part_flags = flags if abs_mode is None else [*flags, "--abs-mode", abs_mode]  # argparse takes the last one
         raw, anchored = gen_anchor(args.generator, args.soup, root, args.out / part, part_flags)
         score(anchored, targets, args.out, f"{part}_v5")
@@ -104,6 +128,8 @@ def main() -> None:
         print("gate FAILED: no eval build", flush=True)
         return
     claim(args.submission, run_args)
+    if args.first_from:
+        take_first(args.first_from[1], args.submission, run_args)
     raw, anchored = gen_anchor(args.generator, args.soup, EVAL, args.submission, flags)
     anchor = verdict["anchor_choice"]["anchor"]
     videos = raw if anchor == "none" else anchored
