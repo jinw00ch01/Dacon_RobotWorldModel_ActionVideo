@@ -14,6 +14,7 @@ The adapter says how its actions go in: one that gets the gripper's path is judg
 --reader with --reader-weight: a motion reader steers the sampler (wmgen.c3.gen), in the sweep, the gate and the eval build.
 --guidance: no sweep, because the same adapter had one that chose this value (docs/STATUS.md 53).
 --again: every video is drawn twice (wmgen.c3.gen, docs/STATUS.md 60). --again-adapter: the second time with these weights.
+--again-guidance, --again-against: how strongly the second drawing is guided, and away from what.
 --first-from GATE SUBMISSION: the first time was done already, by an earlier run with the same model and settings (wmgen.v5_run).
 --steps, --judged-only: a shorter gate, with fewer steps of the sampler and without the two sets that nothing depends on (wmgen.v5_gate).
 
@@ -104,14 +105,18 @@ def main() -> None:
     ap.add_argument("--guidance", type=int, default=None)
     ap.add_argument("--again", type=float, default=None, metavar="LEVEL")
     ap.add_argument("--again-adapter", type=Path, default=None)
+    ap.add_argument("--again-guidance", type=float, default=0.0)
+    ap.add_argument("--again-against", type=Path, default=None)
     ap.add_argument("--first-from", type=Path, nargs=2, metavar=("GATE", "SUBMISSION"), default=None)
     ap.add_argument("--steps", type=int, default=int(FLAGS[1]))
     ap.add_argument("--judged-only", action="store_true")
     args = ap.parse_args()
     if (args.reader is None) != (args.reader_weight == 0):
         raise SystemExit("--reader and --reader-weight belong together")
-    if args.again_adapter is not None and args.again is None:
-        raise SystemExit("--again-adapter needs --again")
+    if (args.again_adapter is not None or args.again_guidance) and args.again is None:
+        raise SystemExit("--again-adapter and --again-guidance need --again")
+    if args.again_against is not None and not args.again_guidance:
+        raise SystemExit("--again-against needs --again-guidance")
     if args.ask_model and not args.judge:
         raise SystemExit("--ask-model needs --judge")
     if args.which_arm and args.judge:
@@ -121,8 +126,10 @@ def main() -> None:
              *(["--which-arm", args.which_arm.as_posix()] if args.which_arm else []),
              *(["--again", f"{args.again:g}"] if args.again is not None else []),
              *(["--again-adapter", args.again_adapter.as_posix()] if args.again_adapter else []),
+             *(["--again-guidance", f"{args.again_guidance:g}"] if args.again_guidance else []),
+             *(["--again-against", args.again_against.as_posix()] if args.again_against else []),
              *(["--reader", args.reader.as_posix(), "--reader-weight", f"{args.reader_weight:g}"] if args.reader else [])]
-    files = args.adapter, args.reader, args.again_adapter, args.solid, args.which_arm
+    files = args.adapter, args.reader, args.again_adapter, args.again_against, args.solid, args.which_arm
     assert all(f is None or f.exists() for f in files), files
     rule = ["--true-angles"] if needs_true_angles(args.adapter) else []
     if args.judged_only:
