@@ -28,11 +28,12 @@ def main() -> None:
     ap.add_argument("--feather-sigma", type=float, default=d.feather_sigma)
     ap.add_argument("--no-color-correct", action="store_true")
     ap.add_argument("--accumulate", action="store_true")
+    ap.add_argument("--detail-sigma", type=float, default=d.detail_sigma)
     args = ap.parse_args()
 
     p = AnchorParams(threshold=args.threshold, blur_sigma=args.blur_sigma, dilate=args.dilate,
                      feather_sigma=args.feather_sigma, color_correct=not args.no_color_correct,
-                     accumulate=args.accumulate)
+                     accumulate=args.accumulate, detail_sigma=args.detail_sigma)
     args.out.mkdir(parents=True, exist_ok=True)
     kept = []
     for mp4 in sorted(args.pred.glob("*.mp4")):
@@ -41,7 +42,8 @@ def main() -> None:
         out = anchor(frames, image, p)
         kept.append(float((out[1:] != image[None]).any(axis=3).mean()))
         write_mp4(out, args.out / mp4.name)
-    stats = {"params": asdict(p), "n": len(kept), "mean_changed_pixel_fraction": float(np.mean(kept))}
+    params = {k: v for k, v in asdict(p).items() if v or k != "detail_sigma"}  # as before this option for the anchor of before
+    stats = {"params": params, "n": len(kept), "mean_changed_pixel_fraction": float(np.mean(kept))}
     (args.out.parent / "anchor.json").write_text(json.dumps(stats, indent=1))
     print(json.dumps(stats))
 

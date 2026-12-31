@@ -231,6 +231,13 @@ class V5RunPipelineTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "belongs to"):
             self.calls(True, "--judged-only")
 
+    def test_an_anchor_with_less_of_the_picture(self):
+        seen = self.hand_over("--anchor-detail", "4", action_input="pose:x:scaled:-90")
+        self.assertEqual([(o["--threshold"], o["--detail-sigma"], Path(o["--out"]).parent.name) for module, o, _ in seen if module == "wmgen.apply_anchor"],
+                         [("20", "4", "anchor_t20_detail4")] * 5)
+        self.assertTrue(Path(seen[-1][1]["--out"]).name.endswith("_abs-mode_auto_anchor_t20_detail4.csv"))
+        self.assertTrue(all("--detail-sigma" not in o for module, o, _ in self.calls(True) if module == "wmgen.apply_anchor"))
+
     def test_another_second_drawing_after_the_first_of_an_earlier_run(self):
         taken, twice = [], ("--guidance", "2", "--again", "0.85", "--again-adapter", "reader_v0.pt", "--judged-only", "--first-from", "r1n", "c3_r1n")
         with mock.patch.object(v5_run, "take_first", lambda old, new, run_args, parts=("",): taken.append((old.name, new.name, list(parts)))):

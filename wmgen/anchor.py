@@ -8,6 +8,9 @@ off-colour compared with the input. Per frame we:
 2. mark where the colour-corrected frame still differs from the input (blurred difference at low
    resolution above a threshold, then dilated, with soft edges),
 3. take the corrected generated pixels inside the mask and the input pixels outside it.
+
+With `detail_sigma` only the detail of the input that is finer than so many pixels is taken outside of the mask, and the rest is the
+generated frame: the background is as sharp as before, but a shadow or a change of the light that was generated stays.
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ class AnchorParams:
     feather_sigma: float = 6.0  # soft edge of the mask at full resolution
     color_correct: bool = True
     accumulate: bool = False  # union the mask over time (keeps trails of the moving arm)
+    detail_sigma: float = 0.0  # 0: the input itself outside of the mask
 
 
 def _fit_color(src: np.ndarray, dst: np.ndarray, iters: int = 2, keep: float = 0.7) -> tuple[np.ndarray, np.ndarray]:
@@ -63,8 +67,10 @@ def anchor_frame(frame: np.ndarray, image: np.ndarray, p: AnchorParams, prev_mas
     alpha = m.astype(np.float32)
     if p.feather_sigma > 0:
         alpha = np.maximum(np.clip(cv2.GaussianBlur(alpha, (0, 0), p.feather_sigma) * 1.5, 0, 1), alpha)
-    alpha = alpha[..., None]
-    return alpha * gen + (1 - alpha) * image.astype(np.float32), m
+    alpha, still = alpha[..., None], image.astype(np.float32)
+    if p.detail_sigma > 0:
+        still = still + cv2.GaussianBlur(gen - still, (0, 0), p.detail_sigma)
+    return alpha * gen + (1 - alpha) * still, m
 
 
 def anchor(frames: np.ndarray, image: np.ndarray, p: AnchorParams = AnchorParams()) -> np.ndarray:
