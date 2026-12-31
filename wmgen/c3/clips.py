@@ -8,7 +8,8 @@ trains on N samples encodes exactly N clips, and a stopped run continues at the 
 python -m wmgen.c3.clips --out plan.npz        (needs only open/data/train; about a minute)
 
 With --after a trained model goes on with all provided robots, also those that the split keeps for the tests (with_every_robot,
-docs/STATUS.md 60). What such a model makes of the holdout says nothing about robots that it does not know.
+docs/STATUS.md 61). What such a model makes of the holdout says nothing about robots that it does not know. The episodes of
+--leave-out stay unseen, and so do copies of them: some recordings were given twice, from two cameras.
 
 python -m wmgen.c3.clips --after C:/Dacon/WM_Shared/c3/runs/r1/plan.npz --seen 64000 --total 16000 \
     --leave-out configs/splits/holdout_v1_val_windows.csv configs/splits/learned_v1_windows.csv --out <new run>/plan.npz
@@ -86,6 +87,15 @@ def build_plan(train_root: Path, total: int, seed: int = 0, stride: int = 1, spl
             "windows": np.int64(len(ep_of)), "seed": np.int64(seed), "stride": np.int64(stride)}
 
 
+def and_copies(train_root: Path, episodes: set[str]) -> set[str]:
+    """These episodes (parquet files) and all others that recorded the same commands from beginning to end."""
+    files = episodes_from_meta(train_root).parquet.tolist()
+    with ThreadPoolExecutor(8) as pool:
+        commands = list(pool.map(lambda rel: wdata.read_actions(train_root / rel).round(3).tobytes(), files))
+    known = {c for f, c in zip(files, commands) if f in episodes}
+    return {f for f, c in zip(files, commands) if c in known}
+
+
 def with_every_robot(old: dict, seen: int, total: int, train_root: Path, leave_out: set[str], split: str = "holdout_v1") -> dict:
     """The order in which a model that has learned the first `seen` clips of `old` goes on with `total` clips of all robots. As many
     of them show the robots that the split keeps for the tests as makes every robot come as often, in the end, as if all had been in
@@ -160,17 +170,18 @@ def main() -> None:
     ap.add_argument("--seen", type=int, default=0, help="with --after: how many clips of that order the model has learned")
     ap.add_argument("--leave-out", type=Path, nargs="+", default=[], help="with --after: tables of windows (parquet) whose episodes stay unseen")
     args = ap.parse_args()
+    unseen = set()
     if args.after is None:
         plan = build_plan(args.train_root, args.total, args.seed, args.stride, args.split)
     else:
-        unseen = {p for f in args.leave_out for p in pd.read_csv(f)["parquet"]}
+        unseen = and_copies(args.train_root, {p for f in args.leave_out for p in pd.read_csv(f)["parquet"]})
         plan = with_every_robot(dict(np.load(args.after)), args.seen, args.total, args.train_root, unseen, args.split)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.out, **plan)
     first = plan["episode"][:64_000].astype(np.int64) * 100_000 + plan["start"][:64_000]
     kept = np.isin(plan["names"], wdata.load_split(args.split)["val_datasets"])
     print(json.dumps({"episodes": len(plan["video"]), "datasets": len(plan["names"]), "windows": int(plan["windows"]),
-                      "order": args.total, "unique_in_first_64k": int(len(np.unique(first))),
+                      "order": args.total, "unique_in_first_64k": int(len(np.unique(first))), "episodes_left_out": len(unseen),
                       "clips_of_test_robots": {str(plan["names"][d]): int((plan["dataset"] == d).sum()) for d in np.flatnonzero(kept)}}))
 
 

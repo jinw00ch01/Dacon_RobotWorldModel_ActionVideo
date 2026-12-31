@@ -1,5 +1,6 @@
 """The order of clips with which a trained model goes on with all robots, also those that were kept for the tests."""
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -71,14 +72,17 @@ class EveryRobotTest(unittest.TestCase):
     def test_from_the_command_line(self):
         np.savez_compressed(self.root / "old.npz", **self.old)
         pd.DataFrame({"parquet": ["a/one/data/episode_000001.parquet"]}).to_csv(self.root / "unseen.csv", index=False)
+        twin = "c/four/data/episode_000003.parquet"  # the same recording once more, from another camera
+        shutil.copyfile(self.root / "a/one/data/episode_000001.parquet", self.root / twin)
         argv = ["clips", "--out", str(self.root / "new" / "plan.npz"), "--train-root", str(self.root), "--after", str(self.root / "old.npz"),
                 "--seen", "1000", "--total", "800", "--leave-out", str(self.root / "unseen.csv")]
         with mock.patch("sys.argv", argv), mock.patch("builtins.print") as said:
             clips.main()
         plan, note = dict(np.load(self.root / "new" / "plan.npz")), json.loads(said.call_args[0][0])
-        want = clips.with_every_robot(self.old, 1000, 800, self.root, {"a/one/data/episode_000001.parquet"})
+        want = clips.with_every_robot(self.old, 1000, 800, self.root, {"a/one/data/episode_000001.parquet", twin})
         self.assertTrue(all(np.array_equal(plan[k], want[k]) for k in want))
-        self.assertEqual((note["datasets"], sorted(note["clips_of_test_robots"])), (5, ["c/four", "d/five"]))
+        self.assertEqual((note["datasets"], sorted(note["clips_of_test_robots"]), note["episodes_left_out"]), (5, ["c/four", "d/five"], 2))
+        self.assertNotIn(twin, set(plan["parquet"][plan["episode"]].tolist()))
         self.assertEqual(sum(note["clips_of_test_robots"].values()), int((want["dataset"] >= 3).sum()))
         self.assertFalse(clips.frozen_clips(plan).any())
 
