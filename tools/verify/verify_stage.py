@@ -45,7 +45,7 @@ POSE_PARTS = {**PARTS, "newer": (NEW64, SUB64, "auto")}  # one more set for a mo
 MIRRORED_AT = 3.0  # STATUS 29: threshold for a robot that counts lift and elbow backwards
 RULE = {"ANCHOR_MARGIN": 0.003, "G1_MAX_DT": 0.005, "G1_MAX_VISUAL": 0.005, "G1_MAX_BLOWUPS": 4, "DINO_BLOWUP": 0.15,
         "G2_MAX_DT": 0.005, "G3_MAX_DT": 0.02}  # copied from the text, not from wmgen.v5_gate
-BEAT = {"gain": 0.005, "followed": 0.95}  # STATUS 51 (라) and 53: what a candidate has to do better than an earlier one, see `beats`
+BEAT = {"gain": 0.005, "followed": 0.95, "ruined": 4}  # STATUS 51 (라), 53 and 61: what a candidate has to do better than an earlier one, see `beats`
 SAME_SCORE = 0.003  # means over 64 windows from the GPU and from our code on the CPU have differed by up to 0.001
 SETTINGS = {"steps": 30, "guidance": 3.0, "seed": 0, "size": [240, 320]}
 AGAIN = {"size": [480, 640], "guidance": 0.0, "rough_hold": 0.0, "judge": None, "asked": None}  # STATUS 60: what the second drawing does otherwise
@@ -171,11 +171,12 @@ def judge(sets, bases, net_blowups=False, pose=False):
     return out
 
 
-def beats(d, outside=None):
+def beats(d, outside=None, ruined=False):
     """STATUS 51 (라). d: verify_rough.compare of the 192 windows with those of an earlier candidate. T, the mean of both IDMs, has to be lower
     by more than the gain, and at least so many times its share of the commanded motion has to be there, by idm_v2.
-    outside (STATUS 53): the same of the 128 windows that are not in SUB64. There T only has to be lower."""
-    good = d["n"] == 192 and d["T"]["mean"] < -BEAT["gain"] and d["followed"] >= BEAT["followed"]
+    outside (STATUS 53): the same of the 128 windows that are not in SUB64. There T only has to be lower.
+    ruined (STATUS 61): do the windows count too that are worse by 0.1 in T, less those that are better by as much?"""
+    good = d["n"] == 192 and d["T"]["mean"] < -BEAT["gain"] and d["followed"] >= BEAT["followed"] and (not ruined or d["ruined"] <= BEAT["ruined"])
     return good and (outside is None or (outside["n"] == 128 and outside["T"]["mean"] < 0))
 
 
@@ -467,11 +468,12 @@ def main():
     ap.add_argument("--beat", help="an earlier candidate (verify_rough.RIVALS) that this one has to beat, see `beats`")
     ap.add_argument("--steer", nargs=2, metavar=("READER", "WEIGHT"), help="with --sweep: a motion reader pushes the sampler, but not in the sweep")
     ap.add_argument("--ask", action="store_true", help="with --sweep: the model was asked which of two arms moves, but not in the sweep")
-    ap.add_argument("--again", type=float, metavar="LEVEL", help="with --sweep: drawn once more, larger, from this noise level on, but not in the sweep")
+    ap.add_argument("--again", type=float, metavar="LEVEL", help="drawn once more, larger, from this noise level on, but not in a sweep")
     ap.add_argument("--beat-outside", action="store_true", help="with --beat and --sweep: T has to be lower on the 128 windows outside of SUB64 too")
+    ap.add_argument("--beat-ruined", action="store_true", help=f"with --beat: at most {BEAT['ruined']} more windows may be ruined than saved")
     args = ap.parse_args()
-    if (args.steer or args.ask or args.again) and not args.sweep:
-        ap.error("--steer, --ask and --again need --sweep")
+    if (args.steer or args.ask) and not args.sweep:
+        ap.error("--steer and --ask need --sweep")
     if args.steer and args.again:
         ap.error("nobody has registered videos that were steered and drawn twice")
     os.environ.setdefault("OMP_NUM_THREADS", "3")  # a training may need the other cores
@@ -573,9 +575,9 @@ def main():
         return 1 if report["problems"] else 0
     if args.beat:
         d, outside = (report["beside"][args.beat][n] for n in ("192", "128"))
-        good = beats(d, outside if args.beat_outside else None)
+        good = beats(d, outside if args.beat_outside else None, args.beat_ruined)
         report["beats"] = {"candidate": args.beat, "limits": BEAT, "T": d["T"]["mean"], "followed": d["followed"], "T_outside": outside["T"]["mean"],
-                           "outside_counts": args.beat_outside, "PASS": good}
+                           "outside_counts": args.beat_outside, "ruined": d["ruined"], "ruined_counts": args.beat_ruined, "PASS": good}
         if not good:
             save(f"done: the gate passed, but the candidate does not beat {args.beat}, no submission")
             return 1 if report["problems"] else 0

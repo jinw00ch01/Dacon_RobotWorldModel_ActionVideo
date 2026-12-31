@@ -295,11 +295,11 @@ class WholeCheckTest(unittest.TestCase):
 
     STEPS = ("g0", "g1", "g2", "g3", "choice", "full", "shift", "rel", "newer", "verdict")  # as the gate writes them
 
-    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True, beat=(), against=(-0.02, 1.0), outside=-0.01, first=-0.01, expect=(), swept="new"):
+    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True, beat=(), against=(-0.02, 1.0), outside=-0.01, first=-0.01, expect=(), swept="new", ruined=0):
         """-> exit code, report, what was scored, the guidances and ways of reading that the sets were compared with.
         beat: the options of this name. against: T minus that of R1, and how many times its share of the commanded motion; outside: the first of
         them on the 128 windows that are not in SUB64; first: on those of SUB64, with the guidance that was chosen for each of the two.
-        swept: the candidate that the guidance was chosen for"""
+        swept: the candidate that the guidance was chosen for, None: it was chosen before. ruined: by how many more windows are ruined than saved"""
         with tempfile.TemporaryDirectory() as tmp:
             root, asked, compared, steps = Path(tmp), [], [], iter(self.STEPS)
             gate, sweep, run, sub = (root / n for n in ("c3_gates/new", f"c3_gates/{swept}_guidance", "runs/r1", "sub"))
@@ -348,8 +348,8 @@ class WholeCheckTest(unittest.TestCase):
             base = {p: {m: scores(n).set_index("sample_id").drop(columns="user").assign(T=0.2, visual=0.1) for m in vs.IDMS} for p, n in (("full", 192), ("shift", 64), ("rel", 64))}
             settings = lambda folder, model, want, *_: compared.append((want["guidance"], want["abs_mode"], want["adapter_clips"], *(want.get(k.split("=")[0]) for k in expect), *([want.get("reader_weight")] if "--steer" in beat else []),
                                                                      *([want.get("judge")] if "--ask" in beat else []))) or []
-            beside = lambda found, name: {"name": name, "R1": {"192": {"n": 192, "T": {"mean": against[0]}, "followed": against[1]}, "128": {"n": 128, "T": {"mean": outside}}}}
-            command = ["verify_stage.py", "--gate", str(gate), "--submission", str(sub), "--adapter", str(run / "a.pt"), "--sweep", str(sweep), "--net-blowups", *beat,
+            beside = lambda found, name: {"name": name, "R1": {"192": {"n": 192, "T": {"mean": against[0]}, "followed": against[1], "ruined": ruined}, "128": {"n": 128, "T": {"mean": outside}}}}
+            command = ["verify_stage.py", "--gate", str(gate), "--submission", str(sub), "--adapter", str(run / "a.pt"), *(["--sweep", str(sweep)] if swept else []), "--net-blowups", *beat,
                        "--expect", "size=[256, 320]", "shift=5.0", "adapter_clips=64000", *expect, "--trained", *(f"{k}={json.dumps(v)}" for k, v in self.TRAINED.items())]
             trained = {**self.TRAINED, "action_input": "pose:bridge_orig_lerobot:scaled:-90"}
             with mock.patch.multiple(vs, SH=tmp, SCORES=tmp, BEST=str(root / "best"), score=score, baselines=lambda: base, trained_with=lambda _: trained, check_settings=settings,
@@ -406,6 +406,26 @@ class WholeCheckTest(unittest.TestCase):
             report = self.check(beat=both, first=first)[1]
             self.assertEqual((report["first"]["n"], report["first"]["PASS"], report["beats"]["PASS"]), (64, good, True))
             self.assertAlmostEqual(report["first"]["T"], first, places=6)
+
+    def test_a_candidate_that_may_not_ruin_windows(self):
+        """STATUS 61: at most four more of the 192 windows may be worse by 0.1 than better by 0.1. This does not count for another candidate."""
+        for ruined, counts, better in ((4, True, True), (5, True, False), (5, False, True)):
+            code, report, *_ = self.check(beat=("--beat", "R1", *(["--beat-ruined"] if counts else [])), ruined=ruined)
+            said = report["beats"]
+            self.assertEqual((code, report["problems"], said["PASS"], said["ruined"], said["ruined_counts"], "eval" in report), (0, [], better, ruined, counts, better))
+
+    def test_a_guidance_that_was_chosen_before(self):
+        """STATUS 61: R1a is drawn as R1n was, once or twice, and nothing is chosen anew."""
+        again, drawn = lambda folder, model, want, root, trained, level: drawn.append((want["guidance"], level)) or [], []
+        with mock.patch.object(vs, "check_again", again):
+            for twice in ((), ("--again", "0.85")):
+                code, report, asked, compared = self.check(beat=twice, flags=" ".join([self.FLAGS, *twice]), swept=None, expect=("guidance=2",))
+                self.assertEqual((code, report["problems"], report["state"], "guidance" in report), (0, [], "done", False))
+                self.assertEqual([x[:2] for x in compared], [(2, mode) for mode in ("auto", "keep", "rel", "auto", "auto")])
+                self.assertFalse([p for p, _ in asked if "sweep" in p])
+        self.assertEqual(drawn, [(2, 0.85)] * 5)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.check(beat=("--steer", "C:/r.pt", "3"), swept=None)
 
     def test_a_steered_candidate(self):
         """STATUS 53: the guidance was chosen without the reader, for R1n, and all other videos are made with it."""

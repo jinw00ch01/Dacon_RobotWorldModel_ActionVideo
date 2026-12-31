@@ -227,6 +227,21 @@ class RulesTest(unittest.TestCase):
             self.assertTrue(vr.surely_lower(d["T"]) and d["T"]["windows"]["range"][1] < 0 and d["T"]["mean"] < -0.045)
             self.assertEqual(vr.judge_unseen(d), passes)
 
+    def test_what_a_window_does_and_whose_it_is(self):
+        """Windows that are worse by more than 0.1 less those that are better by as much; and errors by episodes, where these are told."""
+        ids, usual = IDS[:8], reads(pd.Series(np.full(192, 0.3), IDS))
+        base = {m: pd.DataFrame({"dino": 0.2, "r3d": 0.1, "action": 0.5, "visual": 0.09, "T": 0.29}, index=ids) for m in vs.IDMS}
+        change = lambda *by: {m: base[m].assign(T=0.29 + np.array(by) + s) for m, s in zip(vs.IDMS, (0.3, -0.3))}  # both judges together count
+        mixed = change(0.11, 0.11, 0.09, -0.11, -0.09, 0, 0, 0)
+        self.assertEqual(vr.compare(mixed, base, usual, usual, ids, WHO)["ruined"], 1)
+        self.assertEqual(vr.compare(change(-0.11, *[0] * 7), base, usual, usual, ids, WHO)["ruined"], -1)
+        twice = WHO.assign(episode=[f"e{i // 2}" for i in range(192)])
+        d = vr.compare(change(0.1, 0.1, -0.1, -0.1, 0.1, 0.1, -0.1, -0.1), base, usual, usual, ids, twice)["T"]
+        self.assertAlmostEqual(d["episodes"]["se"] / d["windows"]["se"], 2**0.5, delta=0.25)  # two windows of one episode go together
+        self.assertNotIn("episodes", vr.compare(mixed, base, usual, usual, ids, WHO)["T"])
+        shares = lambda **told: [x["share"] for x in vr.compare(mixed, base, usual, usual, ids, WHO, **told)["motion"]]
+        np.testing.assert_allclose(shares(told=2 * commanded(ids)), np.array(shares()) / 2)
+
     def test_registered_limits(self):
         self.assertEqual((vr.RULE["gain"], vr.RULE["followed"], vr.RULE["levels"], vr.RULE["better"], vr.RULE["sure"]),
                          (stage.MIN_GAIN, stage.MIN_FOLLOWED, stage.LEVELS, stage.MIN_BETTER, stage.SURE))
