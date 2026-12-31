@@ -87,8 +87,10 @@ class JudgeTest(unittest.TestCase):
         self.assertAlmostEqual(v["newer"]["idm_v2"]["T"], 0.004)
         self.assertAlmostEqual(v["rel"]["idm_v2"]["T"], 0.7)  # still reported
         self.assertFalse(vs.judge({**sets, "newer": arms(64, 0.196)}, base, pose=True)["PASS"])  # better than submission 5, but the rewriting costs something
-        for part in ("newer", "shift", "rel"):  # all of them have to be there
-            self.assertFalse(vs.judge({p: s for p, s in sets.items() if p != part}, base, pose=True)["PASS"], part)
+        for part in ("newer", "shift", "rel"):  # all of them have to be there, or only those that count (STATUS 65)
+            some = {p: s for p, s in sets.items() if p != part}
+            self.assertEqual([vs.judge(some, base, pose=True, judged_only=only)["PASS"] for only in (False, True)], [False, part != "newer"], part)
+        self.assertFalse(vs.judge({"full": arms(192, 0.206), "newer": arms(64, 0.206)}, base, pose=True, judged_only=True)["PASS"])
         self.assertFalse(vs.judge(sets, base)["PASS"])  # the same numbers from a model that reads joints
 
 
@@ -296,13 +298,14 @@ class WholeCheckTest(unittest.TestCase):
 
     STEPS = ("g0", "g1", "g2", "g3", "choice", "full", "shift", "rel", "newer", "verdict")  # as the gate writes them
 
-    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True, beat=(), against=(-0.02, 1.0), outside=-0.01, first=-0.01, expect=(), swept="new", ruined=0):
+    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True, beat=(), against=(-0.02, 1.0), outside=-0.01, first=-0.01, expect=(), swept="new", ruined=0, short=False):
         """-> exit code, report, what was scored, the guidances and ways of reading that the sets were compared with.
         beat: the options of this name. against: T minus that of R1, and how many times its share of the commanded motion; outside: the first of
         them on the 128 windows that are not in SUB64; first: on those of SUB64, with the guidance that was chosen for each of the two.
-        swept: the candidate that the guidance was chosen for, None: it was chosen before. ruined: by how many more windows are ruined than saved"""
+        swept: the candidate that the guidance was chosen for, None: it was chosen before. ruined: by how many more windows are ruined than saved.
+        short: the gate has made only the sets that it judges"""
         with tempfile.TemporaryDirectory() as tmp:
-            root, asked, compared, steps = Path(tmp), [], [], iter(self.STEPS)
+            root, asked, compared, steps, only = Path(tmp), [], [], iter(x for x in self.STEPS if not short or x not in ("shift", "rel")), {"judged_only": True} if short else {}
             gate, sweep, run, sub = (root / n for n in ("c3_gates/new", f"c3_gates/{swept}_guidance", "runs/r1", "sub"))
             for folder in (gate, sweep, run, sub):
                 folder.mkdir(parents=True)
@@ -319,7 +322,7 @@ class WholeCheckTest(unittest.TestCase):
             sheet = lambda name, t: scores(64).assign(dino=0.0, r3d=0.0, action=t / 0.4).to_csv(root / f"{name}_cpu.csv", index=False)
             for m in vs.IDMS:
                 sheet(f"c3_gates_r1_sweep_g1_{m}", self.T["g2"] - first)
-            write(gate, "run_args.json", {"soup": str(run / "a.pt"), "gen_flags": flags, "generator": "wmgen.c3.gen", "true_angles": True})
+            write(gate, "run_args.json", {"soup": str(run / "a.pt"), "gen_flags": flags, "generator": "wmgen.c3.gen", "true_angles": True, **only})
             same = {m: {"dT": 0.0} for m in vs.IDMS}
 
             def works(_):
@@ -328,7 +331,7 @@ class WholeCheckTest(unittest.TestCase):
                     write(sweep, "choice.json", {"T": {g[1]: t for g, t in self.T.items() if g[0] == "g"}, "moved": {g[1]: v for g, v in self.MOVED.items() if g != "true"},
                                                  "true": self.MOVED["true"], "margin": 0.004, "guidance": 2})
                 elif step == "verdict":
-                    write(gate, "verdict.json", {"thresholds": {**vs.RULE, "net_blowups": True, "true_angles": True}, "anchor_choice": {"anchor": "none"},
+                    write(gate, "verdict.json", {"thresholds": {**vs.RULE, "net_blowups": True, "true_angles": True, **only}, "anchor_choice": {"anchor": "none"},
                                                  "G1": {"pass": passed, **same}, "G2": {"pass": True, **same}, "PASS": passed})
                 else:
                     folder = (sweep if step[0] == "g" else gate) / step
@@ -497,6 +500,23 @@ class WholeCheckTest(unittest.TestCase):
             for other in (self.FLAGS, flags.replace("solid.npz", "another.npz")):
                 self.assertEqual(len(self.check(beat=solid, flags=other)[1]["problems"]), 1, other)
             self.assertEqual(len(self.check(flags=flags)[1]["problems"]), 1)  # nobody has registered it
+
+    def test_a_shorter_gate(self):
+        """STATUS 65: fewer steps of the sampler, and not the two sets that nothing depends on. The check has to know both."""
+        flags, fewer, told = self.FLAGS.replace("30", "15"), ("steps=15",), ("--judged-only",)
+        code, report, asked, compared = self.check(beat=told, flags=flags, expect=fewer, short=True)
+        self.assertEqual((code, report["problems"], report["state"]), (0, [], "done"))
+        self.assertEqual(compared[4:], [(2, "auto", 64000, 15)] * 3)  # full, newer and the eval clips
+        self.assertFalse({"c3_gates_new_shift", "c3_gates_new_rel"} & {p for p, _ in asked})
+        for how, words in (({"beat": told, "flags": flags, "short": True}, ["gen_flags"]), ({"beat": told, "expect": fewer, "short": True}, ["gen_flags"]),
+                           ({"beat": told}, ["the gate used judged_only", "the gate ran with judged_only"]),
+                           ({"short": True}, ["the gate used judged_only", "no shift set", "no rel set", "PASS: ours False", "the gate ran with judged_only"])):
+            problems = self.check(**how)[1]["problems"]
+            self.assertEqual([[w in p for w in words].count(True) for p in problems], [1] * len(words), problems)
+        with mock.patch.dict(self.TRAINED, action_input="joints"), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.multiple(vs, baselines=dict, trained_with=lambda _: self.TRAINED, SCORES=tempfile.gettempdir()), \
+                    mock.patch.object(vs.sys, "argv", ["x", "--gate", "g", "--submission", "s", "--adapter", "a.pt", *told]):
+                vs.main()
 
     def test_a_setting_that_the_text_says(self):
         """R1n gets the commands as numbers, though the rule of R1 leaves them out: what the text says is given to every comparison."""

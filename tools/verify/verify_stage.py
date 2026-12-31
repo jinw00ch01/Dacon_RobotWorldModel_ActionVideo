@@ -147,10 +147,11 @@ def baselines():
     return out
 
 
-def judge(sets, bases, net_blowups=False, pose=False):
+def judge(sets, bases, net_blowups=False, pose=False, judged_only=False):
     """The registered rule. sets: {part: {("t20" | "raw", idm): table}}, bases: {part: {idm: table}}; a missing part fails.
     pose: the model reads gripper poses (STATUS 31). Its G2 are the windows written the newer way, against its own videos of
-    the same windows as recorded. The shifted and the relative windows must be there, but how good they are does not count."""
+    the same windows as recorded. The shifted and the relative windows must be there, but how good they are does not count.
+    judged_only (STATUS 65): and so they were not made at all."""
     arm, gain = better_anchor(sets["full"])
     out = {"anchor": "none" if arm == "raw" else "t20", "raw_minus_t20_T": gain}
     own = {m: sets["full"][arm, m] for m in IDMS}
@@ -169,7 +170,7 @@ def judge(sets, bases, net_blowups=False, pose=False):
     judged = {"G2": "newer"} if pose else {"G2": "shift", "G3": "rel"}
     for g, p in judged.items():
         out[g] = complete(p) and out[p]["idm_v2"]["T"] <= RULE[g + "_MAX_DT"]
-    out["PASS"] = all(out[g] for g in ("G1", *judged)) and complete("shift") and complete("rel")
+    out["PASS"] = all(out[g] for g in ("G1", *judged)) and (judged_only or complete("shift") and complete("rel"))
     return out
 
 
@@ -343,7 +344,7 @@ def check_settings(folder, model, want, root=None, trained=None, made="raw", wit
         own = {"solid_sha256": trained.get("solid"), "joints_sha256": trained.get("joints")}  # the generator takes these files from the model's folder
         bad, lost = check_cameras(folder, root, made, want.get("solid_sha256", own["solid_sha256"]), own["joints_sha256"], os.path.dirname(model))
         last = sorted(os.listdir(os.path.join(root, "actions")))[-g["n"]:]  # a run that was taken up again counts its own clips, cameras.json holds all
-        want = {**UNUSED, **own, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None, "asked": None, **want,
+        want = {**UNUSED, **own, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None, "asked": None, "which_arm": None, **want,
                 "without_camera": [i for i in lost if i + ".npy" in last]}
     bad += [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
@@ -387,15 +388,15 @@ def options(flags):
     return out
 
 
-def check_run(gate, model, want, again=None):
+def check_run(gate, model, want, again=None, judged_only=False):
     """-> problems of a gate for a model that takes rough videos as an input: the generator must have run with the registered options alone,
     and with the network that finds the cameras which was accepted. The sets themselves do not say which one it was. With the option --judge
     alone two arms could move, which was decided against before the first video of such a model (docs/VERIFY_C3_GATE.md 9); with --ask-model
-    too the model says which one does (12). again: the noise level of a second drawing (13)."""
+    too the model says which one does (12). again: the noise level of a second drawing (13). judged_only: see `judge`"""
     from tools.verify.verify_rough import same_bytes, the_finder
 
     run, made = read_json(gate, "run_args.json"), read_json(gate, "full", "raw", "gen_stats.json")
-    flags = f"--guidance {want['guidance']} --steps 30 --seed 0 --abs-mode auto" + " --rough-only" * bool(made["rough_only"])
+    flags = f"--guidance {want['guidance']} --steps {want['steps']} --seed 0 --abs-mode auto" + " --rough-only" * bool(made["rough_only"])
     if want.get("reader"):
         flags += f" --reader {want['reader']} --reader-weight {want['reader_weight']}"
     if want.get("asked"):
@@ -404,7 +405,8 @@ def check_run(gate, model, want, again=None):
         flags += f" --solid {want['solid']}"
     if again:
         flags += f" --again {again}"
-    bad = [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in (("generator", "wmgen.c3.gen"), ("true_angles", True)) if run.get(k) != v]
+    registered = {"generator": "wmgen.c3.gen", "true_angles": True, "judged_only": judged_only or None}
+    bad = [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in registered.items() if run.get(k) != v]
     if options(run.get("gen_flags", "")) != options(flags):
         bad.append(f"the gate ran with gen_flags {run.get('gen_flags')}, registered {flags}")
     beside, finder = os.path.join(os.path.dirname(model), "finder.pt"), the_finder()
@@ -475,6 +477,7 @@ def main():
     ap.add_argument("--ask", action="store_true", help="with --sweep: the model was asked which of two arms moves, but not in the sweep")
     ap.add_argument("--again", type=float, metavar="LEVEL", help="drawn once more, larger, from this noise level on, but not in a sweep")
     ap.add_argument("--solid", metavar="FILE", help="this model of the arm draws the rough videos instead of capsules, but not in a sweep")
+    ap.add_argument("--judged-only", action="store_true", help="the gate of a model that reads poses has not made the two sets that it does not judge")
     ap.add_argument("--beat-outside", action="store_true", help="with --beat and --sweep: T has to be lower on the 128 windows outside of SUB64 too")
     ap.add_argument("--beat-ruined", action="store_true", help=f"with --beat: at most {BEAT['ruined']} more windows may be ruined than saved")
     args = ap.parse_args()
@@ -514,7 +517,9 @@ def main():
     bases = baselines()  # fail now, not at night, if one is missing
     trained = trained_with(model) if args.adapter else None
     pose = trained is not None and trained.get("action_input", "joints") != "joints"
-    parts = POSE_PARTS if pose else PARTS
+    if args.judged_only and not pose:
+        ap.error("--judged-only is for a model that reads poses, every set counts for the others")
+    parts = {p: x for p, x in (POSE_PARTS if pose else PARTS).items() if not args.judged_only or p in ("full", "newer")}
 
     def made_right(folder, inputs, abs_mode, notes=None):
         how, first = {**want, "abs_mode": abs_mode}, "first" if args.again else "raw"
@@ -554,7 +559,7 @@ def main():
         report["problems"] += check_soup(model, sources)
     report["problems"] += [f"trained with {k} {(trained or {}).get(k)}, registered {v}" for k, v in settings(args.trained).items()
                            if (trained or {}).get(k) != v]
-    rule = {**RULE, "net_blowups": args.net_blowups}
+    rule = {**RULE, "net_blowups": args.net_blowups, "judged_only": args.judged_only or None}
     report["problems"] += [f"the gate used {k} {lead['thresholds'].get(k)}, registered {v}" for k, v in rule.items()
                            if lead["thresholds"].get(k) != v]
     if bool(lead["thresholds"].get("true_angles")) != pose:
@@ -567,10 +572,10 @@ def main():
             continue
         report["problems"] += made_right(folder, inputs, abs_mode, report["asked"].setdefault(part, {}) if args.ask else None)
         sets[part] = score_part(args.gate, tag, part, sets.get("full"))
-    ours = report["ours"] = judge(sets, bases, args.net_blowups, pose)
+    ours = report["ours"] = judge(sets, bases, args.net_blowups, pose, args.judged_only)
     arm = "raw" if ours["anchor"] == "none" else "t20"
     if (trained or {}).get("rough"):
-        report["problems"] += check_run(args.gate, model, want, args.again)
+        report["problems"] += check_run(args.gate, model, want, args.again, args.judged_only)
     if (trained or {}).get("rough") or args.beat:
         from tools.verify.verify_rough import beside
 

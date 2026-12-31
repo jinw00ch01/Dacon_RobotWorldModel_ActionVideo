@@ -7,8 +7,9 @@ joints that a small network gives for the commands. Two of the 50 windows below 
   python tools/verify/verify_r1a.py start     does the training learn the registered clips, with the settings of R1? At any time once it runs
   python tools/verify/verify_r1a.py strange   are the same 50 windows in other colours strange to R1n? It decides nothing, but has to be known
   python tools/verify/verify_r1a.py look      1: does the candidate draw these 100 windows as well as R1n?
-  python -m wm_ops job start --kind cpu --timeout 86400 --name verify-c3-r1a -- <py> tools/verify/verify_r1a.py gate [--again 0.85]
-      2 and 3: tools/verify/verify_stage.py with the options of the candidate. --again: the noise level of R1n, if it was drawn twice (STATUS 60)
+  python -m wm_ops job start --kind cpu --timeout 86400 --name verify-c3-r1a -- <py> tools/verify/verify_r1a.py gate --again 0.85 [--steps 15]
+      2 and 3: tools/verify/verify_stage.py with the options of the candidate. --again: the noise level of R1n, which was drawn twice (STATUS 60);
+      --steps 15: if the test of so many steps was passed (STATUS 65). The two sets that this rule does not judge are not made
 
 Some recordings are there twice, with the same commands and another camera (docs/DATA_ANALYSIS.md). Those of the episodes that have to stay
 unseen are looked for by their commands, and have to stay unseen too.
@@ -308,8 +309,8 @@ def strange(report, args):
 
 def gate(args):
     sys.argv = ["verify_stage.py", "--gate", args.gate, "--submission", args.submission, "--adapter", os.path.join(args.run, LAST),
-                "--net-blowups", "--beat", "R1n", "--beat-ruined", *(["--again", args.again] if args.again else []),
-                "--expect", *(f"{k}={json.dumps(v)}" for k, v in {**DRAWN, "adapter_clips": TOTAL}.items() if vs.SETTINGS.get(k) != v),
+                "--net-blowups", "--beat", "R1n", "--beat-ruined", "--judged-only", *(["--again", args.again] if args.again else []),
+                "--expect", *(f"{k}={json.dumps(v)}" for k, v in {**DRAWN, "adapter_clips": TOTAL, "steps": args.steps}.items() if vs.SETTINGS.get(k) != v),
                 "--trained", *(f"{k}={json.dumps(v)}" for k, v in in_the_end(args.candidate).items())]
     return vs.main()
 
@@ -319,6 +320,7 @@ def main():
     ap.add_argument("what", choices=["windows", "start", "strange", "look", "gate"])
     ap.add_argument("--candidate", choices=list(CANDIDATES), default="R1a")
     ap.add_argument("--again", metavar="LEVEL")
+    ap.add_argument("--steps", type=int, default=DRAWN["steps"], help="with gate: of the sampler")
     for name, *folder in (("run", RUNS, "{}"), ("gate", vs.SH, "c3_gates", "{}"), ("submission", vs.SH, "submissions", "c3_{}")):
         ap.add_argument(f"--{name}", default=os.path.join(*folder), help="{}: the candidate's name")
     ap.add_argument("--keep", default=os.path.join(vs.SH, "verify_qa", "r1n_changed"), help="with strange: where the changed videos go")
