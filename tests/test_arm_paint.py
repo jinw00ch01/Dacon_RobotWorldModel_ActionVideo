@@ -110,7 +110,7 @@ class InputsTest(unittest.TestCase):
             torch.save({"net": net.state_dict(), "widths": net.widths, "step": 1, "steps": 1}, Path(tmp) / "paint.pt")
             better, name = guide.drawer(Path(tmp), "cpu")
             self.assertEqual(guide.drawer(Path(tmp), "cpu", name)[1], name)
-            with self.assertRaisesRegex(SystemExit, "another network"):
+            with self.assertRaisesRegex(SystemExit, "another file"):
                 guide.drawer(Path(tmp), "cpu", "0" * 64)
         plain, drawn = guide.numbers(scenes, encode, "cpu"), guide.numbers(scenes, encode, "cpu", better)
         self.assertEqual(float(drawn[1].abs().max()), 0)  # no camera

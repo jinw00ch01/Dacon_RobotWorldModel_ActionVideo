@@ -35,7 +35,8 @@ from wmgen.c3 import reader as rd
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
 from wmgen.c3 import window as wd
-from wmgen.c3.pose import POSE_NUMBERS, ActionInput, Corrections
+from wmgen.c3.pose import POSE_NUMBERS, ActionInput, Corrections, measured
+from wmgen.c3.shapes import Shapes
 from wmgen.c3.vary import Vary
 from wmscore import data as wdata
 
@@ -268,8 +269,8 @@ class Mirror:
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
           "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored", "fix_wrist",
-          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "arm_weight", "vary", "noise_below", "window", "drawer", "ema",
-          "seed")
+          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "arm_weight", "vary", "noise_below", "window", "drawer", "solid",
+          "joints", "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -369,10 +370,10 @@ class Validation:
     """
 
     def __init__(self, vae: wt.Vae, rows: pd.DataFrame, train_root: Path, height: int, width: int, count: int, batch: int,
-                 action_input: ActionInput, judge: MotionJudge | None = None, rough: bool = False, better=None):
+                 action_input: ActionInput, judge: MotionJudge | None = None, rough: bool = False, better=None, solid=None, joints=measured):
         rows = rows.iloc[np.unique(np.linspace(0, len(rows) - 1, count).astype(int))]
         lat, act, self.rough = [], [], None
-        seer = guide.Cameras(None, VAL_CAMERAS, None) if rough else None
+        seer = guide.Cameras(None, VAL_CAMERAS, None, solid=solid, joints=joints) if rough else None
         for r in rows.itertuples():
             a = wdata.read_actions(Path(train_root) / r.parquet)
             s = max(0, min(int(r.start_frame), len(a) - cl.CLIP))
@@ -381,7 +382,7 @@ class Validation:
             act.append(torch.from_numpy(a[s : s + cl.STEPS]))
             if rough:
                 one = guide.together([seer.scene(f"hold_{r.Index:06d}", frames[0], act[-1], (height, width))])
-                self.rough = [*(self.rough or []), guide.numbers(one, vae.encode, vae.device, better).cpu()]
+                self.rough = [*(self.rough or []), guide.numbers(one, vae.encode, vae.device, better, solid=solid).cpu()]
         self.x0, self.feats = torch.cat(lat), action_input.features(torch.stack(act))
         self.noise = torch.randn(self.x0.shape, generator=torch.Generator().manual_seed(1234))
         self.still = float((self.x0[:, :, 1:] - self.x0[:, :, :1]).pow(2).mean())
@@ -469,6 +470,12 @@ def parser() -> argparse.ArgumentParser:
                     help="learn from pieces of this size of pictures of --size, mostly from where something moves (wmgen.c3.window)")
     ap.add_argument("--drawer", nargs="?", const="", default=None, metavar="SHA256",
                     help="the network paint.pt (wmgen.arm.paint) in the run folder draws the arm of the rough videos first")
+    ap.add_argument("--solid", nargs="?", const="", default=None, metavar="SHA256",
+                    help="the solid model of the arm solid.npz (wmgen.arm.solid_fit) in the run folder draws the rough videos, not seven "
+                         "capsules; where it lies in the clips' first pictures is in --shapes")
+    ap.add_argument("--joints", nargs="?", const="", default=None, metavar="SHA256",
+                    help="where the joints are in the rough videos is worked out by the network joints.pt (wmgen.arm.shown) in the run folder")
+    ap.add_argument("--shapes", type=Path, nargs="+", default=None, help="folders of wmgen.c3.shapes (default: shapes in the run folder)")
     ap.add_argument("--rough-start", type=float, default=0.1, help="how strongly a new input layer lets the rough video in, see wmgen.c3.guide.start")
     ap.add_argument("--view", choices=["third_person_view", "ego_view"], default=wt.VIEW, help="camera sentence of the prompt")
     ap.add_argument("--joint-prob", type=float, default=0.0,
@@ -561,16 +568,21 @@ def main() -> None:
     val = better = None
     if args.drawer is not None:
         better, args.drawer = guide.drawer(args.out, device, args.drawer)
+    solid, joints, args.solid, args.joints = guide.shapes_of(args.out, device, args.solid, args.joints)
+    if (solid is not None or args.joints is not None) and not args.rough:
+        raise SystemExit("--solid and --joints are for --rough")
     if args.val_every:
         val_judge = MotionJudge(args.val_reader, device, 0.3, 0.3, vars(args)) if args.val_reader is not None else None
         val = Validation(vae, pd.read_csv(VAL_WINDOWS), args.train_root, height, width, args.val_clips, args.batch, action_input,
-                         val_judge, args.rough, better)
+                         val_judge, args.rough, better, solid, joints)
     if args.motion_loss and args.motion_reader is None:
         raise SystemExit("--motion-loss needs --motion-reader")
     if args.arm_weight != 1 and not args.rough:
         raise SystemExit("--arm-weight needs --rough")
     if (args.vary or args.window) and (args.read_latents or args.save_latents):
         raise SystemExit("--vary and --window change the clips, so their latents are neither those of other runs nor of use to them")
+    if args.vary and solid is not None:
+        raise SystemExit("--vary changes the pictures, and the solid model was brought onto them as they are")
     if args.joint_prob and action_input.robot:
         raise SystemExit("--joint-prob only knows the noise scale of the joint features")
     judge = MotionJudge(args.motion_reader, device, *args.motion_noise, vars(args)) if args.motion_loss else None
@@ -612,9 +624,12 @@ def main() -> None:
          "trainable_m": {k: round(sum(p.numel() for _, p in g[k]) / 1e6, 2) for k in g}})
 
     corrected = Corrections(plan["names"], args.fix_mirrored, args.fix_wrist)
-    scenes = guide.Scenes(plan, corrected, (height, width), args.seed) if args.rough else None
+    shapes = Shapes(args.shapes or [args.out / "shapes"], plan, args.solid, args.joints or "") if solid is not None else None
+    scenes = guide.Scenes(plan, corrected, (height, width), args.seed, joints=joints, shapes=shapes) if args.rough else None
     data = cl.PlannedClips(plan, args.train_root, height, width, scenes, Vary(args.vary, args.seed) if args.vary else None)
     last = max(seen, min(args.samples, len(data)))
+    if shapes is not None and (lost := [i for i in shapes.missing(range(seen, last)) if scenes.known[plan["episode"][i]] is not None]):
+        raise SystemExit(f"where the solid model lies is not known for {len(lost)} clips, {lost[0]} for one: wmgen.c3.shapes")
     kept = SavedLatents(args.read_latents)
     data.without_video = kept.whole_batches(seen, last, args.batch)
     if data.without_video:
@@ -667,7 +682,7 @@ def main() -> None:
         if args.rough:
             shown = scene[0]["known"].to(device) & used & (torch.rand(b, device=device, generator=rng) >= args.rough_dropout)
             feats[shown & (torch.rand(b, device=device, generator=rng) < args.rough_only)] = 0
-            rough = guide.numbers({**scene[0], "known": shown.cpu()}, vae.encode, device, better, near, args.window and (args.window, corner))
+            rough = guide.numbers({**scene[0], "known": shown.cpu()}, vae.encode, device, better, near, args.window and (args.window, corner), solid)
         errors, counts = [], None if frozen is None else (~frozen[clips]).float().to(device)
 
         def loss_fn(v: torch.Tensor, v_act: torch.Tensor | None = None) -> torch.Tensor:

@@ -287,7 +287,7 @@ def main() -> None:
     ap.add_argument("--finder", type=Path, default=None, help="network of wmgen.arm.learn for a model that takes rough videos as an input")
     ap.add_argument("--rough-only", action="store_true", help="such a model gets the actions as numbers only where the camera is not known")
     ap.add_argument("--cameras", type=Path, default=None, help="cameras.json of an earlier run or of wmgen.arm.look instead of --finder")
-    ap.add_argument("--solid", type=Path, default=None, help="model of the arm (wmgen.arm.solid_fit) that such rough videos show, not seven capsules")
+    ap.add_argument("--solid", type=Path, default=None, help="model of the arm (wmgen.arm.solid_fit) that the rough videos show although the training had seven capsules")
     ap.add_argument("--judge", choices=JUDGES, default=None, help="network of wmgen.arm.match for pictures with two arms, beside --finder")
     ap.add_argument("--ask-model", action="store_true", help="where that network prefers the second arm, the model says which of the two moves (wmgen.c3.which)")
     ap.add_argument("--only-look", action="store_true", help="write cameras.json and make no videos")
@@ -329,7 +329,11 @@ def main() -> None:
                   *args.reader_range) if args.reader else None
     chooser = ch.Chooser(args.choose, model, ch.MotionError(args.idm, device) if args.idm else None) if args.choose else None
     std = torch.from_numpy(wdata.load_action_stats()[1]).float()
-    shape = None if args.solid is None else sd.load(args.solid, device)
+    shape, joints, own_solid, own_joints = guide.shapes_of((args.adapter or args.out).parent, device, trained.get("solid"), trained.get("joints"))
+    if args.solid is not None:
+        if own_solid:
+            raise SystemExit(f"this model has learned from rough videos of its own solid model ({own_solid}), so not with --solid")
+        shape = sd.load(args.solid, device)
     seer, better = None, guide.drawer(args.adapter.parent, device, trained["drawer"])[0] if trained.get("drawer") else None
     if trained.get("rough"):
         finder = args.finder or (args.adapter.parent / "finder.pt")
@@ -337,7 +341,7 @@ def main() -> None:
             raise SystemExit(f"this model takes rough videos as an input and needs --finder ({finder} does not exist) or --cameras")
         if args.cameras is not None and args.judge is not None:
             raise SystemExit("--judge is for looking, not for cameras that are known")
-        seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge), shape)
+        seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge), shape, joints)
         earlier = args.out.parent / "cameras.json"
         if earlier.exists():  # of a run that was stopped: what its finished videos were made with
             found = json.loads(earlier.read_text(encoding="utf-8"))
@@ -412,7 +416,9 @@ def main() -> None:
              **({"asked": {"levels": which.LEVELS, "seeds": which.SEEDS, "lines": [which.FIRST, which.SECOND],
                            "hold": {"wider": holding.WIDER, "share": holding.SHARE, "near": holding.NEAR, "same": holding.SAME}},
                  "moves": {w: sorted(n for n, r in seer.found.items() if r.get("moves") == w) for w in ("first", "second", "both")}} if args.ask_model else {}),
-             **({"solid": str(args.solid), "solid_sha256": hashlib.sha256(args.solid.read_bytes()).hexdigest()} if args.solid else {}),
+             **({"solid": str(args.solid or args.adapter.parent / "solid.npz"), "solid_sha256": shape.sha256,
+                 "solid_seconds": {k: round(v / len(todo), 2) for k, v in shape.seconds.items()} if todo else None} if shape is not None else {}),
+             **({"joints_sha256": own_joints} if own_joints else {}),
              **({"drawer": str(args.adapter.parent / "paint.pt"), "drawer_sha256": trained["drawer"]} if better is not None else {}),
              **({"turned": counted["backwards"], "mirrored_at": MIRRORED_AT, "pose_hidden": hidden} if action_input.robot else {}),
              "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,

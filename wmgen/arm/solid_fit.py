@@ -5,7 +5,7 @@
 
 shots: from every robot of the plan whose cameras are known (configs/arm_cameras.npz) some episodes; of each the frames in which the
 arm is slowest, and the episode's picture without the arm: at every place the median of the frames in which neither the arm nor its
-base is there, filled in from around where they always are. A robot that is kept back for judging is in no plan of a training.
+base is there, filled in from around where they always are. A robot that the split keeps for the tests may not be in the plan.
 fit: one shape for all robots. Every robot has its own colours, zero points of the joints, gain of the gripper's reading and lens;
 every episode a small change of its camera and of the light. Rays through the pixels near the arm are drawn with the model in front
 of the picture without the arm and compared with the frames. The grids begin as the capsules of wmgen.arm.body and get finer.
@@ -99,7 +99,9 @@ def shots_of(video: Path, state: np.ndarray, joints, known: dict, count: int) ->
             "q": joints(state[slow]).numpy(), "camera": camera.numpy()}
 
 
-def collect(plan: dict, root: Path, out: Path, episodes: int, count: int, threads: int) -> None:
+def collect(plan: dict, root: Path, out: Path, episodes: int, count: int, threads: int, split: str = "holdout_v1") -> None:
+    if kept := sorted(set(map(str, plan["names"])) & set(wdata.load_split(split)["val_datasets"])):
+        raise SystemExit(f"this plan has {len(kept)} robots that are kept for the tests, {kept[0]} for one: the model would know them")
     table, corrected = cameras.load_table(), Corrections(plan["names"], True, True)
     number = lambda e: int(re.search(r"episode_(\d+)", str(plan["video"][e]))[1])
     by = {}
@@ -169,8 +171,8 @@ class Model(nn.Module):
         turn, origin = solid.poses(q, turn, shift)
         k = torch.arange(b, device=q.device).repeat_interleave(n)
         rays = solid.rays_of(cells, H, W, focal[:, None].exp(), lens[:, None]).reshape(-1, 3)
-        weight, part, share, shade, _, clear = self.solid.march(rays, turn[k], origin[k], jitter=True)
-        made = (weight[..., None] * solid.colours(torch.sigmoid(self.paint)[robot[k]], part, share, shade)).sum(1).reshape(b, n, 3)
+        met, clear = self.solid.march(rays, turn[k], origin[k], jitter=True)
+        made = solid.coloured(met, torch.sigmoid(self.paint)[robot[k]]).reshape(b, n, 3)
         clear = clear.reshape(b, n)
         return made * (self.light[episode] * LIGHT).exp()[:, None] + clear[..., None] * behind, 1 - clear
 

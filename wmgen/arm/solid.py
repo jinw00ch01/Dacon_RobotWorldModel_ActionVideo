@@ -11,6 +11,10 @@ does not have, such as things in the hand, move with the nearest part.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
+import time
 from pathlib import Path
 
 import cv2
@@ -37,6 +41,8 @@ SMALL = (240, 320)  # size of the pictures to which the model is brought
 # units of what `align` changes, so that one learning rate fits all: joints (degrees), gripper's gain (logarithm), lens, focal length
 # (logarithm), turn (radians), shift (metres)
 ZERO, OPEN, LENS, VIEW = 3.0, 0.2, 0.3, (0.03, 0.03, 0.01)
+# `align` in a third of the time: the arm comes to lie 1.5 pixels (of 640) from where the full one puts it, which itself is 9 off
+QUICK = {"steps": 40, "rays": 1024, "samples": 12, "pace": 2.5}
 PAINTS = PARTS + 1  # colours of a robot: of the plastic of every part, and of everything else
 
 
@@ -47,15 +53,18 @@ class Solid(nn.Module):
         super().__init__()
         self.grids = nn.ParameterList([nn.Parameter(g, requires_grad=False) for g in grids])
         self.register_buffer("dark", torch.full((3,), 0.12) if dark is None else dark)  # what is not plastic, to begin with
+        self.sha256 = ""  # of its file
+        self.seconds = {"found": 0.0, "drawn": 0.0}  # how long it has taken to bring it onto pictures, and to draw rough videos (`timed`)
 
-    def march(self, rays: torch.Tensor, turn: torch.Tensor, origin: torch.Tensor, samples: int = 24, jitter: bool = False):
+    def march(self, rays: torch.Tensor, turn: torch.Tensor, origin: torch.Tensor, samples: int = 24,
+              jitter: bool | torch.Generator = False):
         """rays (B, 3) with 1 metre of depth, turn (B, PARTS, 3, 3) and origin (B, PARTS, 3) of the parts in the camera's axes ->
-        weight, part, share of plastic, brightness and depth of the samples along each ray, all (B, PARTS * samples) and from near to
-        far, and how much of what is behind is seen (B,)."""
-        b, dev = len(rays), rays.device
-        depth = torch.full((b * PARTS, samples), FAR, device=dev)
-        alpha, share, shade = (torch.zeros(b * PARTS, samples, device=dev) for _ in range(3))
-        long, found = rays.norm(dim=1), []
+        what they meet, and how much of what is behind is seen (B,). Of every part whose box some rays cross: its number, these rays
+        (N,), and of the samples along each of them from near to far the weight, share of plastic, brightness and depth (N, samples).
+        jitter: the samples lie anywhere in their steps, by this generator's numbers or by those of torch's own."""
+        b, dev, rng = len(rays), rays.device, jitter if isinstance(jitter, torch.Generator) else None
+        long, met = rays.norm(dim=1), []
+        slot, slots = torch.zeros(b, dtype=torch.long, device=dev), []  # the how manieth box this is for a ray
         for p, grid in enumerate(self.grids):
             low, high = LOW[p].to(rays), HIGH[p].to(rays)
             o = -torch.einsum("bji,bj->bi", turn[:, p], origin[:, p])
@@ -66,21 +75,36 @@ class Solid(nn.Module):
             at = (far > near + 1e-4).nonzero()[:, 0]
             if not len(at):
                 continue
-            u = (torch.arange(samples, device=dev) + (torch.rand(len(at), samples, device=dev) if jitter else 0.5)) / samples
+            u = (torch.arange(samples, device=dev) + (torch.rand(len(at), samples, device=dev, generator=rng) if jitter else 0.5)) / samples
             z = near[at, None] + (far - near)[at, None] * u
             x = (o[at, None] + z[..., None] * d[at, None] - low) / (high - low) * 2 - 1
             v = F.grid_sample(grid, x[None, :, None], mode="bilinear", align_corners=True, padding_mode="border")[0, :, :, 0]
             step = ((far - near) * long)[at, None] / samples
-            found.append((at * PARTS + p, z, 1 - torch.exp(-F.softplus(v[0]) * SHARP * step), torch.sigmoid(v[1]), v[2]))
-        if found:
-            i = torch.cat([f[0] for f in found])
-            depth, alpha, share, shade = (t.index_copy(0, i, torch.cat([f[k] for f in found]))
-                                          for k, t in ((1, depth), (2, alpha), (3, share), (4, shade)))
-        depth, alpha, share, shade = (t.reshape(b, -1) for t in (depth, alpha, share, shade))
-        order = depth.detach().argsort(1)
-        alpha, share, shade, depth = (t.gather(1, order) for t in (alpha, share, shade, depth))
-        clear = torch.cumprod(torch.cat([torch.ones(b, 1, device=dev), 1 - alpha + 1e-7], 1), 1)
-        return alpha * clear[:, :-1], order // samples, share, shade, depth, clear[:, -1]
+            met.append((p, at, -F.softplus(v[0]) * SHARP * step, torch.sigmoid(v[1]), v[2], z))
+            slots.append(slot[at])
+            slot = slot.index_add(0, at, torch.ones_like(at))
+        if not met:
+            return [], torch.ones(b, device=dev)
+        # what is left of the light at every sample: all samples of a ray from near to far, whatever part they belong to
+        boxes, i = int(slot.max()), torch.cat([m[1] for m in met])
+        i = i * boxes + torch.cat(slots)
+        thin = torch.cat([m[2] for m in met])
+        depth = torch.full((b * boxes, samples), FAR, device=dev).index_copy(0, i, torch.cat([m[5] for m in met]).detach())
+        order = depth.reshape(b, -1).argsort(1)
+        through = torch.zeros(b * boxes, samples, device=dev).index_copy(0, i, thin).reshape(b, -1).gather(1, order).cumsum(1)
+        after = torch.zeros_like(through).scatter(1, order, through).reshape(b * boxes, samples)[i]
+        weight = ((after - thin).exp() * -torch.expm1(thin)).split([len(m[1]) for m in met])
+        return [(p, at, w, share, shade, z) for (p, at, _, share, shade, z), w in zip(met, weight)], through[:, -1].exp()
+
+
+def coloured(met: list[tuple], paint: torch.Tensor) -> torch.Tensor:
+    """What the rays meet (Solid.march), in the colours paint (B, PAINTS, 3) in 0..1 of every ray's robot -> (B, 3)."""
+    out = paint.new_zeros(len(paint), 3)
+    for p, at, weight, share, shade, _ in met:
+        light = weight * shade.clamp(-2, 1.2).exp()
+        plastic = light * share
+        out = out.index_add(0, at, plastic.sum(1, keepdim=True) * paint[at, p] + (light - plastic).sum(1, keepdim=True) * paint[at, -1])
+    return out
 
 
 def outside(part: int, x: torch.Tensor) -> torch.Tensor:
@@ -105,6 +129,16 @@ def corners(part: int, voxel: float) -> torch.Tensor:
     return torch.stack([x, y, z], -1)
 
 
+@contextlib.contextmanager
+def timed(solid: Solid, what: str):
+    wait = torch.cuda.synchronize if solid.dark.is_cuda else lambda: None
+    wait()
+    begin = time.perf_counter()
+    yield
+    wait()
+    solid.seconds[what] += time.perf_counter() - begin
+
+
 def capsules(voxel: float = 0.01) -> list[torch.Tensor]:
     """Grids in the shape of the capsules, all of plastic: where the fit begins."""
     grids = []
@@ -115,17 +149,14 @@ def capsules(voxel: float = 0.01) -> list[torch.Tensor]:
     return grids
 
 
-def colours(paint: torch.Tensor, part: torch.Tensor, share: torch.Tensor, shade: torch.Tensor) -> torch.Tensor:
-    """paint (B, PAINTS, 3) in 0..1 of every ray's robot; the rest (B, S) as from `march` -> (B, S, 3)."""
-    plastic = paint.gather(1, part[..., None].expand(-1, -1, 3))
-    return (share[..., None] * plastic + (1 - share[..., None]) * paint[:, -1:]) * shade.clamp(-2, 1.2).exp()[..., None]
-
-
 def load(path: Path, device) -> Solid:
     """The file that wmgen.arm.solid_fit writes."""
-    with np.load(path) as z:
+    raw = Path(path).read_bytes()
+    with np.load(io.BytesIO(raw)) as z:
         grids = [torch.from_numpy(z[f"part{p}"].astype(np.float32)) for p in range(PARTS)]
-        return Solid(grids, torch.from_numpy(z["dark"].astype(np.float32))).to(device).eval()
+        solid = Solid(grids, torch.from_numpy(z["dark"].astype(np.float32))).to(device).eval()
+    solid.sha256 = hashlib.sha256(raw).hexdigest()
+    return solid
 
 
 def poses(q: torch.Tensor, turn: torch.Tensor, shift: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -169,10 +200,10 @@ def spread(x: torch.Tensor, k: int) -> torch.Tensor:
 
 
 def align(solid: Solid, pictures: list[np.ndarray], q0: torch.Tensor, cameras: torch.Tensor, steps: int = 100, rays: int = 2048,
-          seed: int = 0) -> dict[str, torch.Tensor]:
+          seed: int = 0, samples: int = 24, pace: float = 1.0) -> dict[str, torch.Tensor]:
     """Brings the model onto the first pictures (H, W, 3) uint8 of some clips, whose joints q0 (B, 6) and cameras (B, 7) are roughly
     known -> camera (B, 7), zero (B, 6) and gain (B,) of the gripper's reading that fit better, lens (B,), paint (B, PAINTS, 3), and
-    error (B, 2) before and after. A clip in which the arm is hardly in the picture keeps its camera."""
+    error (B, 2) before and after. A clip in which the arm is hardly in the picture keeps its camera. QUICK is a cheaper way."""
     (h, w), dev, b = SMALL, solid.dark.device, len(pictures)
     q0, cameras = q0.float().cpu(), cameras.float().cpu()
     cells, seen, behind, paint, usable = [], [], [], [], []
@@ -202,19 +233,19 @@ def align(solid: Solid, pictures: list[np.ndarray], q0: torch.Tensor, cameras: t
     look = start.clone().requires_grad_(True)
     move = torch.zeros(b, 15, device=dev, requires_grad=True)  # joints 6, gripper's gain 1, lens 1, focal length 1, turn 3, shift 3
     optimiser = torch.optim.Adam([{"params": [look]}, {"params": [move]}], betas=(0.9, 0.98))
-    q0, cameras, rng, errors = q0.to(dev), cameras.to(dev), torch.Generator().manual_seed(seed), []
+    q0, cameras, errors = q0.to(dev), cameras.to(dev), []
+    rng, jitter = torch.Generator().manual_seed(seed), torch.Generator(dev).manual_seed(seed)  # so that a clip's answer is its own
     with torch.enable_grad():
         for i in range(steps):
             for group, rate in zip(optimiser.param_groups, (0.05, 0.04)):
-                group["lr"] = rate * min(1.0, (steps - i) / (steps * 0.4))
+                group["lr"] = pace * rate * min(1.0, (steps - i) / (steps * 0.4))
             c = torch.stack([at[torch.randint(len(at), (rays,), generator=rng)] for at in cells]).to(dev)
             q, focal, turn, shift, lens = moved(q0, cameras, move)
             turn, origin = poses(q, turn, shift)
             k = torch.arange(b, device=dev).repeat_interleave(rays)
             r = rays_of(c, h, w, focal[:, None].exp(), lens[:, None]).reshape(-1, 3)
-            weight, part, share, shade, _, clear = solid.march(r, turn[k], origin[k], jitter=True)
-            made = (weight[..., None] * colours(torch.sigmoid(look)[k], part, share, shade)).sum(1)
-            made = made.reshape(b, rays, 3) + clear.reshape(b, rays, 1) * behind.gather(1, c[..., None].expand(-1, -1, 3))
+            met, clear = solid.march(r, turn[k], origin[k], samples, jitter)
+            made = coloured(met, torch.sigmoid(look)[k]).reshape(b, rays, 3) + clear.reshape(b, rays, 1) * behind.gather(1, c[..., None].expand(-1, -1, 3))
             e = ((made - seen.gather(1, c[..., None].expand(-1, -1, 3))) ** 2 + 1e-4).sqrt().mean(-1).clamp_max(0.4).mean(1)
             kept = 1e-3 * (move**2 * move.new_tensor([0.5] * 6 + [3, 10] + [1 / 7] * 7)).sum(1) + 1e-3 * ((look - start) ** 2).mean((1, 2))
             optimiser.zero_grad()
@@ -266,12 +297,15 @@ class Seen:
         out = []
         for f, c in zip(frame.split(chunk), cells.split(chunk)):
             r = rays_of(c, h, w, self.focal, self.lens)
-            weight, part, share, shade, depth, clear = self.solid.march(r, self.turn[f], self.origin[f], samples)
-            own = weight.new_zeros(len(c), PARTS).scatter_add_(1, part, weight).argmax(1)
-            mine = (weight * (part == own[:, None])).cumsum(1)
-            middle = (mine < 0.5 * mine[:, -1:]).sum(1).clamp_max(weight.shape[1] - 1)
-            colour = (weight[..., None] * colours(self.paint.expand(len(c), -1, -1), part, share, shade)).sum(1)
-            out.append((1 - clear, own, depth.gather(1, middle[:, None])[:, 0], colour / (1 - clear).clamp_min(1e-3)[:, None]))
+            met, clear = self.solid.march(r, self.turn[f], self.origin[f], samples)
+            much, depth = r.new_zeros(len(c), PARTS), r.new_full((len(c), PARTS), FAR)
+            for p, at, weight, _, _, z in met:
+                mine = weight.cumsum(1)
+                middle = (mine < 0.5 * mine[:, -1:]).sum(1, keepdim=True).clamp_max(samples - 1)
+                much[at, p], depth[at, p] = mine[:, -1], z.gather(1, middle)[:, 0]
+            own = much.argmax(1)
+            colour = coloured(met, self.paint.expand(len(c), -1, -1)) / (1 - clear).clamp_min(1e-3)[:, None]
+            out.append((1 - clear, own, depth.gather(1, own[:, None])[:, 0], colour))
         return tuple(torch.cat(x) for x in zip(*out))
 
     def around(self, h: int, w: int, step: int = 8) -> tuple[torch.Tensor, torch.Tensor]:

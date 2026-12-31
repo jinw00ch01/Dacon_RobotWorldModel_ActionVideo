@@ -7,7 +7,8 @@ known has zeros instead, so the same model works with and without a rough video.
 (wmgen.arm.look), both do in the rough video. No clip of a training has that.
 
 The arm of the rough video consists of seven capsules (wmgen.arm.rough) or, with `solid`, of a model of the arm that was learned from
-the training videos (wmgen.arm.solid), which is first brought onto the arm of the given image.
+the training videos (wmgen.arm.solid), which is first brought onto the arm of the given image. Where the joints are at every frame is
+worked out from the commands: `joints` is wmgen.c3.pose.measured, or a network of wmgen.arm.shown.
 """
 from __future__ import annotations
 
@@ -37,10 +38,10 @@ ROUGH_CHANGE = 20  # a grey level difference from the given image by which a pla
 
 
 def scene(picture: np.ndarray, commands: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, size: tuple[int, int],
-          shape: dict[str, torch.Tensor] | None = None) -> dict[str, torch.Tensor]:
+          shape: dict[str, torch.Tensor] | None = None, joints=measured) -> dict[str, torch.Tensor]:
     """What `numbers` needs of one clip: its first picture (H, W, 3) uint8 in full size, (16, 6) commands, the camera (7,) and the
     errors of the joints' zero points (6,). shape: what wmgen.arm.solid.fitted has found from there, if the solid model is to be drawn."""
-    q = measured(torch.as_tensor(commands).double()) + zero
+    q = joints(torch.as_tensor(commands).double()) + zero
     if shape is None:
         return {"known": torch.tensor(True), "q": q.float(), "camera": camera.float(), **rough.still(picture, q[0], camera, size)}
     q = sd.corrected(q.float(), shape["zero"], shape["gain"])
@@ -59,25 +60,40 @@ def nothing(size: tuple[int, int], solid: bool = False) -> dict[str, torch.Tenso
 class Scenes:
     """The scenes of the clips of a plan (wmgen.c3.clips). The camera of an episode is known better than one picture tells, so it is
     used with such errors as a camera found in a single picture has (wmgen.arm.cameras.disturbed); these depend only on the
-    clip's place in the order."""
+    clip's place in the order. shapes (wmgen.c3.shapes.Shapes): where the solid model came to lie in the clips' first pictures when it
+    was brought there from these cameras."""
 
-    def __init__(self, plan: dict, corrected: Corrections, size: tuple[int, int], seed: int = 0, table: dict | None = None):
+    def __init__(self, plan: dict, corrected: Corrections, size: tuple[int, int], seed: int = 0, table: dict | None = None,
+                 joints=measured, shapes=None):
         table = cameras.load_table() if table is None else table
         self.robot, self.episode = plan["dataset"], plan["episode"]
         name = dict(zip(self.episode.tolist(), self.robot.tolist()))  # of the dataset of every episode that the plan uses
         number = [int(re.search(r"episode_(\d+)", str(v))[1]) for v in plan["video"]]
         self.known = [table.get((str(plan["names"][name[e]]), n)) if e in name else None for e, n in enumerate(number)]
-        self.corrected, self.size, self.seed = corrected, tuple(size), seed
+        self.corrected, self.size, self.seed, self.joints, self.shapes = corrected, tuple(size), seed, joints, shapes
+
+    def found(self, clip: int, commands: torch.Tensor, change=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Commands (16, 6) as this robot's others count them, the camera (7,) and the errors of the zero points (6,) that the clip's first
+        picture might have told. None if the camera of its episode is not known."""
+        known = self.known[int(self.episode[clip])]
+        if known is None:
+            return None
+        commands = self.corrected(commands[None], [int(self.robot[clip])])[0]
+        camera = known["camera"] if change is None else change.camera(known["camera"])
+        return commands, *cameras.disturbed(self.joints(commands.double())[0], camera, known["zero"], np.random.default_rng([self.seed, clip]))
 
     def __call__(self, clip: int, picture: np.ndarray, commands: torch.Tensor, change=None) -> dict[str, torch.Tensor]:
         """change: what has been done to the picture (wmgen.c3.vary.Change)."""
-        known = self.known[int(self.episode[clip])]
-        if known is None:
-            return nothing(self.size)
-        commands = self.corrected(commands[None], [int(self.robot[clip])])[0]
-        camera = known["camera"] if change is None else change.camera(known["camera"])
-        camera, zero = cameras.disturbed(measured(commands.double())[0], camera, known["zero"], np.random.default_rng([self.seed, clip]))
-        return scene(picture, commands, camera, zero, self.size)
+        if self.shapes is not None and self.known[int(self.episode[clip])] is not None:
+            if change is not None:
+                raise ValueError("the shapes belong to the pictures as they are")
+            commands = self.corrected(commands[None], [int(self.robot[clip])])[0]
+            shape = self.shapes(clip)
+            return scene(picture, commands, shape["camera"], torch.zeros(6), self.size, shape, self.joints)
+        found = self.found(clip, commands, change)
+        if found is None:
+            return nothing(self.size, self.shapes is not None)
+        return scene(picture, *found, self.size, joints=self.joints)
 
 
 class Cameras:
@@ -85,8 +101,8 @@ class Cameras:
     judge: network of wmgen.arm.match, with which both arms move where nobody knows which one is commanded. solid: the model of
     wmgen.arm.solid, which then is brought onto the arm of every picture; where it came to lie is kept with the camera."""
 
-    def __init__(self, finder: Path | None, file: Path | None, device, judge: Path | None = None, solid: sd.Solid | None = None):
-        self.solid = solid
+    def __init__(self, finder: Path | None, file: Path | None, device, judge: Path | None = None, solid: sd.Solid | None = None, joints=measured):
+        self.solid, self.joints = solid, joints
         self.look = look.Looker(finder, device, judge=judge) if file is None else None
         self.found = {} if file is None else json.loads(file.read_text(encoding="utf-8"))
 
@@ -94,25 +110,30 @@ class Cameras:
         """The clip's scene, or nothing if the joint readings and the image do not fit together. "more": those of other arms that move too."""
         commands = torch.from_numpy(np.asarray(commands)).double()
         if self.look is not None and name not in self.found:
-            self.found[name] = look.record(self.look(image, measured(commands)[0]))
+            self.found[name] = look.record(self.look(image, self.joints(commands)[0]))
         one = self.found.get(name)
         if one is None or not look.trusted(one):
             return nothing(size, self.solid is not None)
         arms = look.arms(one)
-        first, *more = (scene(image, commands, *arm, size, self.shape(one, i, image, commands, *arm)) for i, arm in enumerate(arms))
+        first, *more = (scene(image, commands, *arm, size, self.shape(one, i, image, commands, *arm), self.joints) for i, arm in enumerate(arms))
         return {**first, "more": more}
 
     def shape(self, record: dict, i: int, image: np.ndarray, commands: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor):
-        """What `scene` needs of the solid model for arm i of a clip: from the clip's record, or found and noted there."""
+        """What `scene` needs of the solid model for arm i of a clip: from the clip's record, or found and noted there. A record that
+        another model has left counts for nothing."""
         if self.solid is None:
             return None
-        q0, notes = (measured(commands)[:1] + zero).float(), record.setdefault("shapes", {})
-        if str(i) not in notes:
-            found = sd.align(self.solid, [image], q0, camera[None])
-            notes[str(i)] = {k: v[0].cpu().numpy().round(5).tolist() for k, v in found.items()}
-        found = {k: torch.tensor(v, dtype=torch.float32) for k, v in notes[str(i)].items()}
-        there = {k: v[None].to(self.solid.dark) for k, v in found.items()}
-        return {**found, "mask": torch.from_numpy(sd.masks(self.solid, [image], q0, there)[0])}
+        q0 = (self.joints(commands)[:1] + zero).float()
+        if record.get("shapes", {}).get("model") != self.solid.sha256:
+            record["shapes"] = {"model": self.solid.sha256}
+        notes = record["shapes"]
+        with sd.timed(self.solid, "found"):
+            if str(i) not in notes:
+                found = sd.align(self.solid, [image], q0, camera[None])
+                notes[str(i)] = {k: v[0].cpu().numpy().round(5).tolist() for k, v in found.items()}
+            found = {k: torch.tensor(v, dtype=torch.float32) for k, v in notes[str(i)].items()}
+            there = {k: v[None].to(self.solid.dark) for k, v in found.items()}
+            return {**found, "mask": torch.from_numpy(sd.masks(self.solid, [image], q0, there)[0])}
 
 
 def moved_places(rough: torch.Tensor) -> torch.Tensor:
@@ -136,18 +157,40 @@ def tokens(latents: torch.Tensor, hints: torch.Tensor) -> torch.Tensor:
     return torch.cat([tw.patchify(latents, 2), x.to(latents), torch.ones_like(x[..., :1]).to(latents)], -1)
 
 
-def drawer(folder: Path, device, sha256: str = ""):
-    """The network of wmgen.arm.paint in the folder of a run whose model takes its videos instead of the rough ones -> what `numbers`
-    needs of it, and its sha256, which has to be the given one if one is given."""
-    from wmgen.arm import paint  # which itself needs the scenes of this module
-
-    path = folder / "paint.pt"
+def owned(folder: Path, name: str, sha256: str = "") -> tuple[Path, str]:
+    """A file in the folder of a run that its rough videos need, and its sha256, which has to be the given one if one is given."""
+    path = folder / name
     if not path.exists():
-        raise SystemExit(f"the arm of this model's rough videos is drawn by a network, and {path} does not exist")
+        raise SystemExit(f"the rough videos of this model need a file of their own, and {path} does not exist")
     found = hashlib.sha256(path.read_bytes()).hexdigest()
     if sha256 and found != sha256:
-        raise SystemExit(f"{path} is another network than the one of the training ({found}, not {sha256})")
+        raise SystemExit(f"{path} is another file than the one of the training ({found}, not {sha256})")
+    return path, found
+
+
+def drawer(folder: Path, device, sha256: str = ""):
+    """The network of wmgen.arm.paint in the folder of a run whose model takes its videos instead of the rough ones -> what `numbers`
+    needs of it, and its sha256."""
+    from wmgen.arm import paint  # which itself needs the scenes of this module
+
+    path, found = owned(folder, "paint.pt", sha256)
     return functools.partial(paint.better, paint.load(path, device)), found
+
+
+def shapes_of(folder: Path, device, solid: str | None, joints: str | None):
+    """The solid model solid.npz (wmgen.arm.solid_fit) and the network joints.pt (wmgen.arm.shown) in the folder of a run whose rough
+    videos are made with them, None or wmgen.c3.pose.measured without, and the sha256 of both. solid, joints: the known sha256, "" if
+    there is a file of which it is not known, None if there is none."""
+    from wmgen.arm import shown  # which itself needs wmgen.c3
+
+    model, answer = None, measured
+    if solid is not None:
+        path, solid = owned(folder, "solid.npz", solid)
+        model = sd.load(path, device)
+    if joints is not None:
+        path, joints = owned(folder, "joints.pt", joints)
+        answer = shown.load(path)
+    return model, answer, solid, joints
 
 
 @torch.no_grad()
@@ -167,7 +210,11 @@ def numbers(scenes: dict[str, torch.Tensor], encode, device, better=None, near: 
     for i in known:
         arms = [{k: v[i] for k, v in scenes.items() if k != "more"}, *more[i]]
         arms = [{k: v.to(device, non_blocking=True) for k, v in arm.items()} for arm in arms]
-        made = [rough.render(arm, arm["q"], arm["camera"]) if solid is None else sd.render(solid, arm, arm["q"], arm["camera"]) for arm in arms]
+        if solid is None:
+            made = [rough.render(arm, arm["q"], arm["camera"]) for arm in arms]
+        else:
+            with sd.timed(solid, "drawn"):
+                made = [sd.render(solid, arm, arm["q"], arm["camera"]) for arm in arms]
         video, marks = rough.laid(made if better is None else [(better(arm, v, m), m) for arm, (v, m) in zip(arms, made)])
         said = torch.stack([rough.hints(arm["q"], arm["camera"], marks) for arm in arms]).amax(0)
         if piece is not None:
