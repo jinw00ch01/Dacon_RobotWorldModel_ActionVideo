@@ -58,7 +58,7 @@ FURTHER = "n1 0.9"  # a second candidate next to the rough videos as they are, w
 R0N, FIRST = os.path.join(vs.SH, "arm_gates", "r0_n1"), "gate_" + FURTHER.replace(" ", "_")  # its gate, and the name of our report on it
 R0N_SETS = {**{root: os.path.join(R0N, part) for root, part in ((vs.FULL, "full"), (vs.NEW64, "newer"), (vs.D1, "shift"), (vs.SUB64, "rel"))},
             vs.EVAL: os.path.join(vs.SH, "submissions", "arm_r0_n1")}  # where its videos of the clips of a folder are
-RIVALS = {"R0n": (R0N, f"{NAME}_{FIRST}"), **{n: (os.path.join(vs.SH, "c3_gates", n.lower()), f"c3_gates_{n.lower()}") for n in ("R1", "R1n", "R1s", "R1a")}}
+RIVALS = {"R0n": (R0N, f"{NAME}_{FIRST}"), **{n: (os.path.join(vs.SH, "c3_gates", n.lower()), f"c3_gates_{n.lower()}") for n in ("R1", "R1n", "R1s", "R1a", "S1")}}
 # their gates, and our names of the scores; not all of them come to their gate
 JUDGE = os.path.join(ARM, "match", "judge.pt")  # says which of two arms is bent like the readings (STATUS 48 (퍼)), and its registered training
 JUDGED = {"steps": "6000", "batch": "40", "lr": "0.0003", "cut": "0.7", "most": "300", "seed": "0"}
@@ -633,24 +633,30 @@ def check_reference():
     return [f"{len(other)} reference videos are not submission 5's, e.g. {other[:3]}"] if other else []
 
 
-def off(q, camera, zero, known):
+def off(q, camera, zero, known, before=None):
     """Pixels of a 640 px wide picture between the arm's points seen by a camera and by the known one over the frames q (T, 6):
-    where they are, and how they go from the first frame on. Medians over the points that the known camera sees."""
+    where they are, and how they go from the first frame on. Medians over the points that the known camera sees.
+    before: the joints with which the known one was found, if they were worked out in another way"""
     import torch
     from wmgen.arm import body
 
     k = {n: torch.tensor(known[n], dtype=torch.float64) for n in ("camera", "zero")}
-    a, depth = body.project(k["camera"], body.marks(q + k["zero"]))
+    a, depth = body.project(k["camera"], body.marks((q if before is None else before) + k["zero"]))
     b, _ = body.project(camera, body.marks(q + zero))
     seen = (a[..., 0].abs() < 0.5) & (a[..., 1].abs() < 0.375) & (depth > 0.05)
     middle = lambda e, on: float(e.norm(dim=-1)[on].median()) * 640 if on.any() else float("nan")
     return middle(a - b, seen), middle((a[1:] - a[:1]) - (b[1:] - b[:1]), seen[1:] & seen[:1])
 
 
-def check_cameras(folder, root, made="raw"):
+def check_cameras(folder, root, made="raw", solid=None, joints=None, beside=None):
     """-> problems, clips without a camera: what a model with rough videos as an input has found in the pictures. No trusted camera may
-    stand below the desk, and each has to be the one that the finder has found in the same picture before."""
+    stand below the desk, and each has to be the one that the finder has found in the same picture before.
+    solid: sha256 of the model of the arm that was brought onto every arm with a camera (STATUS 62). joints: that of the network which says where
+    the joints are (STATUS 63), joints.pt in the folder `beside`. The finder starts from these joints; the cameras of before were found without it"""
+    from pathlib import Path
+
     import torch
+    from wmgen.arm import shown
     from wmgen.c3.pose import measured
 
     cameras = vs.read_json(folder, made, "cameras.json")
@@ -658,13 +664,20 @@ def check_cameras(folder, root, made="raw"):
     lost = sorted(i for i, c in cameras.items() if c["used"] < RULE["sure_points"])
     low = [i for i, c in cameras.items() if i not in lost and height(c["camera"]) < 0]
     bad = [f"{folder}: {len(low)} cameras look through the desk from below, e.g. {low[:3]}"] if low else []
-    known = [i for i in cameras if i in before]
+    if other := [i for i, c in cameras.items() if c.get("joints") != joints or i not in lost and c.get("shapes", {}).get("model") != solid]:
+        bad.append(f"{folder}: {len(other)} pictures were looked at with other joints than {joints} or another model of the arm than {solid}, e.g. {other[:3]}")
+    known, now = [i for i in cameras if i in before], measured
+    if joints:
+        now = shown.load(Path(beside, "joints.pt"))
+        bad += [] if sha256(os.path.join(beside, "joints.pt")) == joints else [f"joints.pt in {beside} is not {joints}"]
     flips, far = [i for i in known if (before[i]["used"] < RULE["sure_points"]) != (i in lost)], []
     for i in [i for i in known if i not in lost and i not in flips]:
-        c, z = (torch.tensor(cameras[i][k], dtype=torch.float64) for k in ("camera", "zero"))
-        if off(measured(torch.from_numpy(commands(root, i)[0]))[:1], c, z, before[i])[0] > 5:
+        (c, z), told = (torch.tensor(cameras[i][k], dtype=torch.float64) for k in ("camera", "zero")), torch.from_numpy(commands(root, i)[0])
+        if off(now(told)[:1], c, z, before[i], measured(told)[:1])[0] > 5:
             far.append(i)
-    if len(flips + far) > 0.05 * len(known):  # two runs on the GPU differ by more than 5 of 640 pixels in 1 of 51 windows
+    # Two runs on the GPU differ by more than 5 of 640 pixels in 1 of 51 windows, the finder that starts from the network's joints from the usual
+    # one in 2 of 63. Had it started from the wrong joints, it would be more than half of them (docs/VERIFY_C3_GATE.md 15)
+    if len(flips + far) > (0.1 if joints else 0.05) * len(known):
         bad.append(f"{folder}: {len(flips)} pictures have a camera in one run alone and {len(far)} another one than before, e.g. {(flips + far)[:3]}")
     return bad, lost
 

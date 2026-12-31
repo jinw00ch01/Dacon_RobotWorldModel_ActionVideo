@@ -21,6 +21,8 @@ actions as numbers too, and its windows are compared with those of submission 5 
 --ask: in the same videos the model itself was asked which of two arms moves, and the other one was held still (STATUS 56, verify_which.py).
 --again <level>: each of these videos was drawn like those that chose the guidance, into first/ beside raw/, and then once more from this
 noise level on, larger and without guidance (STATUS 60).
+--solid <file>: this model of the arm draws the rough videos for weights that have learned with capsules (STATUS 62). Weights that have learned with
+such a model have it beside them, and with --trained its sha256 (STATUS 63).
 Writes C:/Dacon/WM_Shared/verify_scores/<gate folder, "/" as "_">.json after each part; exits non-zero on any problem.
 """
 import argparse, filecmp, glob, hashlib, json, os, shlex, subprocess, sys, time
@@ -338,9 +340,10 @@ def check_settings(folder, model, want, root=None, trained=None, made="raw", wit
     if (trained or {}).get("rough"):  # its generator finds the cameras itself
         from tools.verify.verify_rough import check_cameras, numbers_left_out
 
-        bad, lost = check_cameras(folder, root, made)
+        own = {"solid_sha256": trained.get("solid"), "joints_sha256": trained.get("joints")}  # the generator takes these files from the model's folder
+        bad, lost = check_cameras(folder, root, made, want.get("solid_sha256", own["solid_sha256"]), own["joints_sha256"], os.path.dirname(model))
         last = sorted(os.listdir(os.path.join(root, "actions")))[-g["n"]:]  # a run that was taken up again counts its own clips, cameras.json holds all
-        want = {**UNUSED, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None, "asked": None, **want,
+        want = {**UNUSED, **own, "rough_only": numbers_left_out(model, g["adapter_clips"]), "judge": None, "asked": None, **want,
                 "without_camera": [i for i in lost if i + ".npy" in last]}
     bad += [f"{folder}: {k} is {g.get(k)}, expected {v}" for k, v in want.items() if g.get(k) != v]
     if not same_file(g["adapter"], model):
@@ -397,6 +400,8 @@ def check_run(gate, model, want, again=None):
         flags += f" --reader {want['reader']} --reader-weight {want['reader_weight']}"
     if want.get("asked"):
         flags += " --judge j1 --ask-model"
+    if want.get("solid"):
+        flags += f" --solid {want['solid']}"
     if again:
         flags += f" --again {again}"
     bad = [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in (("generator", "wmgen.c3.gen"), ("true_angles", True)) if run.get(k) != v]
@@ -469,6 +474,7 @@ def main():
     ap.add_argument("--steer", nargs=2, metavar=("READER", "WEIGHT"), help="with --sweep: a motion reader pushes the sampler, but not in the sweep")
     ap.add_argument("--ask", action="store_true", help="with --sweep: the model was asked which of two arms moves, but not in the sweep")
     ap.add_argument("--again", type=float, metavar="LEVEL", help="drawn once more, larger, from this noise level on, but not in a sweep")
+    ap.add_argument("--solid", metavar="FILE", help="this model of the arm draws the rough videos instead of capsules, but not in a sweep")
     ap.add_argument("--beat-outside", action="store_true", help="with --beat and --sweep: T has to be lower on the 128 windows outside of SUB64 too")
     ap.add_argument("--beat-ruined", action="store_true", help=f"with --beat: at most {BEAT['ruined']} more windows may be ruined than saved")
     args = ap.parse_args()
@@ -485,7 +491,11 @@ def main():
         if args.beat_outside:
             before = on_sub64(rival + "_sweep", read_json(SCORES, rival + ".json")["guidance"]["guidance"])
     tag = named(args.gate)
-    want, steer = {**SETTINGS, **settings(args.expect)}, pushed(*args.steer) if args.steer else {}
+    want, steer, solid = {**SETTINGS, **settings(args.expect)}, pushed(*args.steer) if args.steer else {}, {}
+    if args.solid:
+        from tools.verify.verify_rough import sha256
+
+        solid = {"solid": os.path.normpath(args.solid), "solid_sha256": sha256(args.solid)}
     if args.adapter:
         model, sources = args.adapter, []
     else:
@@ -530,6 +540,7 @@ def main():
         if args.beat_outside:
             report["first"] = first_look(on_sub64(swept(args.sweep), want["guidance"]), before)
         save("guidance checked, scoring what the gate has made")
+    want.update(solid)
     verdict = os.path.join(args.gate, "verdict.json")
     score_ahead(args.gate, tag, parts, verdict)
     save("waiting for the gate")
