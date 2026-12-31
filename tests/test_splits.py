@@ -31,6 +31,18 @@ class HoldoutV1Test(unittest.TestCase):
         datasets = [f"{r['user']}/{r['dataset']}" for r in choice]
         self.assertEqual({d: datasets.count(d) for d in datasets}, {d: 8 for d in self.m["val_datasets"]})
 
+    def test_windows_for_the_choice_of_the_arm_are_new(self):
+        """No episode of the gate, and nothing that overlaps with a window of the earlier test of two arms (docs/STATUS.md 56)."""
+        gate, arm, which = (list(csv.DictReader(open(os.path.join(SPLITS, f"holdout_v1_{n}_windows.csv"), encoding="utf-8"))) for n in ("val", "arm", "which"))
+        episode = lambda r: (r["user"], r["dataset"], r["episode_index"])
+        self.assertFalse({episode(r) for r in gate} & {episode(r) for r in which})
+        seen = {}
+        for r in arm:
+            seen.setdefault(episode(r), []).append(int(r["start_frame"]))
+        self.assertFalse([r for r in which for s in seen.get(episode(r), []) if abs(s - int(r["start_frame"])) < 16])
+        datasets = [f"{r['user']}/{r['dataset']}" for r in which]
+        self.assertEqual({d: datasets.count(d) for d in datasets}, {d: 40 if d.startswith("bensprenger/") else 4 for d in self.m["val_datasets"]})
+
 
 if __name__ == "__main__":
     unittest.main()

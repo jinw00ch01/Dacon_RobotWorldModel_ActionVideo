@@ -132,8 +132,9 @@ def trusted(found: dict) -> bool:
 
 
 def arms(found: dict) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """Camera and zero points of every arm that is to move by this record."""
-    return [tuple(torch.tensor(r[k], dtype=torch.float64) for k in ("camera", "zero")) for r in (found, found.get("second")) if r]
+    """Camera and zero points of every arm that is to move by this record: of both, unless wmgen.c3.which has said which one ("moves")."""
+    two = {"first": found, "second": found.get("second")}
+    return [tuple(torch.tensor(r[k], dtype=torch.float64) for k in ("camera", "zero")) for n, r in two.items() if r and found.get("moves", "both") in (n, "both")]
 
 
 def turned(q: torch.Tensor, roll: float) -> torch.Tensor:
