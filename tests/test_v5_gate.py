@@ -231,6 +231,15 @@ class V5RunPipelineTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "belongs to"):
             self.calls(True, "--judged-only")
 
+    def test_another_second_drawing_after_the_first_of_an_earlier_run(self):
+        taken, twice = [], ("--guidance", "2", "--again", "0.85", "--again-adapter", "reader_v0.pt", "--judged-only", "--first-from", "r1n", "c3_r1n")
+        with mock.patch.object(v5_run, "take_first", lambda old, new, run_args, parts=("",): taken.append((old.name, new.name, list(parts)))):
+            seen = self.hand_over(*twice, action_input="pose:x:scaled:-90")
+            self.assertEqual(taken, [("r1n", "gate", ["full", "newer"]), ("c3_r1n", "sub", [""])])
+            self.assertEqual([(o["--again"], Path(o["--again-adapter"]).name) for module, o, _ in seen if module == "wmgen.c3.gen"], [("0.85", "reader_v0.pt")] * 3)
+            with self.assertRaisesRegex(SystemExit, "drawn twice"):
+                self.hand_over("--first-from", "r1n", "c3_r1n")
+
     def test_a_reader_reaches_every_set(self):
         """The CSV's name is made of the flags, and a path cannot be a part of it."""
         seen = self.hand_over("--reader", "reader_v0.pt", "--reader-weight", "3", "--guidance", "1", action_input="pose:x:scaled:-90")
@@ -279,6 +288,25 @@ class V5RunFolderTest(unittest.TestCase):
             (Path(tmp) / "raw" / "videos" / "sample_000.mp4").write_bytes(b"")
             with self.assertRaises(SystemExit):
                 v5_run.claim(Path(tmp), self.a)
+
+    def test_first_drawings_of_an_earlier_run(self):
+        """They are taken only if this run would make the same ones."""
+        run = {"soup": "a.pt", "generator": "wmgen.c3.gen", "gen_flags": "--guidance 2 --steps 30 --again 0.85"}
+        mine = {**run, "gen_flags": "--guidance 2 --steps 30 --again 0.85 --again-adapter f.pt", "judged_only": True}
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = Path(tmp) / "r1n", Path(tmp) / "r1f"
+            v5_run.claim(old, run)
+            v5_run.claim(new, mine)
+            for part in ("full", "newer", "rel"):
+                (old / part / "first" / "videos").mkdir(parents=True)
+                (old / part / "first" / "videos" / "a.mp4").write_text(part)
+            for _ in range(2):  # a second start finds them there
+                v5_run.take_first(old, new, mine, ["full", "newer"])
+            self.assertEqual(sorted(f.relative_to(new).as_posix() for f in new.rglob("*.mp4")), ["full/first/videos/a.mp4", "newer/first/videos/a.mp4"])
+            self.assertEqual((new / "newer" / "first" / "videos" / "a.mp4").read_text(), "newer")
+            for other in ({"soup": "b.pt"}, {"gen_flags": "--guidance 2 --steps 15 --again 0.85 --again-adapter f.pt"}):
+                with self.assertRaisesRegex(SystemExit, "in another way"):
+                    v5_run.take_first(old, new, {**mine, **other}, ["rel"])
 
 
 if __name__ == "__main__":

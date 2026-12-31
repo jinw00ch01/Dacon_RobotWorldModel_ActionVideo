@@ -14,6 +14,7 @@ The adapter says how its actions go in: one that gets the gripper's path is judg
 --reader with --reader-weight: a motion reader steers the sampler (wmgen.c3.gen), in the sweep, the gate and the eval build.
 --guidance: no sweep, because the same adapter had one that chose this value (docs/STATUS.md 53).
 --again: every video is drawn twice (wmgen.c3.gen, docs/STATUS.md 60). --again-adapter: the second time with these weights.
+--first-from GATE SUBMISSION: the first time was done already, by an earlier run with the same model and settings (wmgen.v5_run).
 --steps, --judged-only: a shorter gate, with fewer steps of the sampler and without the two sets that nothing depends on (wmgen.v5_gate).
 
 python -m wmgen.c3.stage --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0064000.pt --out C:/Dacon/WM_Shared/c3_gates/n1 \
@@ -103,6 +104,7 @@ def main() -> None:
     ap.add_argument("--guidance", type=int, default=None)
     ap.add_argument("--again", type=float, default=None, metavar="LEVEL")
     ap.add_argument("--again-adapter", type=Path, default=None)
+    ap.add_argument("--first-from", type=Path, nargs=2, metavar=("GATE", "SUBMISSION"), default=None)
     ap.add_argument("--steps", type=int, default=int(FLAGS[1]))
     ap.add_argument("--judged-only", action="store_true")
     args = ap.parse_args()
@@ -127,6 +129,8 @@ def main() -> None:
         if not rule:
             raise SystemExit("--judged-only: every set counts in the gate of a model that does not need true joint angles")
         rule.append("--judged-only")
+    if args.first_from:
+        rule += ["--first-from", *map(str, args.first_from)]
     g = args.guidance
     if g is None:
         folder = args.out.with_name(args.out.name + "_guidance")

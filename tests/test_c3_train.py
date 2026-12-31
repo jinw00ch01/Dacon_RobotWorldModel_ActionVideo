@@ -1,4 +1,5 @@
 """The Cosmos3 trainer and generator end to end on a tiny random model and two synthetic episodes (CPU)."""
+import argparse
 import contextlib
 import hashlib
 import io
@@ -456,6 +457,28 @@ class TrainAndGenerateTest(unittest.TestCase):
         torch.save({k: v + 1 for k, v in net.state_dict().items()}, out / "joints.pt")
         with mock.patch.object(sys, "argv", argv), self.assertRaisesRegex(SystemExit, "another file"):
             gen.main()
+
+    def test_other_weights_for_the_second_drawing(self):
+        """They take over the cameras of the first, unless they count the joints in another way."""
+        for name, known in (("capsules", {}), ("solid", {"solid": "a", "joints": "b"}), ("better", {"solid": "c", "joints": "b"})):
+            torch.save({"args": {"rough": True, **known}}, self.root / f"{name}.pt")
+        cameras, arm = self.root / "first" / "cameras.json", self.root / "arm.npz"
+
+        def then(first, second, **more):
+            made = mock.Mock(side_effect=lambda *a: (cameras.parent.mkdir(exist_ok=True), cameras.write_text("{}")))
+            args = {"adapter": self.root / f"{first}.pt", "again_adapter": second and self.root / f"{second}.pt", "again": 0.85, "again_size": [480, 640],
+                    "out": self.root / "raw" / "videos", "which_arm": None, "solid": None, **more}
+            with mock.patch.object(gen, "run", made), mock.patch.object(sys, "argv", ["gen", "--steps", "2", "--again", "0.85"]):
+                r = gen.drawn_once(argparse.Namespace(**args))
+            self.assertEqual(made.call_args.args, ("wmgen.c3.gen", "--steps", "2", "--out", str(self.root / "first" / "videos")))
+            self.assertEqual((r.size, r.guidance, r.rough, r.rough_level, r.finder), ([480, 640], 0.0, self.root / "first" / "videos", 0.85, None))
+            return r.adapter.stem, r.cameras, r.solid
+
+        self.assertEqual(then("capsules", None, solid=arm), ("capsules", cameras, arm))
+        self.assertEqual(then("capsules", "solid", solid=arm), ("solid", None, None))
+        self.assertEqual(then("solid", "better", which_arm=arm), ("better", cameras, None))
+        with self.assertRaisesRegex(SystemExit, "might move another arm"):
+            then("capsules", "solid", which_arm=arm)
 
     def test_numbers_of_a_rough_video(self):
         """Every token gets the numbers of its own place and time."""
