@@ -36,6 +36,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from wmgen import long_step
+from wmgen.arm import solid as sd
 from wmgen.arm.match import JUDGES
 from wmgen.c2_run import run
 from wmgen.c3 import choose as ch
@@ -163,18 +164,19 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
              samples: int = 1, notes: list | None = None, jump: float = 0.0, first_guidance: float | None = None,
              repaint: float = 0.0, chooser: ch.Chooser | None = None, keep=None, rough: np.ndarray | None = None,
              rough_level: float = 0.0, rough_hold: float = 0.0, scenes: dict[str, torch.Tensor] | None = None,
-             better=None, held: torch.Tensor | None = None, guided_above: float = 0.0) -> list[np.ndarray]:
+             better=None, held: torch.Tensor | None = None, guided_above: float = 0.0, solid=None) -> list[np.ndarray]:
     """One 16-frame uint8 video per image; frame 0 is the image itself. Of several samples the one stays whose motion the
     reader (or the chooser) finds closest to the commanded one; with `repaint` their mean is drawn again from that noise level
     instead. notes: receives the reader's error of every sample, one row per image. keep: called with the latents of all samples.
     rough (B, 17, height, width, 3): videos from which every sample starts at noise level `rough_level`, see sample. scenes: for a
-    model with rough videos as an input, see wmgen.c3.guide, like better. held: places that keep the given image, see wmgen.c3.hold."""
+    model with rough videos as an input, see wmgen.c3.guide, like better and solid. held: places that keep the given image, see
+    wmgen.c3.hold."""
     small = torch.from_numpy(np.stack([cl.resize_clip(im[None], height, width) for im in images]))
     first = vae.encode(small)
     want = None if want is None else want.to(vae.device)
     start, told = {}, {"guided_above": guided_above} if guided_above else {}
     if scenes is not None:
-        told["numbers"] = guide.numbers(scenes, vae.encode, vae.device, better)
+        told["numbers"] = guide.numbers(scenes, vae.encode, vae.device, better, solid=solid)
     if held is not None and held.any():
         told["still"] = (vae.encode(small.repeat(1, cl.CLIP, 1, 1, 1)), held.to(vae.device))
     if rough is not None:
@@ -285,6 +287,7 @@ def main() -> None:
     ap.add_argument("--finder", type=Path, default=None, help="network of wmgen.arm.learn for a model that takes rough videos as an input")
     ap.add_argument("--rough-only", action="store_true", help="such a model gets the actions as numbers only where the camera is not known")
     ap.add_argument("--cameras", type=Path, default=None, help="cameras.json of an earlier run or of wmgen.arm.look instead of --finder")
+    ap.add_argument("--solid", type=Path, default=None, help="model of the arm (wmgen.arm.solid_fit) that such rough videos show, not seven capsules")
     ap.add_argument("--judge", choices=JUDGES, default=None, help="network of wmgen.arm.match for pictures with two arms, beside --finder")
     ap.add_argument("--ask-model", action="store_true", help="where that network prefers the second arm, the model says which of the two moves (wmgen.c3.which)")
     ap.add_argument("--only-look", action="store_true", help="write cameras.json and make no videos")
@@ -326,6 +329,7 @@ def main() -> None:
                   *args.reader_range) if args.reader else None
     chooser = ch.Chooser(args.choose, model, ch.MotionError(args.idm, device) if args.idm else None) if args.choose else None
     std = torch.from_numpy(wdata.load_action_stats()[1]).float()
+    shape = None if args.solid is None else sd.load(args.solid, device)
     seer, better = None, guide.drawer(args.adapter.parent, device, trained["drawer"])[0] if trained.get("drawer") else None
     if trained.get("rough"):
         finder = args.finder or (args.adapter.parent / "finder.pt")
@@ -333,13 +337,13 @@ def main() -> None:
             raise SystemExit(f"this model takes rough videos as an input and needs --finder ({finder} does not exist) or --cameras")
         if args.cameras is not None and args.judge is not None:
             raise SystemExit("--judge is for looking, not for cameras that are known")
-        seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge))
+        seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge), shape)
         earlier = args.out.parent / "cameras.json"
         if earlier.exists():  # of a run that was stopped: what its finished videos were made with
             found = json.loads(earlier.read_text(encoding="utf-8"))
             seer.found.update({n: r for n, r in found.items() if (args.out / f"{n}.mp4").exists()})
-    elif args.rough_only or args.judge is not None or args.ask_model or args.only_look:
-        raise SystemExit("--rough-only, --judge, --ask-model and --only-look are for a model that takes rough videos as an input")
+    elif args.rough_only or args.judge is not None or args.ask_model or args.only_look or args.solid is not None:
+        raise SystemExit("--rough-only, --judge, --ask-model, --only-look and --solid are for a model that takes rough videos as an input")
     if args.ask_model and args.judge is None:
         raise SystemExit("--ask-model needs --judge")
     ask = lambda arms: which.evidence(model, vae.encode, arms, feats[-1], device)
@@ -385,7 +389,7 @@ def main() -> None:
             steer, torch.stack(want), args.samples, notes, args.jump, args.first_guidance, args.repaint, chooser,
             keep if args.keep_all is not None else None,
             rough_videos(args.rough, chunk, height, width) if args.rough else None, args.rough_level, args.rough_hold,
-            guide.together(scenes) if scenes else None, better, torch.stack(held) if held else None, args.guided_above)
+            guide.together(scenes) if scenes else None, better, torch.stack(held) if held else None, args.guided_above, shape)
         for p, frames in zip(chunk, videos):
             write_mp4(frames, args.out / f"{p.stem}.mp4")
         if notes:
@@ -408,6 +412,7 @@ def main() -> None:
              **({"asked": {"levels": which.LEVELS, "seeds": which.SEEDS, "lines": [which.FIRST, which.SECOND],
                            "hold": {"wider": holding.WIDER, "share": holding.SHARE, "near": holding.NEAR, "same": holding.SAME}},
                  "moves": {w: sorted(n for n, r in seer.found.items() if r.get("moves") == w) for w in ("first", "second", "both")}} if args.ask_model else {}),
+             **({"solid": str(args.solid), "solid_sha256": hashlib.sha256(args.solid.read_bytes()).hexdigest()} if args.solid else {}),
              **({"drawer": str(args.adapter.parent / "paint.pt"), "drawer_sha256": trained["drawer"]} if better is not None else {}),
              **({"turned": counted["backwards"], "mirrored_at": MIRRORED_AT, "pose_hidden": hidden} if action_input.robot else {}),
              "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,
