@@ -185,13 +185,13 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual([round(va.rate(*x), 4) for x in ((1, 8), (25, 200), (50, 400), (1000, 8000), (2000, 16000))], [0.02, 0.4944, 0.9775, 0.55, 0.1])
 
     def test_the_options_for_the_gate(self):
-        for again in ((), ("--again", "0.85")):
+        for again, more in (((), {}), (("--again", "0.85"), {}), (("--again", "0.85", "--steps", "15"), {"steps": 15})):
             with mock.patch.object(vs, "main", lambda: sys.argv), mock.patch.object(sys, "argv", ["verify_r1a.py", "gate", *again]):
                 argv = va.main()
             at = argv.index
             self.assertEqual(vs.settings(argv[at("--trained") + 1 :]), {**va.REGISTERED, "step": 2000, "seen": 16000})
-            self.assertEqual(vs.settings(argv[at("--expect") + 1 : at("--trained")]), {"guidance": 2, "size": [256, 320], "shift": 5.0, "rough_only": False, "adapter_clips": 16000})
-            self.assertEqual(argv[at("--net-blowups") : at("--expect")], ["--net-blowups", "--beat", "R1n", "--beat-ruined", *again])
+            self.assertEqual(vs.settings(argv[at("--expect") + 1 : at("--trained")]), {"guidance": 2, "size": [256, 320], "shift": 5.0, "rough_only": False, "adapter_clips": 16000, **more})
+            self.assertEqual(argv[at("--net-blowups") : at("--expect")], ["--net-blowups", "--beat", "R1n", "--beat-ruined", "--judged-only", *again[:2]])
             self.assertEqual([Path(argv[at(o) + 1]).name for o in ("--gate", "--submission", "--adapter")], ["r1a", "c3_r1a", "adapter_0016000.pt"])
             with mock.patch.object(vs, "main", lambda: sys.argv), mock.patch.object(sys, "argv", ["verify_r1a.py", "gate", *again, "--candidate", "S1"]):
                 s1 = va.main()
