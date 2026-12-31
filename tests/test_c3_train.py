@@ -317,6 +317,32 @@ class TrainAndGenerateTest(unittest.TestCase):
         a, b = (torch.load(d / "resume.pt", weights_only=False) for d in (here, self.root / "second"))
         self.assertEqual((a["step"], b["step"], b["fresh_at"]), (6, 8, 6))
 
+    def test_a_motion_loss_moves_with_its_reader(self):
+        first, more = self.root / "first", ("--snapshot", str(self.root / "snap"), "--train-root", str(self.root / "data"), "--workers", "0",
+                                            "--val-every", "0", "--device", "cpu", "--batch", "4", "--accum", "1")
+        self.train(first, 8, "--milestone", "0")
+        net, path = reader.Reader(48, width=16, dim=64, blocks=1, layers=1, grid=(1, 2)), self.root / "reader.pt"
+        torch.save({"ema": net.state_dict(), "config": net.config}, path)
+        with self.assertRaisesRegex(SystemExit, "belong together"):
+            carry_on.put(first, self.root / "drive", motion_loss=0.1)
+        carry_on.put(first, self.root / "drive", reader=path, motion_loss=0.1)
+
+        def go(shared: Path, out: Path, samples: int) -> list[dict]:
+            with mock.patch.object(sys, "argv", ["train", *carry_on.go(shared, out, ["--samples", str(samples), *more])]):
+                train.main()
+            return [json.loads(line) for line in (out / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+        there = self.root / "there"
+        with mock.patch.object(train, "MotionJudge", wraps=train.MotionJudge) as judge:
+            go(self.root / "drive", there, 16)
+        self.assertEqual(judge.call_args.args[0], self.root / "drive" / "motion_reader.pt")
+        self.assertEqual(torch.load(there / "resume.pt", weights_only=False)["args"]["motion_loss"], 0.1)
+        carry_on.put(there, self.root / "next")  # takes the reader along by itself
+        self.assertEqual((self.root / "next" / "motion_reader.pt").read_bytes(), path.read_bytes())
+        self.assertEqual(go(self.root / "next", self.root / "later", 24)[-1]["clip"], 24)
+        (self.root / "next" / "motion_reader.pt").unlink()
+        with self.assertRaisesRegex(SystemExit, "has not arrived"):
+            carry_on.go(self.root / "next", self.root / "later", [])
+
     def test_a_session_ends_with_falling_learning_rates(self):
         """The end is fixed once, when the time left is that of the final clips."""
         end = lambda seconds, seen=1_000, last=400_000, paces=(0.5,) * 5: train.session_end(seen, last, seconds, list(paces), 16_000, 8)
@@ -414,6 +440,11 @@ class TrainAndGenerateTest(unittest.TestCase):
         state("resume_a", 200_000, 3)
         with self.assertRaisesRegex(AssertionError, "할 일이 없습니다"):
             look()
+        (self.root / "config.json").write_text('{"motion_loss": 0.1}', encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "motion_reader.pt 가 없습니다"):
+            look()
+        (self.root / "motion_reader.pt").touch()
+        self.assertEqual(look(TARGET_CLIPS=270_000, ONE_SESSION=False)["SEEN"], 200_000)
 
     def test_recipe_flags(self):
         saved = vars(train.parser().parse_args(["--out", "x", *n1.ARMS["a"], *n1.DECIDED["input"], "--size", "480", "640", "--motion-loss", "0.5"]))
