@@ -95,7 +95,31 @@ eval 216클립 가운데 **52클립(24%)** 은 어긋난 관절을 상대값으�
 - **두 계산이 갈리면 내지 않는다.** 리드의 계산과 우리 계산은 평균에서 0.001 까지 다르다. 선 가까이에서 하나만 넘으면 넘지 못한 것으로 본다. 제출은 등록한 판정과 독립 검증을 모두 넘은 CSV 만 하기 때문이다.
 - **학습이 이어졌다는 증거.** 시작 전에 `runs/r3` 의 `resume.pt`, `plan.npz`, `finder.pt`, `log.jsonl`, `text_*.pt` 가 `runs/r1` 의 것과 한 바이트도 다르지 않음을 보았다 (12-31 08:14 KST). 마지막 가중치에는 걸음 수가 14,000 (R1 의 6,000 + 8,000) 으로 적혀 있어야 한다. 처음부터 배웠다면 8,000 이다.
 - **배우는 클립.** 순서표 64,000 ~ 128,000번은 앞에서 배운 창과 하나도 겹치지 않는다. 에피소드는 9,643개이고 그 가운데 3% 만 처음 나온다. 데이터셋 116개는 모두 학습 쪽이고, 클립의 99.4% 에 카메라가 있다. 읽개를 재는 64창의 로봇과 업로더는 학습에 하나도 없다.
+- **숫자를 줄지는 R1n 을 따른다 (STATUS 53).** R1n 이 R1 과의 조건까지 넘으면 R3 도 거친 영상과 함께 명령을 숫자로 받는다. 그때는 `gate` 에 `--numbers` 를 붙인다. 넘지 못하면 붙이지 않고, 숫자를 줄지는 R1 때처럼 마지막 검증의 `rough` 와 `act` 가 정한다.
 - 움직임 손실 없이 배우게 되면 `start` 와 `gate` 에 `--no-motion` 을 붙이고, 폴더 이름이 다르면 `--run`, `--gate`, `--submission` 으로 준다.
   ```
   & $py -m wm_ops job start --kind cpu --timeout 864000 --name verify-c3-r3 -- $py tools/verify/verify_r3.py gate
   ```
+
+## 11. R1n (R1 의 가중치에 명령을 숫자로도 준 후보): 따로 확인하는 것 (2026-12-31, R1n 의 영상이 하나도 없을 때)
+
+등록한 글은 STATUS 53 이다. 새로 배운 것은 없다. 가중치는 제출한 R1 의 `adapter_0064000.pt` 그대로이고, 다른 것은 카메라를 찾은 창에도 명령을 숫자로 주는 것 하나다 (`--rough-only` 없음). R1 을 판정한 커밋 `7674570` 과 R1n 을 만드는 `aa49fc8` 사이에 `wmgen`, `wmscore`, `configs` 의 차이는 없다. R1 과 같은 확인에 아래를 더한다.
+
+```
+& $py -m wm_ops job start --kind cpu --timeout 86400 --name verify-c3-r1n -- $py tools/verify/verify_stage.py --gate C:/Dacon/WM_Shared/c3_gates/r1n --submission C:/Dacon/WM_Shared/submissions/c3_r1n --adapter C:/Dacon/WM_Shared/c3/runs/r1/adapter_0064000.pt --sweep C:/Dacon/WM_Shared/c3_gates/r1n_guidance --net-blowups --beat R1 --beat-outside --expect "size=[256, 320]" shift=5.0 adapter_clips=64000 rough_only=false --trained fix_mirrored=true fix_wrist=true skip_frozen=true seed=0 rough=true rough_dropout=0.1 rough_only=0.5 rough_lr=0.0001 rough_start=0.1 step=6000 seen=64000
+```
+
+- **`--expect rough_only=false`.** 도구가 아는 규칙(STATUS 48 (바))대로면 이 가중치에는 숫자를 주지 않는다. 등록한 값이 그 규칙을 대신하고, 모든 묶음과 평가 영상이 숫자를 받았는지 `gen_stats.json` 으로 본다.
+- **첫 조건 (sub64).** guidance 를 고른 영상의 T 가 두 IDM 의 평균으로 R1 의 제출 설정보다 0.005 넘게 낮아야 판정을 이어 간다. 이것은 GPU 시간을 아끼는 갈림길이라 모델 스레드가 자기 계산으로 정한다. 우리 값은 보고서의 `first` 에 적는다. 우리 채점으로 R1 의 제출 설정은 0.2228 이다.
+- **R1 과의 조건.** 192창에서 평균 T 가 0.005 넘게 낮고 (우리 채점으로 0.2093 아래), 명령의 몫이 0.95배 이상이고 (0.592 이상), sub64 밖의 128창에서도 R1 (0.2100) 보다 낮아야 한다. `beats.PASS` 가 셋을 함께 본다. 두 계산이 갈리면 넘지 못한 것으로 본다.
+- **평가 클립은 216개가 모두 바뀐다.** R1 은 216개 모두에서 카메라를 찾았으므로, 숫자를 받지 않던 클립이 216개다. 그래서 보드는 `--changed 216` 으로 읽는다. 바뀐 수는 보고서의 `eval.changed` 에서 다시 확인한다.
+- **근거로 든 값은 우리 계산에서도 같다.** R1 의 48,000번 가중치에 숫자를 준 64개를 우리 채점기로 재면 T 는 0.1633 / 0.2725 (idm_v2 / idm_v1) 다. R1 의 마지막 가중치에 숫자를 뺀 것과 견주면 guidance 0 에서 T 가 0.0076 (표준오차 0.0045), 두 IDM 평균의 행동 오차가 0.024 (0.009) 낮고 64창 가운데 46창이 낫다. 제출 설정과는 T 가 0.0050 (0.0041) 낮아 첫 조건의 선에 걸친다. 행동의 이득은 거의 idm_v2 에서만 보인다 (제출 설정과 견주어 idm_v2 -0.031, idm_v1 +0.002).
+
+**조향 시험과 R1s.** R1n 이 첫 조건을 넘으면, 고른 읽개가 영상을 명령 쪽으로 미는 것을 sub64 에서 시험한다 (세기 1 과 3). 넘으면 후보는 R1n 이 아니라 R1s 다.
+
+- `verify_steer.py` 가 그 시험을 다시 잰다. 두 묶음의 생성 설정이 고른 guidance 의 R1n 과 같고 읽개만 더해졌는지, 읽개가 `verify_r3.py reader` 가 고른 그 파일인지 본 뒤, 우리 채점으로 STATUS 46 (라)의 조건을 묻는다. 답은 `weight` 다 (없으면 null).
+  ```
+  & $py tools/verify/verify_steer.py --gate C:/Dacon/WM_Shared/c3_gates/r1n --made 1=<세기 1 의 폴더> 3=<세기 3 의 폴더>
+  ```
+- R1s 의 판정은 위의 명령에서 `--gate` 와 `--submission` 을 `c3_gates/r1s`, `submissions/c3_r1s` 로 바꾸고 `--steer <읽개> <세기>` 를 더한다. `--sweep` 은 R1n 의 `c3_gates/r1n_guidance` 그대로다. guidance 는 읽개 없이 고른 것이라, 그 묶음에는 읽개가 없어야 하고 판정의 네 묶음과 평가 영상에는 등록한 읽개와 세기가 적혀 있어야 한다.
+- 거친 영상을 받는 모델의 영상에 등록하지 않은 방법(`reader`, `choose`, `repaint`, `jump`, `rough`)이 적혀 있으면 언제나 문제로 본다.

@@ -66,6 +66,9 @@ class SettingsTest(Folder):
         self.assertEqual(Path(argv[argv.index("--adapter") + 1]).name, "adapter_0128000.pt")
         without = self.gate("--no-motion")[1]
         self.assertEqual({k: v for k, v in without.items() if trained[k] != v}, {"motion_loss": 0.0, "motion_reader": None})
+        said = lambda argv: vs.settings(argv[argv.index("--expect") + 1 : argv.index("--trained")])
+        self.assertEqual(said(argv), {"size": [256, 320], "shift": 5.0, "adapter_clips": 128000})
+        self.assertEqual(said(self.gate("--numbers")[0]), {**said(argv), "rough_only": False})
 
 
 class StartTest(Folder):

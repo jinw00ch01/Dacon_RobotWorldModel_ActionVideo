@@ -265,12 +265,14 @@ class WholeCheckTest(unittest.TestCase):
 
     STEPS = ("g0", "g1", "g2", "g3", "choice", "full", "shift", "rel", "newer", "verdict")  # as the gate writes them
 
-    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True, beat=(), against=(-0.02, 1.0)):
+    def check(self, flags=FLAGS, finder="accepted", numbers=True, passed=True, beat=(), against=(-0.02, 1.0), outside=-0.01, first=-0.01, expect=(), swept="new"):
         """-> exit code, report, what was scored, the guidances and ways of reading that the sets were compared with.
-        beat: the option of this name. against: T minus that of R1, and how many times its share of the commanded motion"""
+        beat: the options of this name. against: T minus that of R1, and how many times its share of the commanded motion; outside: the first of
+        them on the 128 windows that are not in SUB64; first: on those of SUB64, with the guidance that was chosen for each of the two.
+        swept: the candidate that the guidance was chosen for"""
         with tempfile.TemporaryDirectory() as tmp:
             root, asked, compared, steps = Path(tmp), [], [], iter(self.STEPS)
-            gate, sweep, run, sub = (root / n for n in ("c3_gates/r1", "c3_gates/r1_guidance", "runs/r1", "sub"))
+            gate, sweep, run, sub = (root / n for n in ("c3_gates/new", f"c3_gates/{swept}_guidance", "runs/r1", "sub"))
             for folder in (gate, sweep, run, sub):
                 folder.mkdir(parents=True)
             (run / "finder.pt").write_text(finder)
@@ -281,6 +283,10 @@ class WholeCheckTest(unittest.TestCase):
                 for i in range(3):
                     (folder / f"{i}.mp4").write_text(text if i else "the same")
             write = lambda folder, name, x: (folder.mkdir(parents=True, exist_ok=True), (folder / name).write_text(json.dumps(x)))
+            write(root, "c3_gates_r1.json", {"guidance": {"guidance": 1}})
+            sheet = lambda name, t: scores(64).assign(dino=0.0, r3d=0.0, action=t / 0.4).to_csv(root / f"{name}_cpu.csv", index=False)
+            for m in vs.IDMS:
+                sheet(f"c3_gates_r1_sweep_g1_{m}", self.T["g2"] - first)
             write(gate, "run_args.json", {"soup": str(run / "a.pt"), "gen_flags": flags, "generator": "wmgen.c3.gen", "true_angles": True})
             same = {m: {"dT": 0.0} for m in vs.IDMS}
 
@@ -303,14 +309,16 @@ class WholeCheckTest(unittest.TestCase):
                     x = np.zeros((16, 6))
                     x[1:] = self.MOVED[a] * 16 / 15
                     np.savez(root / f"{prefix}_{a}_idm_v2_cpu.pred.npz", a=x)
+                    if a in self.T:
+                        [sheet(f"{prefix}_{a}_{m}", self.T[a]) for m in vs.IDMS]
                 n = 192 if holdout == vs.FULL else 64
                 return {(a, m): scores(n).set_index("sample_id").drop(columns="user").assign(T=self.T.get(a, 0), visual=0.1) for a in arms for m in vs.IDMS}
 
             base = {p: {m: scores(n).set_index("sample_id").drop(columns="user").assign(T=0.2, visual=0.1) for m in vs.IDMS} for p, n in (("full", 192), ("shift", 64), ("rel", 64))}
-            settings = lambda folder, model, want, *_: compared.append((want["guidance"], want["abs_mode"], want["adapter_clips"])) or []
-            beside = lambda found, name: {"name": name, "R1": {"192": {"n": 192, "T": {"mean": against[0]}, "followed": against[1]}}}
+            settings = lambda folder, model, want, *_: compared.append((want["guidance"], want["abs_mode"], want["adapter_clips"], *(want.get(k.split("=")[0]) for k in expect), *([want.get("reader_weight")] if "--steer" in beat else []))) or []
+            beside = lambda found, name: {"name": name, "R1": {"192": {"n": 192, "T": {"mean": against[0]}, "followed": against[1]}, "128": {"n": 128, "T": {"mean": outside}}}}
             command = ["verify_stage.py", "--gate", str(gate), "--submission", str(sub), "--adapter", str(run / "a.pt"), "--sweep", str(sweep), "--net-blowups", *beat,
-                       "--expect", "size=[256, 320]", "shift=5.0", "adapter_clips=64000", "--trained", *(f"{k}={json.dumps(v)}" for k, v in self.TRAINED.items())]
+                       "--expect", "size=[256, 320]", "shift=5.0", "adapter_clips=64000", *expect, "--trained", *(f"{k}={json.dumps(v)}" for k, v in self.TRAINED.items())]
             trained = {**self.TRAINED, "action_input": "pose:bridge_orig_lerobot:scaled:-90"}
             with mock.patch.multiple(vs, SH=tmp, SCORES=tmp, BEST=str(root / "best"), score=score, baselines=lambda: base, trained_with=lambda _: trained, check_settings=settings,
                                      check_eval=lambda sub, anchor, how_made: (how_made(sub), {"anchor": anchor})), \
@@ -318,24 +326,24 @@ class WholeCheckTest(unittest.TestCase):
                     mock.patch.object(vs.time, "sleep", lambda s: works(s) if s == 60 else None), mock.patch.object(vs.sys, "argv", command), \
                     mock.patch("builtins.print"):
                 code = vs.main()
-            return code, vs.read_json(root / "c3_gates_r1.json"), asked, compared
+            return code, vs.read_json(root / "c3_gates_new.json"), asked, compared
 
     def test_a_candidate_that_passes(self):
         code, report, asked, compared = self.check()
         self.assertEqual((code, report["state"], report["problems"]), (0, "done", []))
-        ahead = [("c3_gates_r1_sweep", ["g0", "true"]), *(("c3_gates_r1_sweep", [f"g{g}"]) for g in (1, 2, 3)),
-                 ("c3_gates_r1_full", ["raw", "t20"]), *((f"c3_gates_r1_{p}", ["raw"]) for p in ("shift", "rel", "newer"))]  # the scores of `full` say raw
-        self.assertEqual(asked[:8], ahead)  # each as soon as it was there
-        both = lambda calls: {(prefix, a) for prefix, arms in calls for a in arms}
-        self.assertEqual(both(asked[8:]), both(ahead))  # and the check itself asks for nothing else
+        sweep = [("c3_gates_new_sweep", ["g0", "true"]), *(("c3_gates_new_sweep", [f"g{g}"]) for g in (1, 2, 3))]
+        parts = [("c3_gates_new_full", ["raw", "t20"]), *((f"c3_gates_new_{p}", ["raw"]) for p in ("shift", "rel", "newer"))]  # the scores of `full` say raw
+        together = [("c3_gates_new_sweep", ["g0", "g1", "g2", "g3", "true"])]
+        self.assertEqual(asked, sweep + together + parts + parts)  # each as soon as it was there, and the check itself asks for nothing else
         self.assertEqual(compared, [*((g, "auto", 64000) for g in range(4)), *((2, mode, 64000) for mode in ("auto", "keep", "rel", "auto", "auto"))])
-        self.assertEqual((report["guidance"]["guidance"], report["eval"], report["beside"]["name"]), (2, {"anchor": "none", "changed": 2}, "c3_gates_r1_full_raw"))
-        self.assertNotIn("beats", report)
+        self.assertEqual((report["guidance"]["guidance"], report["eval"], report["beside"]["name"]), (2, {"anchor": "none", "changed": 2}, "c3_gates_new_full_raw"))
+        self.assertFalse({"beats", "first"} & set(report))
 
     def test_a_gate_that_is_over_before_all_is_scored(self):
-        with mock.patch.object(vs, "score_ahead", lambda *_: [vs.time.sleep(60) for _ in self.STEPS]):  # as if the check began now
+        steps = iter(self.STEPS)
+        with mock.patch.object(vs, "score_ahead", lambda *_: [vs.time.sleep(60) for _ in steps]):  # as if the check began now
             code, report, asked, _ = self.check()
-        self.assertEqual((code, report["problems"], asked[0]), (0, [], ("c3_gates_r1_sweep", ["g0", "g1", "g2", "g3", "true"])))
+        self.assertEqual((code, report["problems"], asked[0]), (0, [], ("c3_gates_new_sweep", ["g0", "g1", "g2", "g3", "true"])))
 
     def test_a_gate_that_fails(self):
         with mock.patch.dict(self.T, {"raw": 0.21, "t20": 0.21}):
@@ -352,6 +360,37 @@ class WholeCheckTest(unittest.TestCase):
         self.assertFalse(vs.beats({"n": 128, "T": {"mean": -0.1}, "followed": 1.0}))  # all windows have to be there
         with self.assertRaises(KeyError):
             self.check(beat=("--beat", "r1"))
+
+    def test_a_candidate_that_was_thought_of_on_sub64(self):
+        """STATUS 53: the same rule, and T has to be lower outside of SUB64 too. The look at SUB64 is written down; the lead decides on it by his own."""
+        both = ("--beat", "R1", "--beat-outside")
+        for against, outside, better in ((-0.02, -0.0001, True), (-0.02, 0.0001, False), (-0.004, -0.02, False)):
+            code, report, *_ = self.check(beat=both, against=(against, 1.0), outside=outside)
+            self.assertEqual((code, report["problems"], report["beats"]["PASS"], report["beats"]["T_outside"], "eval" in report), (0, [], better, outside, better))
+        self.assertTrue(self.check(beat=both[:2], outside=0.0001)[1]["beats"]["PASS"])  # it does not count for another candidate
+        full = {"n": 192, "T": {"mean": -0.1}, "followed": 1.0}
+        self.assertFalse(vs.beats(full, {"n": 127, "T": {"mean": -0.1}}))
+        for first, good in ((-0.0051, True), (-0.0049, False)):
+            report = self.check(beat=both, first=first)[1]
+            self.assertEqual((report["first"]["n"], report["first"]["PASS"], report["beats"]["PASS"]), (64, good, True))
+            self.assertAlmostEqual(report["first"]["T"], first, places=6)
+
+    def test_a_steered_candidate(self):
+        """STATUS 53: the guidance was chosen without the reader, for R1n, and all other videos are made with it."""
+        steer, flags = ("--steer", "C:/readers/reader_v2.pt", "3"), self.FLAGS + " --reader C:/readers/reader_v2.pt --reader-weight 3"
+        code, report, asked, compared = self.check(beat=steer, flags=flags, swept="old")
+        self.assertEqual((code, report["problems"], report["state"]), (0, [], "done"))
+        self.assertEqual([x[3] for x in compared], [None] * 4 + [3.0] * 5)
+        self.assertEqual({p for p, _ in asked}, {"c3_gates_old_sweep", *(f"c3_gates_new_{p}" for p in ("full", "shift", "rel", "newer"))})
+        for other in (self.FLAGS, flags.replace("v2", "v1"), flags[:-1] + "1", flags + " --reader-limit 1"):
+            self.assertEqual(len(self.check(beat=steer, flags=other)[1]["problems"]), 1, other)
+        self.assertEqual(len(self.check(flags=flags)[1]["problems"]), 1)  # nobody has registered a reader
+
+    def test_a_setting_that_the_text_says(self):
+        """R1n gets the commands as numbers, though the rule of R1 leaves them out: what the text says is given to every comparison."""
+        compared = self.check(expect=("rough_only=false",), flags=self.FLAGS)[3]
+        self.assertEqual({x[3] for x in compared}, {False})
+        self.assertEqual(len(compared), 9)
 
     def test_a_generator_that_ran_in_another_way(self):
         for change, n in (({"flags": self.FLAGS + " --finder other.pt"}, 1), ({"flags": self.FLAGS.replace("2", "3")}, 1), ({"finder": "another"}, 1),
