@@ -121,10 +121,11 @@ def resize_clip(frames: np.ndarray, height: int, width: int) -> np.ndarray:
 
 class PlannedClips(Dataset):
     """Item i of the plan: uint8 frames (17, H, W, 3), raw actions (16, 6), i, and with `scenes` (wmgen.c3.guide.Scenes) the clip's
-    scene. The frames of `without_video` clips, whose latents exist already, come back empty."""
+    scene. The frames of `without_video` clips, whose latents exist already, come back empty. vary: wmgen.c3.vary.Vary, which gives
+    some of the clips other colours and another view."""
 
-    def __init__(self, plan: dict, train_root: Path, height: int, width: int, scenes=None):
-        self.plan, self.root, self.height, self.width, self.scenes = plan, Path(train_root).resolve(), height, width, scenes
+    def __init__(self, plan: dict, train_root: Path, height: int, width: int, scenes=None, vary=None):
+        self.plan, self.root, self.height, self.width, self.scenes, self.vary = plan, Path(train_root).resolve(), height, width, scenes, vary
         self.without_video: set[int] = set()
 
     def __len__(self) -> int:
@@ -138,10 +139,13 @@ class PlannedClips(Dataset):
         if done and self.scenes is None:
             return torch.empty(0, dtype=torch.uint8), actions, i
         frames = wdata.decode_frames(self.root / str(self.plan["video"][e]), range(s, s + (1 if done else CLIP)))
+        change = self.vary(i) if self.vary is not None else None
+        if change is not None:
+            frames = change.frames(frames)
         small = torch.empty(0, dtype=torch.uint8) if done else torch.from_numpy(resize_clip(frames, self.height, self.width))
         if self.scenes is None:
             return small, actions, i
-        return small, actions, i, self.scenes(i, frames[0], actions)
+        return small, actions, i, self.scenes(i, frames[0], actions, *([change] if change is not None else []))
 
 
 def main() -> None:
