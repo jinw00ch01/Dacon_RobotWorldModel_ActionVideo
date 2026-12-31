@@ -213,6 +213,17 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.train(self.root / "low", 8, "--rough", "--noise-below", "0.5")
         self.assertLessEqual(pd.read_csv(self.root / "low" / "clip_errors.csv", header=None)[1].max(), 0.5)
 
+        # pieces of the pictures
+        for wrong, why in ((["--window", "48", "64"], "multiples"), (["--window", "96", "64"], "fit"), (["--window", "32", "64", "--save-latents", str(self.root / "x")], "latents")):
+            with self.assertRaisesRegex(SystemExit, why):
+                self.train(self.root / "pieces", 8, "--rough", *wrong)
+        log = self.train(self.root / "pieces", 16, "--rough", "--window", "32", "64")
+        self.assertEqual(next(r["tokens"] for r in log if "tokens" in r), 5 * 2 + 16)
+        self.assertEqual(log[-1]["clip"], 16)
+        self.assertEqual(torch.load(self.root / "pieces" / "adapter_0000016.pt", weights_only=False)["args"]["window"], [32, 64])
+        with self.assertRaisesRegex(SystemExit, "window"):
+            self.train(self.root / "pieces", 24, "--rough")
+
         # against the run without rough videos, on the same windows; the camera is looked for once in every first picture
         asked = []
 

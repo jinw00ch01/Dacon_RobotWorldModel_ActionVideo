@@ -20,6 +20,7 @@ import torch.nn.functional as F
 
 from wmgen.arm import cameras, look, rough
 from wmgen.c3 import tower as tw
+from wmgen.c3 import window as wd
 from wmgen.c3.clips import CLIP
 from wmgen.c3.pose import Corrections, measured
 
@@ -125,11 +126,15 @@ def drawer(folder: Path, device, sha256: str = ""):
 
 
 @torch.no_grad()
-def numbers(scenes: dict[str, torch.Tensor], encode, device, better=None, near: list | None = None) -> torch.Tensor:
+def numbers(scenes: dict[str, torch.Tensor], encode, device, better=None, near: list | None = None,
+            piece: tuple[tuple[int, int], torch.Tensor] | None = None) -> torch.Tensor:
     """A batch of scenes -> (B, N, NUMBERS). encode: uint8 videos (B, T, H, W, 3) -> latents (B, 48, T', h, w). better: see drawer.
     near: gets (B, T' - 1, h, w), 1 at the latent places where the arm moves in the rough video and at those beside them, because a
-    camera is only known to about half a place. Clips without a rough video have none."""
+    camera is only known to about half a place. Clips without a rough video have none.
+    piece: size in pixels and corners (B, 2) of the parts of the pictures that the clips consist of (wmgen.c3.window)."""
     b, height, width = scenes["small"].shape[:3]
+    if piece is not None:
+        height, width = piece[0]
     out = torch.zeros(b, (1 + (CLIP - 1) // tw.TEMPORAL) * (height // TOKEN) * (width // TOKEN), NUMBERS, device=device)
     videos, hints, known = [], [], scenes["known"].nonzero()[:, 0].tolist()
     more = scenes.get("more", [[]] * b)
@@ -138,8 +143,11 @@ def numbers(scenes: dict[str, torch.Tensor], encode, device, better=None, near: 
         arms = [{k: v.to(device, non_blocking=True) for k, v in arm.items()} for arm in arms]
         made = [rough.render(arm, arm["q"], arm["camera"]) for arm in arms]
         video, marks = rough.laid(made if better is None else [(better(arm, v, m), m) for arm, (v, m) in zip(arms, made)])
+        said = torch.stack([rough.hints(arm["q"], arm["camera"], marks) for arm in arms]).amax(0)
+        if piece is not None:
+            video, said = wd.cut(video, piece[1][i], piece[0]), wd.cut(said, piece[1][i], piece[0], CELLS)
         videos.append(video)
-        hints.append(torch.stack([rough.hints(arm["q"], arm["camera"], marks) for arm in arms]).amax(0))
+        hints.append(said)
     if known:
         out[known] = tokens(encode(torch.stack(videos)).to(device), torch.stack(hints))
     if near is not None:

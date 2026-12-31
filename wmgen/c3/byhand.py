@@ -73,7 +73,8 @@ def norm_back(g: torch.Tensor, saved: tuple[torch.Tensor, torch.Tensor], w: torc
 
 
 def turn(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """tower.rotate; x (B, N, heads, head_dim), cos and sin (N, 1, head_dim). With -sin it is undone, or applied to a gradient."""
+    """tower.rotate; x (B, N, heads, head_dim), cos and sin (N, 1, head_dim) or (B, N, 1, head_dim). With -sin it is undone, or
+    applied to a gradient."""
     half = x.shape[-1] // 2
     out = torch.empty_like(x)
     x1, x2, o1, o2 = x[..., :half], x[..., half:], out[..., :half], out[..., half:]
@@ -106,7 +107,7 @@ def forward(cfg, x: torch.Tensor, mats: dict[str, torch.Tensor], norms: dict[str
             keep: bool = False) -> tuple[torch.Tensor, Trace]:
     """x (B, N, D) -> output (B, N, D) and the trace. keep: hold the outputs of the large projections."""
     b, n, d = x.shape
-    x, cos, sin = x.reshape(-1, d), cos[:, None], sin[:, None]
+    x, cos, sin = x.reshape(-1, d), cos.unsqueeze(-2), sin.unsqueeze(-2)
     low = {m: lower(lora, layer, m, x.dtype) for m in mats}
     scale = lora.scale if lora is not None else 1.0
     large = {}
@@ -140,7 +141,7 @@ def backward(cfg, g: torch.Tensor, trace: Trace, mats: dict[str, torch.Tensor], 
     """Gradient g (B, N, D) of the output -> gradient of the input; adds the gradients of LoRA and norms to their .grad."""
     with torch.no_grad():
         b, n, d = g.shape
-        g, cos, sin = g.reshape(-1, d), cos[:, None], sin[:, None]
+        g, cos, sin = g.reshape(-1, d), cos.unsqueeze(-2), sin.unsqueeze(-2)
         low = {m: lower(lora, layer, m, g.dtype) for m in mats}
         scale = lora.scale if lora is not None else 1.0
         large = trace.large or {}
