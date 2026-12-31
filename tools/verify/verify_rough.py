@@ -57,7 +57,8 @@ FURTHER = "n1 0.9"  # a second candidate next to the rough videos as they are, w
 R0N, FIRST = os.path.join(vs.SH, "arm_gates", "r0_n1"), "gate_" + FURTHER.replace(" ", "_")  # its gate, and the name of our report on it
 R0N_SETS = {**{root: os.path.join(R0N, part) for root, part in ((vs.FULL, "full"), (vs.NEW64, "newer"), (vs.D1, "shift"), (vs.SUB64, "rel"))},
             vs.EVAL: os.path.join(vs.SH, "submissions", "arm_r0_n1")}  # where its videos of the clips of a folder are
-RIVALS = {"R0n": (R0N, f"{NAME}_{FIRST}"), "R1": (os.path.join(vs.SH, "c3_gates", "r1"), "c3_gates_r1")}  # their gates, and our names of the scores
+RIVALS = {"R0n": (R0N, f"{NAME}_{FIRST}"), **{n: (os.path.join(vs.SH, "c3_gates", n.lower()), f"c3_gates_{n.lower()}") for n in ("R1", "R1n", "R1s")}}
+# their gates, and our names of the scores; not all of them come to their gate
 JUDGE = os.path.join(ARM, "match", "judge.pt")  # says which of two arms is bent like the readings (STATUS 48 (퍼)), and its registered training
 JUDGED = {"steps": "6000", "batch": "40", "lr": "0.0003", "cut": "0.7", "most": "300", "seed": "0"}
 JUDGES = {"j1": JUDGE}
@@ -692,11 +693,12 @@ def rival(folder, name):
 
 def beside(found, name):
     """For the hand-over of a model that takes rough videos as an input: its 192 windows, and the 128 of them that have not chosen its guidance,
-    against those of submission 5 and of the RIVALS. Part of its rule only if one of them has to be beaten (verify_stage.beats).
-    found: {idm: table}; name: of its readings."""
+    against those of submission 5 and of the RIVALS whose gates have judged. Part of its rule only if one of them has to be beaten
+    (verify_stage.beats). found: {idm: table}; name: of its readings."""
     who, read, shown, every = windows(), readings(name), set(clips(vs.SUB64)), clips(vs.FULL)
     return {other: {n: compare(found, base, read, usual, ids, who) for n, ids in (("192", every), ("128", [i for i in every if i not in shown]))}
-            for other, (base, usual) in (("submission 5", reference()), *((k, rival(*v)) for k, v in RIVALS.items()))}
+            for other, (base, usual) in (("submission 5", reference()), *((k, rival(*v)) for k, v in RIVALS.items()
+                                         if os.path.exists(os.path.join(v[0], "verdict.json")) and not name.startswith(v[1] + "_full")))}
 
 
 def differs(name, ours, lead, at=vs.SAME_SCORE):

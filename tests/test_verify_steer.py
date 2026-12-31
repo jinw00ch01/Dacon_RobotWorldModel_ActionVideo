@@ -41,7 +41,7 @@ class SteerTest(unittest.TestCase):
             seen.append(st.good(d))
         self.assertGreater(min(sum(seen), len(seen) - sum(seen)), 10)
 
-    def check(self, gains, other=False):
+    def check(self, gains, *options, other=False):
         """gains: {strength: how much lower the action error is}. other: the file of the reader is not the one that was measured"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -60,7 +60,7 @@ class SteerTest(unittest.TestCase):
                                      score=lambda name, holdout, arms: {(a, m): better(t, gains[a[1:]]) for a in arms for m, t in base.items()}), \
                     mock.patch.multiple(vr, clips=lambda _: SOME, windows=lambda: WHO, readings=lambda name: reads(pd.Series(0.3, SOME))), \
                     mock.patch.object(r3, "READERS", {"v2": str(root / "v2.pt")}), contextlib.redirect_stdout(io.StringIO()), \
-                    mock.patch.object(sys, "argv", ["x", "--gate", str(root / "c3_gates" / "r1n"), "--made", *(f"{w}=steer/w{w}" for w in gains)]):
+                    mock.patch.object(sys, "argv", ["x", "--gate", str(root / "c3_gates" / "r1n"), *options, "--made", *(f"{w}=steer/w{w}" for w in gains)]):
                 code = st.main()
             for (folder, model, want), w in zip(asked, gains):
                 self.assertEqual((folder, model), (f"steer/w{w}", "a.pt"))
@@ -74,8 +74,13 @@ class SteerTest(unittest.TestCase):
 
     def test_what_is_wrong_is_found(self):
         self.assertEqual(self.check({"1": 0.02, "3": 0.03}, other=True)[0], 1)
-        with self.assertRaises(SystemExit):
-            self.check({"1": 0.02, "2": 0.03})
+        for some in ({"1": 0.02, "2": 0.03}, {"3": 0.03}):
+            with self.assertRaises(SystemExit):
+                self.check(some)
+
+    def test_another_model_with_the_strength_that_was_chosen(self):
+        for gain, chosen in ((0.03, "3"), (0.0, None)):
+            self.assertEqual(self.check({"3": gain}, "--weights", "3")[1]["weight"], chosen)
 
 
 if __name__ == "__main__":

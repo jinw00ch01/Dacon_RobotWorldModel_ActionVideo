@@ -66,9 +66,32 @@ class SettingsTest(Folder):
         self.assertEqual(Path(argv[argv.index("--adapter") + 1]).name, "adapter_0128000.pt")
         without = self.gate("--no-motion")[1]
         self.assertEqual({k: v for k, v in without.items() if trained[k] != v}, {"motion_loss": 0.0, "motion_reader": None})
-        said = lambda argv: vs.settings(argv[argv.index("--expect") + 1 : argv.index("--trained")])
-        self.assertEqual(said(argv), {"size": [256, 320], "shift": 5.0, "adapter_clips": 128000})
-        self.assertEqual(said(self.gate("--numbers")[0]), {**said(argv), "rough_only": False})
+        self.assertEqual(self.said(argv), {"size": [256, 320], "shift": 5.0, "adapter_clips": 128000})
+
+    def said(self, argv):
+        return vs.settings(argv[argv.index("--expect") + 1 : argv.index("--trained")])
+
+    def test_after_a_better_candidate(self):
+        """STATUS 51 (라), 53: R3 has to beat the candidate that has beaten R1, and is made as this one is."""
+        self.chosen("v2")
+        after = lambda argv: argv[argv.index("--beat") + 1 : argv.index("--expect")]
+        write = lambda name, **report: (self.d / f"c3_gates_{name}.json").write_text(json.dumps(report))
+        plain = self.said(self.gate()[0])
+        write("r1n", state="stopped after its look at 64 windows")
+        for passed in (False, True):
+            write("r1s", beats={"PASS": passed})
+            argv = self.gate()[0]
+            self.assertEqual(after(argv), ["R1s" if passed else "R1"])
+            self.assertEqual(self.said(argv), {**plain, "rough_only": False} if passed else plain)
+        argv = self.gate("--steer", "3")[0]
+        self.assertEqual((after(argv), self.said(argv)), (["R1s", "--steer", r3.READERS["v2"], "3"], {**plain, "rough_only": False}))
+        argv = self.gate("--rival", "R1")[0]  # the model thread's numbers say that it has not
+        self.assertEqual((after(argv), self.said(argv)), (["R1"], plain))
+        write("r1s", beats={"PASS": False})
+        write("r1n", beats={"PASS": True})
+        self.assertEqual(after(self.gate()[0]), ["R1n"])
+        with self.assertRaises(SystemExit):
+            self.gate("--steer", "3")
 
 
 class StartTest(Folder):
