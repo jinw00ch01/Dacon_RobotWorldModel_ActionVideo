@@ -23,6 +23,7 @@ from PIL import Image
 from tools.analysis import compare_runs
 from wmgen.arm import cameras, finder, paint
 from wmgen.c3 import average, carry_on, choose, encode, follow, gen, guide, n1, pose, reader, train, weights, zeroshot
+from wmgen.c3.vary import Vary
 from wmgen import mirrored
 from wmgen.video_io import read_mp4
 from wmscore.idm import InverseDynamics
@@ -199,6 +200,16 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertTrue(0 < len(near["heavy"]) < 24)  # some clips were shown no rough video
         said = compare_runs.compare([plain, heavy], 24, 32, "near_errors.csv")
         self.assertEqual((said[0]["minus_first"], said[1]["clips"]), (0.0, int((near["heavy"].index >= 24).sum())))
+
+        # some of the clips in other colours and from another camera: the given picture, the video and the rough video all change
+        with self.assertRaisesRegex(SystemExit, "latents"):
+            self.train(self.root / "varied", 8, "--rough", "--vary", "0.5", "--read-latents", str(self.root / "latents"))
+        self.train(self.root / "varied", 16, "--rough", "--vary", "0.5")
+        self.train(self.root / "as_filmed", 16, "--rough")
+        a, b = (compare_runs.load(self.root / d, "clip_errors.csv").loc[:3] for d in ("varied", "as_filmed"))  # before the first step
+        changed = [Vary(0.5, 0)(i) is not None for i in range(4)]
+        self.assertTrue(any(changed) and not all(changed))
+        self.assertEqual((a - b).abs().iloc[:, -1].gt(0).tolist(), changed)
 
         # against the run without rough videos, on the same windows; the camera is looked for once in every first picture
         asked = []

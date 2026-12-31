@@ -35,6 +35,7 @@ from wmgen.c3 import reader as rd
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
 from wmgen.c3.pose import POSE_NUMBERS, ActionInput, Corrections
+from wmgen.c3.vary import Vary
 from wmscore import data as wdata
 
 VAL_WINDOWS = wdata.REPO / "configs" / "splits" / "holdout_v1_val_windows.csv"
@@ -266,7 +267,7 @@ class Mirror:
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
           "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored", "fix_wrist",
-          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "arm_weight", "drawer", "ema", "seed")
+          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "arm_weight", "vary", "drawer", "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -458,6 +459,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--arm-weight", type=float, default=1.0,
                     help="how many times as much the error counts near the arm that moves in the rough video as elsewhere. The places come "
                          "from the rough video and not from the true one, so the answer that is best stays the same at every place")
+    ap.add_argument("--vary", type=float, default=0.0,
+                    help="share of the clips that are shown in other colours and from a slightly turned and nearer camera (wmgen.c3.vary)")
     ap.add_argument("--drawer", nargs="?", const="", default=None, metavar="SHA256",
                     help="the network paint.pt (wmgen.arm.paint) in the run folder draws the arm of the rough videos first")
     ap.add_argument("--rough-start", type=float, default=0.1, help="how strongly a new input layer lets the rough video in, see wmgen.c3.guide.start")
@@ -558,6 +561,8 @@ def main() -> None:
         raise SystemExit("--motion-loss needs --motion-reader")
     if args.arm_weight != 1 and not args.rough:
         raise SystemExit("--arm-weight needs --rough")
+    if args.vary and (args.read_latents or args.save_latents):
+        raise SystemExit("--vary changes the clips, so their latents are neither those of other runs nor of use to them")
     if args.joint_prob and action_input.robot:
         raise SystemExit("--joint-prob only knows the noise scale of the joint features")
     judge = MotionJudge(args.motion_reader, device, *args.motion_noise, vars(args)) if args.motion_loss else None
@@ -599,7 +604,7 @@ def main() -> None:
 
     corrected = Corrections(plan["names"], args.fix_mirrored, args.fix_wrist)
     scenes = guide.Scenes(plan, corrected, (height, width), args.seed) if args.rough else None
-    data = cl.PlannedClips(plan, args.train_root, height, width, scenes)
+    data = cl.PlannedClips(plan, args.train_root, height, width, scenes, Vary(args.vary, args.seed) if args.vary else None)
     last = max(seen, min(args.samples, len(data)))
     kept = SavedLatents(args.read_latents)
     data.without_video = kept.whole_batches(seen, last, args.batch)

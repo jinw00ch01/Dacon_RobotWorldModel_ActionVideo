@@ -58,12 +58,14 @@ class Scenes:
         self.known = [table.get((str(plan["names"][name[e]]), n)) if e in name else None for e, n in enumerate(number)]
         self.corrected, self.size, self.seed = corrected, tuple(size), seed
 
-    def __call__(self, clip: int, picture: np.ndarray, commands: torch.Tensor) -> dict[str, torch.Tensor]:
+    def __call__(self, clip: int, picture: np.ndarray, commands: torch.Tensor, change=None) -> dict[str, torch.Tensor]:
+        """change: what has been done to the picture (wmgen.c3.vary.Change)."""
         known = self.known[int(self.episode[clip])]
         if known is None:
             return nothing(self.size)
         commands = self.corrected(commands[None], [int(self.robot[clip])])[0]
-        camera, zero = cameras.disturbed(measured(commands.double())[0], known["camera"], known["zero"], np.random.default_rng([self.seed, clip]))
+        camera = known["camera"] if change is None else change.camera(known["camera"])
+        camera, zero = cameras.disturbed(measured(commands.double())[0], camera, known["zero"], np.random.default_rng([self.seed, clip]))
         return scene(picture, commands, camera, zero, self.size)
 
 

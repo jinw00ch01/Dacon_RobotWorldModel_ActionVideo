@@ -36,7 +36,7 @@ TRAINED = {"size": [256, 320], "batch": 4, "accum": 2, "seed": 0, "rank": 64, "l
            "warmup": 50, "samples": END, "final_clips": 16000, "shift": 5.0, "grid_prob": 0.5, "ema": 0.999, "action_dropout": 0.1, "pose_dropout": 0.0,
            "joint_prob": 0.0, "joint_weight": 0.1, "action_input": "pose:bridge_orig_lerobot:scaled:-90", "view": "ego_view", "fix_mirrored": True,
            "fix_wrist": True, "skip_frozen": True, "rough": True, "rough_dropout": 0.1, "rough_only": 0.5, "rough_start": 0.1, "arm_weight": 1.0,
-           "drawer": None}
+           "vary": 0.0, "drawer": None}
 MOTION = {"motion_loss": 0.1, "motion_noise": [0.1, 0.7]}  # and the reader that `reader` has chosen
 STILL = {"motion_loss": 0.0, "motion_noise": [0.1, 0.7], "motion_reader": None}
 # what need not be as in the training of R1: the registered changes, where files are, how often it saves
