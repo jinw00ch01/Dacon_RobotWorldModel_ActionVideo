@@ -360,6 +360,21 @@ class TrainAndGenerateTest(unittest.TestCase):
         stats = json.loads((self.root / "twice" / "raw" / "gen_stats.json").read_text())
         self.assertEqual([stats[k] for k in ("again", "rough_level", "rough_hold", "guidance", "size")], [0.7, 0.7, 0, 0, [96, 128]])
         self.assertEqual((Path(stats["rough"]), "judge" in stats), (self.root / "twice" / "first" / "videos", False))
+        # and the second time with guidance: away from the clip without actions, or from what earlier weights would draw
+        look = {"raw": made[0]}
+        with mock.patch.object(gen, "run", run), mock.patch.object(guide.look, "Looker", Pair), mock.patch.object(gen, "JUDGES", {"j1": self.root / "judge.pt"}), \
+                mock.patch.object(gen.which, "says", lambda evidence: "second"):
+            for name, more in (("guided", ()), ("against", ("--again-against", str(self.root / "as_filmed" / "adapter_0000008.pt")))):
+                twice[twice.index("--out") + 1] = str(self.root / "twice" / name / "videos")
+                with mock.patch.object(sys, "argv", [*twice, "--again-guidance", "1", *more]):
+                    gen.main()
+                look[name] = (self.root / "twice" / name / "videos" / "sample_2.mp4").read_bytes()
+                stats = json.loads((self.root / "twice" / name / "gen_stats.json").read_text())
+                self.assertEqual((stats["guidance"], stats.get("against_clips"), "guided_without" in stats), (1, 8 if more else None, False))
+        self.assertEqual((len(set(look.values())), first(2).read_bytes()), (3, video("asked2", 2)))
+        for wrong in (("--guidance", "0", "--against", "a.pt"), ("--again-against", "a.pt"), ("--again-guidance", "1")):
+            with self.assertRaisesRegex(SystemExit, "needs --guidance"), mock.patch.object(sys, "argv", [*argv, *wrong]):
+                gen.main()
         argv[argv.index("--finder") : argv.index("--finder") + 2] = ["--cameras", str(self.root / "given.json"), "--rough-only"]
         with self.assertRaisesRegex(SystemExit, "cameras that are known"), mock.patch.object(sys, "argv", [*argv, "--judge", "j1"]):
             gen.main()
@@ -467,16 +482,20 @@ class TrainAndGenerateTest(unittest.TestCase):
         def then(first, second, **more):
             made = mock.Mock(side_effect=lambda *a: (cameras.parent.mkdir(exist_ok=True), cameras.write_text("{}")))
             args = {"adapter": self.root / f"{first}.pt", "again_adapter": second and self.root / f"{second}.pt", "again": 0.85, "again_size": [480, 640],
-                    "out": self.root / "raw" / "videos", "which_arm": None, "solid": None, **more}
+                    "out": self.root / "raw" / "videos", "which_arm": None, "solid": None, "again_guidance": 0.0, "again_against": None, "against": arm, "batch": 4, **more}
             with mock.patch.object(gen, "run", made), mock.patch.object(sys, "argv", ["gen", "--steps", "2", "--again", "0.85"]):
                 r = gen.drawn_once(argparse.Namespace(**args))
             self.assertEqual(made.call_args.args, ("wmgen.c3.gen", "--steps", "2", "--out", str(self.root / "first" / "videos")))
-            self.assertEqual((r.size, r.guidance, r.rough, r.rough_level, r.finder), ([480, 640], 0.0, self.root / "first" / "videos", 0.85, None))
+            self.assertEqual((r.size, r.rough, r.rough_level, r.finder), ([480, 640], self.root / "first" / "videos", 0.85, None))
+            self.assertEqual((r.guidance, r.against), (more.get("again_guidance", 0.0), more.get("again_against")))
+            self.assertEqual(r.batch, 2 if r.guidance and r.against is None else 4)  # both halves of the guidance are on the card at once
             return r.adapter.stem, r.cameras, r.solid
 
         self.assertEqual(then("capsules", None, solid=arm), ("capsules", cameras, arm))
         self.assertEqual(then("capsules", "solid", solid=arm), ("solid", None, None))
         self.assertEqual(then("solid", "better", which_arm=arm), ("better", cameras, None))
+        self.assertEqual(then("solid", "better", again_guidance=1.0, again_against=cameras), ("better", cameras, None))
+        self.assertEqual(then("solid", "better", again_guidance=1.0), ("better", cameras, None))
         with self.assertRaisesRegex(SystemExit, "might move another arm"):
             then("capsules", "solid", which_arm=arm)
 

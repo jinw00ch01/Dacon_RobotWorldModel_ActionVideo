@@ -145,6 +145,30 @@ class SteerTest(unittest.TestCase):
         whole = gen.sample(Told(), first, feats, 30, 5.0, 3.0, 0, jump=0.5, first_guidance=0.0)[:, :, 1:].mean().item()
         self.assertAlmostEqual(whole, gen.sample(Told(), first, feats, 30, 5.0, 3.0, 0)[:, :, 1:].mean().item(), places=1)
 
+    def test_what_the_guidance_leads_away_from(self):
+        """The actions add 1 to what a clip shows and the rough video 2, or 5 with other weights: from the first answer it is easy to see
+        which of them the other half of the guidance had."""
+        class Shows(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.rough = torch.nn.Parameter(torch.tensor(2.0))
+
+            def velocity(self, lat, sigma, feats, rough):
+                clean = feats.flatten(1).amax(1) + self.rough * rough.flatten(1).amax(1)
+                return (lat[:, :, 1:] - clean.view(-1, 1, 1, 1, 1)) / sigma.view(-1, 1, 1, 1, 1)
+
+        model, first, feats = Shows(), torch.zeros(1, 48, 1, 4, 4), torch.ones(1, 16, 18)
+        with tempfile.TemporaryDirectory() as d:
+            torch.save({"seen": 8, "ema": {"rough": torch.tensor(5.0), "act_out.bias": torch.zeros(2)}}, Path(d) / "worse.pt")
+            torch.save({"seen": 8, "ema": {"smooth": torch.tensor(5.0)}}, Path(d) / "another.pt")
+            worse = gen.Others(model, Path(d) / "worse.pt")
+            with self.assertRaisesRegex(SystemExit, "does not fit"):
+                gen.Others(model, Path(d) / "another.pt")
+        answer = lambda g, **kw: gen.sample(model, first, feats, 30, 5.0, g, 0, jump=0.01, numbers=torch.ones(1, 20, 7), **kw)[:, :, 1:].mean().item()
+        for g, more, want in ((0.0, {}, 3), (1.0, {}, 6), (1.0, {"keeps_actions": True}, 5), (1.0, {"against": worse}, 0), (0.0, {"against": worse}, 3)):
+            self.assertAlmostEqual(answer(g, **more), want, delta=0.03)
+            self.assertEqual(float(model.rough), 2.0)
+
     def test_push_is_limited_and_only_in_range(self):
         steer = gen.Steer(None, 100.0, limit=0.5, low=0.2, high=0.99)
         lat, v = torch.randn(2, 48, 5, 4, 4), torch.randn(2, 48, 4, 4, 4)

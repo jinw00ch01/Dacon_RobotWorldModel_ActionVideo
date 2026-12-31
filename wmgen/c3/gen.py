@@ -19,7 +19,8 @@ which one it is (wmgen.c3.which). If that is the second one, it moves alone, and
 --again L draws every video twice (docs/STATUS.md 60): first as the other flags say, into <folder>/first/videos if --out is
 <folder>/raw/videos, then again from noise level L of that video at --again-size and without guidance. The first time decides the motion,
 the second one the look. The second time takes the cameras and the answers of the first. --again-adapter: other weights for it, which look
-for the cameras themselves if they count the joints in another way (wmgen.arm.shown).
+for the cameras themselves if they count the joints in another way (wmgen.arm.shown). --again-guidance: guidance for it after all, away
+from the video without the rough one, or with --again-against from what other weights would draw.
 Without --adapter the untouched release makes the videos, with the actions as --action-input says (wmgen.c3.pose).
 """
 from __future__ import annotations
@@ -29,6 +30,7 @@ import hashlib
 import json
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -118,18 +120,42 @@ class Steer:
         return push * (self.limit / size.clamp(min=self.limit)).view(-1, 1, 1, 1, 1)
 
 
+class Others:
+    """Other learned weights for the same model, usually worse ones: guidance away from what they would draw makes more of what the model
+    does better than they do (autoguidance, Karras et al. 2024)."""
+
+    def __init__(self, model: tw.GenModel, adapter: Path):
+        own, state = dict(model.named_parameters()), torch.load(adapter, map_location="cpu", weights_only=False)
+        self.seen, new = state["seen"], {n: t for n, t in state["ema"].items() if n in own or not n.startswith("act_out.")}
+        if set(own) != set(new):
+            raise SystemExit(f"{adapter} does not fit this model: {sorted(set(own) ^ set(new))[:6]}")
+        self.weights = {n: t.to(own[n].device, own[n].dtype) for n, t in new.items()}
+
+    @contextmanager
+    def instead(self, model: tw.GenModel):
+        own = {n: p.data for n, p in model.named_parameters()}
+        try:
+            for n, p in model.named_parameters():
+                p.data = self.weights[n]
+            yield
+        finally:
+            for n, p in model.named_parameters():
+                p.data = own[n]
+
+
 @torch.no_grad()
 def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: int, shift: float, guidance: float,
            seed: int, steer: Steer | None = None, want: torch.Tensor | None = None, jump: float = 0.0,
            first_guidance: float | None = None, begin: torch.Tensor | None = None, places: torch.Tensor | None = None,
            hold: float = 0.0, numbers: torch.Tensor | None = None, still: tuple[torch.Tensor, torch.Tensor] | None = None,
-           guided_above: float = 0.0) -> torch.Tensor:
+           guided_above: float = 0.0, keeps_actions: bool = False, against: Others | None = None) -> torch.Tensor:
     """first (B, C, 1, h, w) clean latents of the given images -> (B, C, T, h, w). Every clip starts from the same noise.
     want (B, 16, 6): the commanded relative actions in z units, for `steer`. jump, first_guidance: see wmgen.long_step. begin: latents of a video to repaint from noise
     level `jump` instead of starting from pure noise; at the `places` it is put back after every step down to noise level `hold`.
     numbers: rough videos as the model's input, see wmgen.c3.guide; the other half of the guidance has neither them nor the actions.
     still: latents of a video and the places (B, 1, T - 1, h, w) that are kept as they are in it, see wmgen.c3.hold.
-    guided_above: guidance only from this noise level upwards, where the motion is decided. Below it, where the look is, there is none."""
+    guided_above: guidance only from this noise level upwards, where the motion is decided. Below it, where the look is, there is none.
+    keeps_actions: the other half of the guidance lacks only the rough video. against: it lacks nothing, but these weights compute it."""
     b, c, _, h, w = first.shape
     noise = torch.randn(c, LATENT_FRAMES - 1, h, w, generator=torch.Generator().manual_seed(seed)).to(first)
     x = noise = noise.expand(b, -1, -1, -1, -1)
@@ -145,7 +171,13 @@ def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: 
         sigma = torch.full((b,), float(t) / 1000, device=first.device)
         g = guidance if first_guidance is None or i >= land else first_guidance
         if g and float(t) / 1000 >= guided_above:
-            v, null = model.velocity(lat.repeat(2, 1, 1, 1, 1), sigma.repeat(2), torch.cat([feats, torch.zeros_like(feats)]), **both).float().chunk(2)
+            if against is not None:
+                v = model.velocity(lat, sigma, feats, **told).float()
+                with against.instead(model):
+                    null = model.velocity(lat, sigma, feats, **told).float()
+            else:
+                without = feats if keeps_actions else torch.zeros_like(feats)
+                v, null = model.velocity(lat.repeat(2, 1, 1, 1, 1), sigma.repeat(2), torch.cat([feats, without]), **both).float().chunk(2)
             v = v + g * (v - null)
         else:
             v = model.velocity(lat, sigma, feats, **told).float()
@@ -167,17 +199,18 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
              samples: int = 1, notes: list | None = None, jump: float = 0.0, first_guidance: float | None = None,
              repaint: float = 0.0, chooser: ch.Chooser | None = None, keep=None, rough: np.ndarray | None = None,
              rough_level: float = 0.0, rough_hold: float = 0.0, scenes: dict[str, torch.Tensor] | None = None,
-             better=None, held: torch.Tensor | None = None, guided_above: float = 0.0, solid=None) -> list[np.ndarray]:
+             better=None, held: torch.Tensor | None = None, guided_above: float = 0.0, solid=None, keeps_actions: bool = False,
+             against: Others | None = None) -> list[np.ndarray]:
     """One 16-frame uint8 video per image; frame 0 is the image itself. Of several samples the one stays whose motion the
     reader (or the chooser) finds closest to the commanded one; with `repaint` their mean is drawn again from that noise level
     instead. notes: receives the reader's error of every sample, one row per image. keep: called with the latents of all samples.
     rough (B, 17, height, width, 3): videos from which every sample starts at noise level `rough_level`, see sample. scenes: for a
     model with rough videos as an input, see wmgen.c3.guide, like better and solid. held: places that keep the given image, see
-    wmgen.c3.hold."""
+    wmgen.c3.hold. guided_above, keeps_actions, against: see sample."""
     small = torch.from_numpy(np.stack([cl.resize_clip(im[None], height, width) for im in images]))
     first = vae.encode(small)
     want = None if want is None else want.to(vae.device)
-    start, told = {}, {"guided_above": guided_above} if guided_above else {}
+    start, told = {}, {k: v for k, v in (("guided_above", guided_above), ("keeps_actions", keeps_actions), ("against", against)) if v}
     if scenes is not None:
         told["numbers"] = guide.numbers(scenes, vae.encode, vae.device, better, solid=solid)
     if held is not None and held.any():
@@ -248,6 +281,8 @@ def of_the_first(flags: list[str]) -> list[str]:
     own.add_argument("--again")
     own.add_argument("--again-size", nargs=2)
     own.add_argument("--again-adapter")
+    own.add_argument("--again-guidance")
+    own.add_argument("--again-against")
     return own.parse_known_args(flags)[1]
 
 
@@ -262,7 +297,9 @@ def drawn_once(args: argparse.Namespace) -> argparse.Namespace:
     first = args.out.parents[1] / "first" / "videos"
     run("wmgen.c3.gen", *of_the_first(sys.argv[1:]), "--out", str(first))  # of two --out the last one counts
     cameras = first.parent / "cameras.json"
-    then = {"size": args.again_size, "guidance": 0.0, "guided_above": 0.0, "rough": first, "rough_level": args.again, "rough_hold": 0.0,
+    halves = 2 if args.again_guidance and args.again_against is None else 1  # of the guidance, on the card together
+    then = {"size": args.again_size, "guidance": args.again_guidance, "against": args.again_against, "guided_above": 0.0,
+            "batch": max(1, args.batch // halves), "rough": first, "rough_level": args.again, "rough_hold": 0.0,
             "adapter": args.again_adapter or args.adapter, "finder": None, "judge": None, "ask_model": False, "which_arm": None,
             "solid": None if after.get("solid") else args.solid}
     return argparse.Namespace(**{**vars(args), **then, "cameras": cameras if alike and cameras.exists() else None})
@@ -281,6 +318,8 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--shift", type=float, default=None, help="default: as trained")
     ap.add_argument("--guidance", type=float, default=0.0)
+    ap.add_argument("--against", type=Path, default=None, metavar="ADAPTER", help="guidance away from what these weights of the same kind would draw (see Others) and "
+                                                                                  "not from the video without actions")
     ap.add_argument("--guided-above", type=float, default=0.0, metavar="LEVEL", help="guidance only at noise levels from this one to 1")
     ap.add_argument("--jump", type=float, default=0.0, help="noise level that the first step reaches (0: the sampler's own steps)")
     ap.add_argument("--first-guidance", type=float, default=None, help="guidance of that long first step (default: as the others)")
@@ -307,9 +346,12 @@ def main() -> None:
     ap.add_argument("--ask-model", action="store_true", help="where that network prefers the second arm, the model says which of the two moves (wmgen.c3.which)")
     ap.add_argument("--which-arm", type=Path, default=None, metavar="SOLID", help="model of the arm (wmgen.arm.solid_fit) that says which of two arms in a picture is bent like the readings; if it is the second one, that one moves alone (wmgen.arm.which)")
     ap.add_argument("--only-look", action="store_true", help="write cameras.json and make no videos")
-    ap.add_argument("--again", type=float, default=None, metavar="LEVEL", help="draw every video again from this noise level, larger and without guidance")
+    ap.add_argument("--again", type=float, default=None, metavar="LEVEL", help="draw every video again from this noise level, and larger")
     ap.add_argument("--again-size", type=int, nargs=2, default=[480, 640], metavar=("H", "W"))
     ap.add_argument("--again-adapter", type=Path, default=None, help="weights that finish the videos (default: --adapter)")
+    ap.add_argument("--again-guidance", type=float, default=0.0, help="guidance of the second drawing. If no training clip of its weights was without actions, "
+                                                                      "its other half lacks only the rough video")
+    ap.add_argument("--again-against", type=Path, default=None, metavar="ADAPTER", help="--against of the second drawing")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -327,6 +369,8 @@ def main() -> None:
         raise SystemExit("--rough has a start of its own, so not with --jump or --repaint")
     if args.first_guidance is not None and not args.jump:
         raise SystemExit("--first-guidance needs --jump")
+    if (args.against and not args.guidance) or (args.again_against and not args.again_guidance) or (args.again_guidance and args.again is None):
+        raise SystemExit("--against needs --guidance, --again-against needs --again-guidance, and that needs --again")
     if args.again is not None:
         if args.rough or args.jump or args.repaint or args.reader or args.samples > 1 or args.only_look:
             raise SystemExit("--again is for one plain video of every clip")
@@ -341,6 +385,9 @@ def main() -> None:
     trained = state["args"]
     vae = wt.Vae(snapshot, device, torch.bfloat16 if device.type == "cuda" else torch.float32)
     env = load_envelope(ENVELOPES[range_of(trained)]) if args.abs_mode == "auto" else None
+    keeps_actions, against = trained.get("action_dropout", 1) == 0, Others(model, args.against) if args.against is not None else None
+    if args.guidance and against is None and keeps_actions and not trained.get("rough_dropout"):
+        raise SystemExit("this model has never seen a clip without its actions or its rough video, so there is nothing to guide it away from")
     steer = Steer(rd.load(args.reader, device, trained), args.reader_weight, args.reader_limit,
                   *args.reader_range) if args.reader else None
     chooser = ch.Chooser(args.choose, model, ch.MotionError(args.idm, device) if args.idm else None) if args.choose else None
@@ -414,7 +461,7 @@ def main() -> None:
             steer, torch.stack(want), args.samples, notes, args.jump, args.first_guidance, args.repaint, chooser,
             keep if args.keep_all is not None else None,
             rough_videos(args.rough, chunk, height, width) if args.rough else None, args.rough_level, args.rough_hold,
-            guide.together(scenes) if scenes else None, better, torch.stack(held) if held else None, args.guided_above, shape)
+            guide.together(scenes) if scenes else None, better, torch.stack(held) if held else None, args.guided_above, shape, keeps_actions, against)
         for p, frames in zip(chunk, videos):
             write_mp4(frames, args.out / f"{p.stem}.mp4")
         if notes:
@@ -426,6 +473,8 @@ def main() -> None:
     stats = {"adapter": str(args.adapter), "adapter_step": state["step"], "adapter_clips": state["seen"], "steps": args.steps,
              "shift": shift, "guidance": args.guidance, "seed": args.seed, "abs_mode": args.abs_mode, "newer": counted["newer"],
              "routed": routed, **({"guided_above": args.guided_above} if args.guided_above else {}),
+             **({"against": str(args.against), "against_clips": against.seen} if against is not None else {}),
+             **({"guided_without": "rough video"} if args.guidance and against is None and keeps_actions else {}),
              **({"again": args.again} if args.again is not None else {}),
              **({"jump": args.jump, "first_guidance": args.first_guidance} if args.jump else {}),
              **({"samples": args.samples, "repaint": args.repaint} if args.repaint else {}),
