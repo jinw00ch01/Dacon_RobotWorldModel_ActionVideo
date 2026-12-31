@@ -56,11 +56,13 @@ class Solid(nn.Module):
         self.sha256 = ""  # of its file
         self.seconds = {"found": 0.0, "drawn": 0.0}  # how long it has taken to bring it onto pictures, and to draw rough videos (`timed`)
 
-    def march(self, rays: torch.Tensor, turn: torch.Tensor, origin: torch.Tensor, samples: int = 24, jitter: bool = False):
+    def march(self, rays: torch.Tensor, turn: torch.Tensor, origin: torch.Tensor, samples: int = 24,
+              jitter: bool | torch.Generator = False):
         """rays (B, 3) with 1 metre of depth, turn (B, PARTS, 3, 3) and origin (B, PARTS, 3) of the parts in the camera's axes ->
         what they meet, and how much of what is behind is seen (B,). Of every part whose box some rays cross: its number, these rays
-        (N,), and of the samples along each of them from near to far the weight, share of plastic, brightness and depth (N, samples)."""
-        b, dev = len(rays), rays.device
+        (N,), and of the samples along each of them from near to far the weight, share of plastic, brightness and depth (N, samples).
+        jitter: the samples lie anywhere in their steps, by this generator's numbers or by those of torch's own."""
+        b, dev, rng = len(rays), rays.device, jitter if isinstance(jitter, torch.Generator) else None
         long, met = rays.norm(dim=1), []
         slot, slots = torch.zeros(b, dtype=torch.long, device=dev), []  # the how manieth box this is for a ray
         for p, grid in enumerate(self.grids):
@@ -73,7 +75,7 @@ class Solid(nn.Module):
             at = (far > near + 1e-4).nonzero()[:, 0]
             if not len(at):
                 continue
-            u = (torch.arange(samples, device=dev) + (torch.rand(len(at), samples, device=dev) if jitter else 0.5)) / samples
+            u = (torch.arange(samples, device=dev) + (torch.rand(len(at), samples, device=dev, generator=rng) if jitter else 0.5)) / samples
             z = near[at, None] + (far - near)[at, None] * u
             x = (o[at, None] + z[..., None] * d[at, None] - low) / (high - low) * 2 - 1
             v = F.grid_sample(grid, x[None, :, None], mode="bilinear", align_corners=True, padding_mode="border")[0, :, :, 0]
@@ -231,7 +233,8 @@ def align(solid: Solid, pictures: list[np.ndarray], q0: torch.Tensor, cameras: t
     look = start.clone().requires_grad_(True)
     move = torch.zeros(b, 15, device=dev, requires_grad=True)  # joints 6, gripper's gain 1, lens 1, focal length 1, turn 3, shift 3
     optimiser = torch.optim.Adam([{"params": [look]}, {"params": [move]}], betas=(0.9, 0.98))
-    q0, cameras, rng, errors = q0.to(dev), cameras.to(dev), torch.Generator().manual_seed(seed), []
+    q0, cameras, errors = q0.to(dev), cameras.to(dev), []
+    rng, jitter = torch.Generator().manual_seed(seed), torch.Generator(dev).manual_seed(seed)  # so that a clip's answer is its own
     with torch.enable_grad():
         for i in range(steps):
             for group, rate in zip(optimiser.param_groups, (0.05, 0.04)):
@@ -241,7 +244,7 @@ def align(solid: Solid, pictures: list[np.ndarray], q0: torch.Tensor, cameras: t
             turn, origin = poses(q, turn, shift)
             k = torch.arange(b, device=dev).repeat_interleave(rays)
             r = rays_of(c, h, w, focal[:, None].exp(), lens[:, None]).reshape(-1, 3)
-            met, clear = solid.march(r, turn[k], origin[k], samples, jitter=True)
+            met, clear = solid.march(r, turn[k], origin[k], samples, jitter)
             made = coloured(met, torch.sigmoid(look)[k]).reshape(b, rays, 3) + clear.reshape(b, rays, 1) * behind.gather(1, c[..., None].expand(-1, -1, 3))
             e = ((made - seen.gather(1, c[..., None].expand(-1, -1, 3))) ** 2 + 1e-4).sqrt().mean(-1).clamp_max(0.4).mean(1)
             kept = 1e-3 * (move**2 * move.new_tensor([0.5] * 6 + [3, 10] + [1 / 7] * 7)).sum(1) + 1e-3 * ((look - start) ** 2).mean((1, 2))

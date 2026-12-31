@@ -88,6 +88,15 @@ class SolidTest(unittest.TestCase):
         mask, truth = found["mask"].numpy(), arm(self.camera, self.q[0])
         self.assertGreater(float((mask & truth).sum() / (mask | truth).sum()), 0.85)
 
+    def test_a_clip_has_its_own_random_numbers(self):
+        """What it gets does not depend on what was drawn before it, or beside it in another thread."""
+        answers = []
+        for seed, before in ((3, 0), (3, 1), (4, 0)):
+            torch.manual_seed(before)
+            answers.append(solid.align(model(), [self.truth[0]], self.q[:1], self.camera[None], steps=3, rays=64, seed=seed)["paint"])
+        self.assertTrue(torch.equal(answers[0], answers[1]))
+        self.assertFalse(torch.equal(answers[0], answers[2]))
+
     def test_an_arm_that_is_not_in_the_picture(self):
         away = self.camera + torch.tensor([0, 0, 0, 0, 3.0, 0, 0])
         found = solid.fitted(model(), [self.truth[0]], self.q[:1], away[None], steps=3, rays=64)[0]

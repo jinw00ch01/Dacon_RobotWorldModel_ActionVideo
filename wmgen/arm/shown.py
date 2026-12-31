@@ -5,7 +5,9 @@ The pictures are late: the arm stands in a frame where the recorded joints were 
 And an arm follows its commands in its own way: it hangs lower the farther it reaches out, starts late and stops short. `late` puts
 the first right; a small network says what is still missing. It has learned from the recorded joints of training robots.
 
-    python -m wmgen.arm.shown --out <joints.pt>        (a minute on the CPU)
+    python -m wmgen.arm.shown --leave-out configs/splits/holdout_v1_val_windows.csv configs/splits/learned_v1_windows.csv --out <joints.pt>
+
+takes a minute on the CPU. --leave-out: the episodes of these windows, on which models are compared, and copies of them teach nothing.
 """
 from __future__ import annotations
 
@@ -127,17 +129,21 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", type=Path, default=wdata.TRAIN_ROOT)
     ap.add_argument("--split", default="holdout_v1", help="its training robots; the others are not looked at")
+    ap.add_argument("--leave-out", type=Path, nargs="+", default=[], help="tables of windows (parquet) whose episodes stay unseen, and copies of them")
     ap.add_argument("--count", type=int, default=6, help="windows from every episode")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
     episodes = cl.train_episodes(args.root, args.split)
+    if args.leave_out:
+        unseen = cl.and_copies(args.root, {p for f in args.leave_out for p in pd.read_csv(f)["parquet"]})
+        episodes = episodes[~episodes.parquet.isin(unseen)]
     apart = np.arange(len(episodes)) % 10 == 0  # these only tell how good it is
     known, others = (windows(args.root, episodes[part], args.count) for part in (~apart, apart))
     net = fit(*known, seed=args.seed)
     torch.save(net.state_dict(), args.out)
     told = {name: errors(answer, *others) for name, answer in (("measured", measured), ("late", late), ("shown", net))}
-    print(json.dumps({"windows": [len(known[0]), len(others[0])], **told, "sha256": hashlib.sha256(args.out.read_bytes()).hexdigest()}))
+    print(json.dumps({"episodes": len(episodes), "windows": [len(known[0]), len(others[0])], **told, "sha256": hashlib.sha256(args.out.read_bytes()).hexdigest()}))
 
 
 if __name__ == "__main__":
