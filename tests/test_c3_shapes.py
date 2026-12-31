@@ -72,9 +72,11 @@ class ShapesTest(unittest.TestCase):
             picture = self.pictures["e0.mp4", s]
             one, before = own(clip, picture, act), plain(clip, picture, act)
             self.assertEqual({"lens", "paint"}, set(one) - set(before))
-            # the arm lies better in the picture than the camera with its errors says, and the mask is the arm
+            # the arm lies better in the picture than the camera with its errors says, and the mask is the arm. Clip 2 has one of the
+            # cameras that have nothing to do with the arm (cameras.WRONG), and nothing near it to be brought onto.
             shape = known(clip)
-            self.assertLess(float(shape["error"][1]), float(shape["error"][0]))
+            if clip != 2:
+                self.assertLess(float(shape["error"][1]), float(shape["error"][0]))
             self.assertEqual((tuple(shape["mask"].shape), shape["mask"].dtype), ((240, 320), torch.bool))
             self.assertTrue(1000 < int(shape["mask"].sum()) < 30000)
             q = net(act.double())
