@@ -934,6 +934,11 @@ class InputTest(unittest.TestCase):
         self.cameras[self.ids[0]]["camera"] = [-0.1, 0.5, 0.0, 0.0, -0.1, 0.0, 0.9]
         self.assertIn("1 cameras look through the desk", self.problems()[0])
 
+    def test_ways_of_drawing_that_nobody_has_registered(self):
+        for way in vs.UNUSED:
+            self.assertRegex(" ".join(self.problems(**{way: 1.0})), f"^[^ ]*: {way} is 1.0, expected None$")
+            self.assertEqual(self.problems(want={way: 1.0}, **{way: 1.0}), [])
+
     def test_a_model_of_the_arm(self):
         """STATUS 62 and 63: it is brought onto every arm with a camera. The weights have learned with it, or the text says so."""
         for i in self.ids:
