@@ -346,6 +346,30 @@ def cut_out(small: np.ndarray, cover: np.ndarray) -> np.ndarray:
 
 
 @torch.no_grad()
+def agreement(solid: Solid, pictures: list[np.ndarray], q0: torch.Tensor, found: dict[str, torch.Tensor]) -> list[tuple[float, float]]:
+    """How well the model that `align` has brought onto the arms agrees with the pictures: for each the correlation between the colours of the
+    picture and those of the model before what is around it, at the arm and up to four pixels beside it, and the share of the picture (SMALL)
+    that this is. 0 and 0 where the model is not to be seen."""
+    out, (h, w), dev = [], SMALL, solid.dark.device
+    for i, picture in enumerate(pictures):
+        q = corrected(q0[i : i + 1].float().to(dev), found["zero"][i : i + 1], found["gain"][i : i + 1])
+        seen = Seen(solid, q, found["camera"][i], found["lens"][i], found["paint"][i])
+        cover, colour = torch.zeros(h * w, 1, device=dev), torch.zeros(h * w, 3, device=dev)
+        frame, cells = seen.around(h, w)
+        if len(cells):
+            much, _, _, colour[cells] = seen.look(frame, cells, h, w)
+            cover[cells] = much[:, None]
+        cover, colour = cover.reshape(h, w, 1).cpu().numpy(), colour.reshape(h, w, 3).cpu().numpy()
+        near = cv2.dilate((cover[..., 0] > 0.3).astype(np.uint8), np.ones((9, 9), np.uint8))
+        small = cv2.resize(picture, (w, h), interpolation=cv2.INTER_AREA)
+        around = cv2.inpaint(small, near, 4, cv2.INPAINT_TELEA) / 255
+        made, true = (around * (1 - cover) + colour * cover)[near > 0].ravel(), small[near > 0].ravel() / 255
+        alike = float(np.corrcoef(made, true)[0, 1]) if near.any() and made.std() > 0 and true.std() > 0 else 0.0
+        out.append((alike, float(near.mean())))
+    return out
+
+
+@torch.no_grad()
 def masks(solid: Solid, pictures: list[np.ndarray], q0: torch.Tensor, found: dict[str, torch.Tensor]) -> list[np.ndarray]:
     """The arm's pixels (SMALL) in the first pictures of clips to which the model has been brought (`align`)."""
     out, (h, w), dev = [], SMALL, solid.dark.device

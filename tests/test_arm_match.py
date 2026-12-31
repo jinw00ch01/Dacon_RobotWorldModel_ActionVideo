@@ -89,6 +89,14 @@ class SecondLookTest(unittest.TestCase):
             self.assertEqual([camera.tolist() for camera, _ in look.arms(json.loads(json.dumps(r)))], [first["camera"], second["camera"]][: 1 + both])
             self.assertTrue(shown[0] is picture and shown[1].shape == (240, 320, 3))
         seer.judge = None
+        for fits, used, moves in (((0.4, 0.7), (9, 5), "second"), ((0.6, 0.7), (9, 9), "first"), ((0.1, 0.9), (9, 4), "first"), ((0.1, 0.9), (4, 9), "first")):
+            answers, shown = [answer(azimuth, n) for azimuth, n in zip((40, 80), used)], []
+            seer.answer = lambda im, q: shown.append(im) or answers[len(shown) - 1]
+            seer.bent = lambda im, q, given: [(x, 0.05) for x in fits]
+            r, (first, second), two = look.record(seer(picture, REST)), map(look.record, answers), min(used) >= look.SURE_POINTS
+            self.assertEqual(r, {**first, "fits": [[x, 0.05] for x in fits] if two else [], "second": second if two else None, "moves": moves})
+            self.assertEqual([camera.tolist() for camera, _ in look.arms(json.loads(json.dumps(r)))], [(second if moves == "second" else first)["camera"]])
+        seer.bent = None
         seer.answer = lambda im, q: answer(40, 9)
         r = look.record(seer(picture, REST))
         self.assertEqual((sorted(r), len(look.arms(r))), (["camera", "cost", "used", "zero"], 1))

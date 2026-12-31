@@ -37,6 +37,7 @@ from PIL import Image
 
 from wmgen import long_step
 from wmgen.arm import solid as sd
+from wmgen.arm import which as two_arms
 from wmgen.arm.match import JUDGES
 from wmgen.c2_run import run
 from wmgen.c3 import choose as ch
@@ -249,7 +250,7 @@ def drawn_once(args: argparse.Namespace) -> argparse.Namespace:
     run("wmgen.c3.gen", *own.parse_known_args()[1], "--out", str(first))  # of two --out the last one counts
     cameras = first.parent / "cameras.json"
     then = {"size": args.again_size, "guidance": 0.0, "guided_above": 0.0, "rough": first, "rough_level": args.again, "rough_hold": 0.0,
-            "adapter": args.again_adapter or args.adapter, "finder": None, "judge": None, "ask_model": False}
+            "adapter": args.again_adapter or args.adapter, "finder": None, "judge": None, "ask_model": False, "which_arm": None}
     return argparse.Namespace(**{**vars(args), **then, "cameras": cameras if cameras.exists() else None})
 
 
@@ -290,6 +291,7 @@ def main() -> None:
     ap.add_argument("--solid", type=Path, default=None, help="model of the arm (wmgen.arm.solid_fit) that the rough videos show although the training had seven capsules")
     ap.add_argument("--judge", choices=JUDGES, default=None, help="network of wmgen.arm.match for pictures with two arms, beside --finder")
     ap.add_argument("--ask-model", action="store_true", help="where that network prefers the second arm, the model says which of the two moves (wmgen.c3.which)")
+    ap.add_argument("--which-arm", type=Path, default=None, metavar="SOLID", help="model of the arm (wmgen.arm.solid_fit) that says which of two arms in a picture is bent like the readings; if it is the second one, that one moves alone (wmgen.arm.which)")
     ap.add_argument("--only-look", action="store_true", help="write cameras.json and make no videos")
     ap.add_argument("--again", type=float, default=None, metavar="LEVEL", help="draw every video again from this noise level, larger and without guidance")
     ap.add_argument("--again-size", type=int, nargs=2, default=[480, 640], metavar=("H", "W"))
@@ -341,13 +343,18 @@ def main() -> None:
             raise SystemExit(f"this model takes rough videos as an input and needs --finder ({finder} does not exist) or --cameras")
         if args.cameras is not None and args.judge is not None:
             raise SystemExit("--judge is for looking, not for cameras that are known")
-        seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge), shape, joints, own_joints or "")
+        if args.which_arm is not None:
+            if args.cameras is not None or args.judge is not None:
+                raise SystemExit("--which-arm is for looking, not for cameras that are known, and not beside --judge")
+            told = sd.load(args.which_arm, device)
+            told = two_arms.Fit(shape if shape is not None and shape.sha256 == told.sha256 else told)
+        seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge), shape, joints, own_joints or "", told if args.which_arm else None)
         earlier = args.out.parent / "cameras.json"
         if earlier.exists():  # of a run that was stopped: what its finished videos were made with
             found = json.loads(earlier.read_text(encoding="utf-8"))
             seer.found.update({n: r for n, r in found.items() if (args.out / f"{n}.mp4").exists()})
-    elif args.rough_only or args.judge is not None or args.ask_model or args.only_look or args.solid is not None:
-        raise SystemExit("--rough-only, --judge, --ask-model, --only-look and --solid are for a model that takes rough videos as an input")
+    elif args.rough_only or args.judge is not None or args.ask_model or args.only_look or args.solid is not None or args.which_arm is not None:
+        raise SystemExit("--rough-only, --judge, --ask-model, --which-arm, --only-look and --solid are for a model that takes rough videos as an input")
     if args.ask_model and args.judge is None:
         raise SystemExit("--ask-model needs --judge")
     ask = lambda arms: which.evidence(model, vae.encode, arms, feats[-1], device)
@@ -416,6 +423,10 @@ def main() -> None:
              **({"asked": {"levels": which.LEVELS, "seeds": which.SEEDS, "lines": [which.FIRST, which.SECOND],
                            "hold": {"wider": holding.WIDER, "share": holding.SHARE, "near": holding.NEAR, "same": holding.SAME}},
                  "moves": {w: sorted(n for n, r in seer.found.items() if r.get("moves") == w) for w in ("first", "second", "both")}} if args.ask_model else {}),
+             **({"which_arm": {"solid_sha256": seer.look.bent.solid.sha256, "clearly": two_arms.CLEARLY, "as_big": two_arms.AS_BIG,
+                               "hold": {"wider": holding.WIDER, "share": holding.SHARE, "near": holding.NEAR, "same": holding.SAME},
+                               "two": sorted(n for n, r in seer.found.items() if r.get("second")),
+                               "second": sorted(n for n, r in seer.found.items() if r.get("moves") == "second")}} if args.which_arm else {}),
              **({"solid": str(args.solid or args.adapter.parent / "solid.npz"), "solid_sha256": shape.sha256,
                  "solid_seconds": {k: round(v / len(todo), 2) for k, v in shape.seconds.items()} if todo else None} if shape is not None else {}),
              **({"joints_sha256": own_joints} if own_joints else {}),
