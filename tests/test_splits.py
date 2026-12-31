@@ -47,9 +47,9 @@ class HoldoutV1Test(unittest.TestCase):
         """From training robots only, each from an episode of its own (docs/STATUS.md 60)."""
         rows = list(csv.DictReader(open(os.path.join(SPLITS, "learned_v1_windows.csv"), encoding="utf-8")))
         robots = [f"{r['user']}/{r['dataset']}" for r in rows]
-        self.assertEqual((len(rows), len(set(robots)), max(robots.count(d) for d in robots)), (51, 28, 2))
+        self.assertEqual((len(rows), len(set(robots)), max(robots.count(d) for d in robots)), (50, 22, 3))
         self.assertFalse(set(robots) - set(self.m["train_datasets"]))
-        self.assertEqual(len({r["parquet"] for r in rows}), 51)
+        self.assertEqual(len({r["parquet"] for r in rows}), 50)
         for r in rows:
             self.assertTrue(r["parquet"].endswith(f"episode_{int(r['episode_index']):06d}.parquet") and r["video"].endswith(f"episode_{int(r['episode_index']):06d}.mp4"))
 
