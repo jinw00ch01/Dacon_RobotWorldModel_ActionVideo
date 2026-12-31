@@ -174,13 +174,14 @@ def drawn(picture: np.ndarray, q: torch.Tensor, camera: torch.Tensor, zero: torc
     return im
 
 
-def errors(q: torch.Tensor, r: dict, known: dict, wrong: float = 0.0) -> dict[str, float]:
+def errors(q: torch.Tensor, r: dict, known: dict, wrong: float = 0.0, own: torch.Tensor | None = None) -> dict[str, float]:
     """Pixels of a 640 px wide picture between the arm's points seen by the found camera and by the known one, over the frames
     q (T, 6) of a clip: "place", and "motion" for the way that each point goes from the first frame on. wrong: degrees that had been
-    added to the readings of the wrist roll when r was found."""
+    added to the readings of the wrist roll when r was found. own (T, 6): the readings that r was found with, if q, which the known camera
+    belongs to, was not."""
     camera, zero = (torch.tensor(known[k], dtype=torch.float64) for k in ("camera", "zero"))
     a, depth = body.project(camera, body.marks(q + zero))
-    b, _ = body.project(r["camera"], body.marks(turned(q, wrong) + r["zero"]))
+    b, _ = body.project(r["camera"], body.marks(turned(q if own is None else own, wrong) + r["zero"]))
     seen = (a[..., 0].abs() < 0.5) & (a[..., 1].abs() < body.ASPECT / 2) & (depth > 0.05)
     way = (a[1:] - a[:1]) - (b[1:] - b[:1])
     middle = lambda e, on: round(float(e.norm(dim=-1)[on].median()) * 640, 1) if on.any() else None

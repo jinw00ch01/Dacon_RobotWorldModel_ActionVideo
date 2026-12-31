@@ -381,7 +381,7 @@ def main() -> None:
                 found = seer.found.get(p.stem)
                 if args.ask_model:
                     scenes[-1] = which.settled(scenes[-1], found, ask)
-                held.append(holding.of(scenes[-1], found, commands))
+                held.append(holding.of(scenes[-1], found, commands, seer.joints))
                 if args.rough_only and scenes[-1]["known"]:
                     feats[-1] = torch.zeros_like(feats[-1])
             want.append(rd.relative_z(torch.from_numpy(commands)[None].float(), std)[0])
@@ -423,7 +423,7 @@ def main() -> None:
              **({"asked": {"levels": which.LEVELS, "seeds": which.SEEDS, "lines": [which.FIRST, which.SECOND],
                            "hold": {"wider": holding.WIDER, "share": holding.SHARE, "near": holding.NEAR, "same": holding.SAME}},
                  "moves": {w: sorted(n for n, r in seer.found.items() if r.get("moves") == w) for w in ("first", "second", "both")}} if args.ask_model else {}),
-             **({"which_arm": {"solid_sha256": seer.look.bent.solid.sha256, "clearly": two_arms.CLEARLY, "as_big": two_arms.AS_BIG,
+             **({"which_arm": {"solid_sha256": seer.look.bent.solid.sha256, "alike": two_arms.ALIKE, "clearly": two_arms.CLEARLY, "as_big": two_arms.AS_BIG,
                                "hold": {"wider": holding.WIDER, "share": holding.SHARE, "near": holding.NEAR, "same": holding.SAME},
                                "two": sorted(n for n, r in seer.found.items() if r.get("second")),
                                "second": sorted(n for n, r in seer.found.items() if r.get("moves") == "second")}} if args.which_arm else {}),

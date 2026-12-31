@@ -1,9 +1,9 @@
 """Which of two arms in a picture is bent like the joint readings? (docs/STATUS.md 64)
 
 wmgen.arm.look sometimes lays its camera over the wrong one of two arms. So the solid model (wmgen.arm.solid) is bent like the readings and
-brought onto both. It agrees with the picture well only if the arm there really is bent like that. If it agrees with the second arm clearly
-better, that arm moves alone, and the first one is held still (wmgen.c3.hold). Otherwise the first one moves, as without this rule: two arms
-that are bent alike cannot be told apart in this way.
+brought onto both. It agrees with the picture well only if the arm there really is bent like that. If the first arm is not, and the second one
+agrees clearly better, that one moves alone, and the first one is held still (wmgen.c3.hold). Otherwise the first one moves, as without this
+rule: two arms that are bent alike cannot be told apart in this way. They may even be one robot, in the picture of a stereo camera.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import torch
 
 from wmgen.arm import solid as sd
 
+ALIKE = 0.5  # an arm that is bent like the readings agrees at least so well
 CLEARLY = 0.2  # so much higher the agreement with the second arm has to be
 AS_BIG = 0.3  # and so much of the first one's area it has to have: what is left of an arm that was wiped out is smaller
 
@@ -31,4 +32,4 @@ class Fit:
 
 def second_moves(fits: list[tuple[float, float]]) -> bool:
     (first, area), (second, other) = fits
-    return second - first > CLEARLY and other > AS_BIG * area
+    return first < ALIKE and second - first > CLEARLY and other > AS_BIG * area

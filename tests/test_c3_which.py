@@ -125,8 +125,14 @@ class CheckTest(unittest.TestCase):
             np.save(Path(tmp) / "a.npy", commands().numpy().astype(np.float32))
             record = lambda turn: {"camera": camera_above(turn).tolist(), "zero": [0.0] * 6}
             a, b = which_check.where({**record(200), "second": record(40)}, Path(tmp) / "a.npy", record(40))
+            # found with joints that are counted from another zero, which the answer has made up for
+            shifted = {**record(40), "zero": [-10.0] + [0.0] * 5}
+            other = lambda c: which_check.measured(c) + torch.tensor([10.0, 0, 0, 0, 0, 0])
+            c, d = (which_check.where({**shifted, "second": shifted}, Path(tmp) / "a.npy", record(40), *j)[1] for j in ((), (other,)))
         self.assertGreater(a, which_check.NEAR)
         self.assertLess(b, 1)
+        self.assertGreater(c, 5)
+        self.assertLess(d, 1)
 
     def test_whole_run(self):
         """Eight clips: the judge prefers the second arm in all but the last. The model takes it in the first five, in the sixth both move."""
@@ -194,6 +200,8 @@ class CheckTest(unittest.TestCase):
                     self.assertEqual(a[-4:], ("--which-arm", "arm.npz", "--joints", "joints.pt"))
                     found = json.loads((out / "asked" / "cameras.json").read_text())
                     found[ids[3]]["moves"] = "first"
+                    for r in (r for one in found.values() for r in (one, one["second"]) if r):  # these joints count from another zero
+                        r["zero"][0] -= 10.0
                     return Path(a[a.index("--out") + 1]).write_text(json.dumps(found))
                 flags.append(a[a.index("--abs-mode") + 2 :])
                 fits = lambda second: {"fits": [[0.4, 0.1], [0.75, 0.08]] if second else [[0.7, 0.1], [0.75, 0.1]], "moves": "second" if second else "first"}
@@ -215,7 +223,8 @@ class CheckTest(unittest.TestCase):
                 return to
 
             argv = ["which_check", "--adapter", "a.pt", "--guidance", "2", "--out", str(out), "--which-arm", "arm.npz", "--joints", "joints.pt"]
-            with mock.patch.object(which_check, "run", run), mock.patch.object(which_check, "gen_anchor", lambda g, a, root, to, f: (to, to / "videos")), \
+            others = lambda path: lambda c: which_check.measured(c) + torch.tensor([10.0, 0, 0, 0, 0, 0])
+            with mock.patch.object(which_check.shown, "load", others), mock.patch.object(which_check, "run", run), mock.patch.object(which_check, "gen_anchor", lambda g, a, root, to, f: (to, to / "videos")), \
                     mock.patch.object(which_check, "score", score), mock.patch.object(which_check, "only", only), \
                     mock.patch.object(which_check.fit, "TABLE", Path(tmp) / "fits.json"), mock.patch.object(sys, "argv", argv):
                 which_check.main()
@@ -225,14 +234,16 @@ class CheckTest(unittest.TestCase):
             self.assertEqual(r["moves, and which one was right"]["second"], {"the first": 1, "the second": 11, "neither or both": 0})
             self.assertEqual((r["finds the arm"], r["accepted"]), (True, True))  # eleven right ones and one wrong one
             self.assertAlmostEqual(table["area second / first"].iloc[0], 0.8)
-            other = r["with the joints of the network"]
+            other, places = r["with the joints of the network"], pd.read_csv(out / "asked_joints.csv", index_col=0)[["first", "second"]]
+            pd.testing.assert_frame_equal(places, table[["first", "second"]], atol=0.2)
             self.assertEqual((other["finds the arm"], other["moves, and which one was right"]["second"]["the second"], other["another arm moves than with the usual joints"]), (True, 10, [ids[3]]))
             read = lambda t, gain: which_check.read(t, {"v": pd.Series(gain, t.index[t["moves"] == "second"])}, which_check.BENT_RIGHT, which_check.BENT_TIMES)
             self.assertEqual([read(table[k:], -0.1)["finds the arm"] for k in (2, 3)], [True, False])  # nine right ones and one wrong one, eight and one
-            near = table.assign(**{"fit first": [0.545] * 10 + [0.4] * 3})  # ten answers might have been others: their gains do not count, and two are too few
-            r = read(near, [-0.1, -0.09] * 6)
-            self.assertEqual((len(r["close to the line"]), r["on - off, T"]["upper"] < 0, r["better"], r["accepted"]), (10, True, False, False))
-            self.assertEqual(read(near.assign(**{"fit first": [0.545] * 2 + [0.4] * 11}), [-0.1, -0.09] * 6)["accepted"], True)
+            for first, second in ((0.49, 0.75), (0.4, 0.615)):  # near one of the two lines ten answers might have been others: their gains do not count, and two are too few
+                near = lambda n: table.assign(**{"fit first": [first] * n + [0.4] * (13 - n), "fit second": [second] * n + [0.75] * (13 - n)})
+                r = read(near(10), [-0.1, -0.09] * 6)
+                self.assertEqual((len(r["close to the line"]), r["on - off, T"]["upper"] < 0, r["better"], r["accepted"]), (10, True, False, False))
+                self.assertEqual(read(near(2), [-0.1, -0.09] * 6)["accepted"], True)
 
 
 if __name__ == "__main__":
