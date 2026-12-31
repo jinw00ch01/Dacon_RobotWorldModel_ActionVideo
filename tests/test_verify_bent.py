@@ -23,13 +23,14 @@ from wmgen.c3 import hold, which_check
 
 ROBOT = "bensprenger/right_arm_p_brick_in_box_with_y_noise_v0"
 YES, NO, CLOSE = [[0.4, 0.05], [0.72, 0.05]], [[0.6, 0.05], [0.5, 0.05]], [[0.4, 0.05], [0.61, 0.05]]
+BOTH = [[0.58, 0.05], [0.8, 0.05]]  # one robot twice, in the two halves of a stereo picture
 
 
 class RulesTest(unittest.TestCase):
     def test_the_registered_numbers(self):
         """They are written in wmgen and here, both from the text."""
         self.assertEqual(vb.RULE, {"near": which_check.NEAR, "right": which_check.BENT_RIGHT, "times": which_check.BENT_TIMES, "sure": which_check.SURE,
-                                   "clearly": which.CLEARLY, "as_big": which.AS_BIG, "close": which_check.CLOSE})
+                                   "alike": which.ALIKE, "clearly": which.CLEARLY, "as_big": which.AS_BIG, "close": which_check.CLOSE})
         self.assertEqual(vb.rule({})["hold"], {"wider": hold.WIDER, "share": hold.SHARE, "near": hold.NEAR, "same": hold.SAME})
         self.assertEqual(wh.hashlib.sha256(Path(vb.WINDOWS).read_bytes().replace(b"\r\n", b"\n")).hexdigest(), vb.LISTED)
         w = wh.windows(vb.WINDOWS)
@@ -37,13 +38,22 @@ class RulesTest(unittest.TestCase):
         self.assertFalse(set(zip(w.robot, w.episode_index)) & set(zip(*(wh.windows(Path(vb.WINDOWS).with_name("holdout_v1_val_windows.csv"))[k] for k in ("robot", "episode_index")))))
 
     def test_the_same_choice_as_the_generator(self):
-        rng, seen = np.random.default_rng(0), set()
-        for _ in range(300):
+        """And the same windows in which the choice is close."""
+        rng, seen, said = np.random.default_rng(0), set(), {}
+        for n in range(300):
             fits = [(float(a), float(b)) for a, b in zip(rng.uniform(0.3, 0.8, 2), rng.choice([0.01, 0.02, 0.05], 2))]
             self.assertEqual(vb.second(fits), which.second_moves(fits))
             seen.add((vb.second(fits), vb.ahead(fits) > 0))
+            said[f"which_{n:06d}"] = {"robot": ROBOT, "episode": n, "first": 200.0, "second": 10.0, "fit first": fits[0][0], "fit second": fits[1][0],
+                                      "moves": "second" if vb.second(fits) else "first", "sure": vb.second(fits, vb.RULE["close"])}
         self.assertEqual(len(seen), 3)
-        self.assertEqual([vb.second(YES, 0.02), vb.second(CLOSE), vb.second(CLOSE, 0.02)], [True, True, False])
+        said = pd.DataFrame.from_dict(said, orient="index")
+        changed = said[said.moves == "second"]
+        theirs = which_check.read(said, {"v": pd.Series(-0.1, changed.index)}, which_check.BENT_RIGHT, which_check.BENT_TIMES)["close to the line"]
+        self.assertEqual(theirs, sorted(changed.index[~changed.sure]))
+        self.assertTrue(4 < len(theirs) < len(changed) - 4)
+        self.assertEqual([vb.second(YES, 0.02), vb.second(CLOSE), vb.second(CLOSE, 0.02), vb.second(BOTH)], [True, True, False, False])
+        self.assertEqual([vb.second([[x, 0.05], [0.9, 0.05]], 0.02) for x in (0.47, 0.49, 0.51)], [True, False, False])
 
     def test_the_same_verdict_as_the_check(self):
         """For the answers of the generator alone. Ours have to pass the first condition too."""
@@ -66,13 +76,25 @@ class RulesTest(unittest.TestCase):
             self.assertFalse(vb.judge({"generator, usual": asked, "ours, usual": asked[:0]}, gain, episode, [])["accepted"])
         self.assertEqual(len(set(seen)), 4)
 
+    def test_the_same_places_as_the_check(self):
+        """The robot's own camera was found with the usual joints, the two arms with those that are asked for."""
+        known, a = vr.fits()[ROBOT], np.random.default_rng(0).normal([0, 120, 120, 50, 0, 10], 5, (16, 6)).astype(np.float32)
+        other = lambda c: which_check.measured(c) + torch.tensor([10.0, 0, 0, 0, 0, 0])  # counts the first joint from another zero
+        arms = [known, {**known, "zero": [known["zero"][0] - 10, *known["zero"][1:]]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            np.save(path := Path(tmp) / "a.npy", a)
+            for by, near in ((None, 0), (other, 1)):
+                ours, theirs = wh.places(a, arms, known, by), which_check.where({**arms[0], "second": arms[1]}, path, known, *([by] if by else []))
+                np.testing.assert_allclose(ours, theirs, atol=0.06)
+                self.assertEqual([x < 0.1 for x in ours], [near == 0, near == 1])
+
     def test_what_moves_follows_from_the_rule(self):
         far = {"camera": [0.0] * 7, "zero": [0.0] * 6, "used": 9}
         one = lambda fits, moves, used=9: {**far, "used": used, "fits": fits, "second": far if fits else None, "moves": moves}
         good = {"a": one(YES, "second"), "b": one(NO, "first"), "c": one([], "first", 3), "d": one([[0.4, 0.05], [0.6, 0.05]], "second"), "e": one([[0.4, 0.05], [0.6, 0.05]], "first"),
                 "f": one([[0.4, 0.05], [0.9, 0.01]], "first")}  # d and e: rounded to the line itself; f: what is left of the first arm
         self.assertEqual(vb.check_found(good, "usual"), [])
-        for bad in (one(YES, "first"), one(NO, "second"), one([], "second"), one(YES, "second", 4), {**one(YES, "second"), "second": None}, {**one([], "first"), "second": far}, one(good["f"]["fits"], "second")):
+        for bad in (one(YES, "first"), one(NO, "second"), one(BOTH, "second"), one([], "second"), one(YES, "second", 4), {**one(YES, "second"), "second": None}, {**one([], "first"), "second": far}, one(good["f"]["fits"], "second")):
             self.assertIn("in 1 windows, e.g. ['x']", vb.check_found({**good, "x": bad}, "usual")[0])
 
     def test_our_own_look(self):
@@ -92,6 +114,16 @@ class RulesTest(unittest.TestCase):
                 one = vb.answers(looker, None, np.ones((480, 640, 3), np.uint8), q)
             self.assertEqual((one["fits"], seeds, [r["used"] for r in one["arms"]]), ([says] * times, list(range(times)), [9, used]))
             self.assertEqual((pictures[0].shape, pictures[1] is small), ((480, 640, 3), True))
+
+    def test_a_look_that_goes_on(self):
+        """What was found is not looked for again. The model is brought there as often as the rule asks for now."""
+        q, arm = torch.zeros(6, dtype=torch.float64), {"camera": [1.0] * 7, "zero": [0.0] * 6, "used": 9}
+        for fits, more in (([YES], 0), ([CLOSE], vb.SEEDS - 1), ([CLOSE] * vb.SEEDS, 0), ([BOTH], 0), ([[[0.52, 0.05], [0.9, 0.05]]], vb.SEEDS - 1), ([], 1)):
+            seeds = []
+            with mock.patch.multiple(solid, align=lambda *_, seed, **how: seeds.append(seed), agreement=lambda *_: [tuple(x) for x in YES]):
+                one = vb.answers(None, None, None, q, {"arms": [arm, arm], "fits": fits})
+            self.assertEqual((one["fits"], seeds, one["arms"]), (fits + [YES] * more, list(range(len(fits), len(fits) + more)), [arm, arm]))
+            self.assertFalse(vb.missing(**one))
 
 
 class FlowTest(unittest.TestCase):
@@ -143,14 +175,15 @@ class FlowTest(unittest.TestCase):
         (self.root / "run" / "finder.pt").write_text("finder")
 
     def run_it(self, change=None, seen=None, rounded=None):
-        """-> exit code, report, the settings that were asked for. change: of the lead's files after they were written; seen: what we find, both times;
-        rounded: and with a network that rounds, where we look again"""
+        """-> exit code, report, the settings that were asked for. change: of the lead's files after they were written; seen: what we find, by window,
+        and by (window, kind of joints) where that matters; rounded: and with a network that rounds, where we look again"""
         self.write()
         if change:
             change()
-        wants, order = [], iter([i for i in self.names for _ in vb.KINDS])
+        wants, order, seen = [], iter([(i, kind) for i in self.names for kind in vb.KINDS]), seen or self.seen
         scores = {(way, m): pd.DataFrame({"T": self.gain * (way == "on") + 0.3}) for way in ("on", "off") for m in vs.IDMS}
-        ours = lambda looker, *_: copy.deepcopy(rounded if looker.rounds else (seen or self.seen)[next(order)])
+        mine = lambda i, kind: seen.get((i, kind), seen[i])
+        ours = lambda looker, *_: copy.deepcopy(rounded if looker.rounds else mine(*next(order)))
         with mock.patch.multiple(vb, tools=lambda: (mock.Mock(rounds=False), None), ways=lambda: dict.fromkeys(vb.KINDS), answers=ours, SEEN=str(self.root / "seen.json"), REPORT=str(self.root / "bent.json"), FILES={vb.SOLID: "x"}), \
              mock.patch.multiple(wh, windows=lambda _: self.w.assign(robot=ROBOT), MODEL=str(self.root / "run" / "a.pt"), recorded=lambda w: (self.pictures[w.name], self.actions[w.name])), \
              mock.patch.multiple(vr, check_finder=lambda p: [], sha256=lambda p: "x", the_finder=lambda: str(self.root / "run" / "finder.pt")), \
@@ -175,7 +208,7 @@ class FlowTest(unittest.TestCase):
         self.assertAlmostEqual(v["T_without_unsure"]["mean"], self.gain.drop(self.names[2]).sum() / 10)
         ours = report["ours"]["usual"]
         self.assertEqual((ours["asked"], ours["the generator asked"], ours["rounding"], ours["other"]), (12, 12, [], []))
-        self.assertEqual({k: round(x, 6) for k, x in ours["difference of the correlations, from the generator's"].items()}, {"median": 0.0, "largest": 0.11, "above CLOSE": 1})
+        self.assertEqual({k: round(x, 6) for k, x in ours["how far the lines are passed, from the generator's"].items()}, {"median": 0.0, "largest": 0.09, "above CLOSE": 1})
         (asked, want), (on, _), (off, last) = wants
         self.assertEqual((asked, on, off, want["guidance"], last["guidance"], "which_arm" in last), ("r1n", "on", "off", 0, 2, False))
         self.assertEqual((want["which_arm"]["second"], want["which_arm"]["two"]), (self.names[:10], self.names[:12]))
@@ -217,6 +250,9 @@ class FlowTest(unittest.TestCase):
         self.assertAlmostEqual(v["T_without_unsure"]["mean"], self.gain.drop(unsure).sum() / 10)
         self.assertEqual(["the lead accepts the rule, we do not" in p for p in report["problems"]], [False, False, True])
         self.assertTrue(all("3 of 14 pictures have another answer here" in p for p in report["problems"][:2]))
+        close = {**self.seen[names[2]]}
+        self.assertEqual(self.again(seen={**self.seen, (names[4], "network"): close})[1]["unsure"], [names[2]])  # the videos were made with the usual joints
+        self.assertEqual(self.again(seen={**self.seen, (names[4], "usual"): close})[1]["unsure"], [names[2], names[4]])
         report = self.again(seen=some, rounded=self.seen[names[0]])[1]  # what the GPU rounds explains them, but they stay unsure
         self.assertEqual((report["ours"]["usual"]["rounding"], report["ours"]["usual"]["other"], report["unsure"], len(report["problems"])), (names[3:6], [], unsure, 1))
 
