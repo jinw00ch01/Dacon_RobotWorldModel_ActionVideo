@@ -53,15 +53,20 @@ def claim(folder: Path, run_args: dict, write: bool = True) -> None:
         record.write_text(json.dumps(run_args, indent=1))
 
 
-def gen_anchor(generator: str, adapter: Path, root: Path, out: Path, flags: list[str]) -> tuple[Path, Path]:
+def anchor_name(detail: float = 0.0) -> str:
+    return f"anchor_t{THRESHOLD}" + (f"_detail{detail:g}" if detail else "")
+
+
+def gen_anchor(generator: str, adapter: Path, root: Path, out: Path, flags: list[str], detail: float = 0.0) -> tuple[Path, Path]:
     """-> (raw videos, t20-anchored videos). What the generator lists as "finished" in its gen_stats.json are final videos of an
-    earlier submission: they get no second anchor."""
+    earlier submission: they get no second anchor. detail: see wmgen.anchor."""
     n = len(list((root / "images").glob("*.png")))
-    raw, anchored = out / "raw" / "videos", out / f"anchor_t{THRESHOLD}" / "videos"
+    raw, anchored = out / "raw" / "videos", out / anchor_name(detail) / "videos"
     if n_mp4(raw) < n:
         run(generator, "--adapter", str(adapter), "--eval-root", str(root), "--out", str(raw), *flags)
     if n_mp4(anchored) < n:
-        run("wmgen.apply_anchor", "--pred", str(raw), "--eval-root", str(root), "--out", str(anchored), "--threshold", THRESHOLD)
+        run("wmgen.apply_anchor", "--pred", str(raw), "--eval-root", str(root), "--out", str(anchored), "--threshold", THRESHOLD,
+            *(["--detail-sigma", f"{detail:g}"] if detail else []))
     stats = raw.parent / "gen_stats.json"
     for name in json.loads(stats.read_text(encoding="utf-8")).get("finished", []) if stats.exists() else []:
         shutil.copyfile(raw / f"{name}.mp4", anchored / f"{name}.mp4")
@@ -98,6 +103,7 @@ def main() -> None:
     ap.add_argument("--true-angles", action="store_true")
     ap.add_argument("--judged-only", action="store_true")
     ap.add_argument("--first-from", type=Path, nargs=2, metavar=("GATE", "SUBMISSION"), default=None)
+    ap.add_argument("--anchor-detail", type=float, default=0.0, metavar="PIXELS", help="detail_sigma of the t20 anchor (wmgen.anchor)")
     ap.add_argument("--out", type=Path, default=SH / "v5_gates")
     ap.add_argument("--submission", type=Path, default=SH / "submissions" / "sub8")
     args = ap.parse_args()
@@ -109,7 +115,8 @@ def main() -> None:
         raise SystemExit("--first-from is for videos that are drawn twice (--again)")
     run_args = {"soup": str(args.soup), "gen_flags": args.gen_flags, "generator": args.generator,
                 **({"true_angles": True} if args.true_angles else {}), **({"judged_only": True} if args.judged_only else {}),
-                **({"first_from": [str(f) for f in args.first_from]} if args.first_from else {})}
+                **({"first_from": [str(f) for f in args.first_from]} if args.first_from else {}),
+                **({"anchor_detail": args.anchor_detail} if args.anchor_detail else {})}
     claim(args.submission, run_args, write=False)  # stop now rather than after the gate
     claim(args.out, run_args)
     parts = [p for p in PARTS if p[0] not in NOT_JUDGED] if args.judged_only else PARTS
@@ -118,7 +125,7 @@ def main() -> None:
         take_first(args.first_from[0], args.out, run_args, [p[0] for p in parts])
     for part, root, targets, abs_mode in parts:
         part_flags = flags if abs_mode is None else [*flags, "--abs-mode", abs_mode]  # argparse takes the last one
-        raw, anchored = gen_anchor(args.generator, args.soup, root, args.out / part, part_flags)
+        raw, anchored = gen_anchor(args.generator, args.soup, root, args.out / part, part_flags, args.anchor_detail)
         score(anchored, targets, args.out, f"{part}_v5")
         score(raw, targets, args.out, f"{part}_v5raw")
     run("wmgen.v5_gate", "--dir", str(args.out), *([] if args.generator == GENERATOR else ["--net-blowups"]),
@@ -130,10 +137,10 @@ def main() -> None:
     claim(args.submission, run_args)
     if args.first_from:
         take_first(args.first_from[1], args.submission, run_args)
-    raw, anchored = gen_anchor(args.generator, args.soup, EVAL, args.submission, flags)
+    raw, anchored = gen_anchor(args.generator, args.soup, EVAL, args.submission, flags, args.anchor_detail)
     anchor = verdict["anchor_choice"]["anchor"]
     videos = raw if anchor == "none" else anchored
-    tag = "_".join(Path(f).stem if "/" in f else f.lstrip("-") for f in flags) + ("_noanchor" if anchor == "none" else f"_anchor_t{THRESHOLD}")
+    tag = "_".join(Path(f).stem if "/" in f else f.lstrip("-") for f in flags) + ("_noanchor" if anchor == "none" else f"_{anchor_name(args.anchor_detail)}")
     csv = args.submission / f"submission_{args.submission.name}_{tag}.csv"
     if not csv.exists():
         run("wmgen.make_kit_csv", "--videos", str(videos), "--out", str(csv))

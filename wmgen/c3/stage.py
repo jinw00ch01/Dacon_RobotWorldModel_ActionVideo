@@ -16,6 +16,7 @@ The adapter says how its actions go in: one that gets the gripper's path is judg
 --again: every video is drawn twice (wmgen.c3.gen, docs/STATUS.md 60). --again-adapter: the second time with these weights.
 --again-guidance, --again-against: how strongly the second drawing is guided, and away from what.
 --first-from GATE SUBMISSION: the first time was done already, by an earlier run with the same model and settings (wmgen.v5_run).
+--anchor-detail: the anchor takes only detail finer than this from the given picture (wmgen.anchor), in the gate and in the eval build.
 --steps, --judged-only: a shorter gate, with fewer steps of the sampler and without the two sets that nothing depends on (wmgen.v5_gate).
 
 python -m wmgen.c3.stage --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0064000.pt --out C:/Dacon/WM_Shared/c3_gates/n1 \
@@ -108,6 +109,7 @@ def main() -> None:
     ap.add_argument("--again-guidance", type=float, default=0.0)
     ap.add_argument("--again-against", type=Path, default=None)
     ap.add_argument("--first-from", type=Path, nargs=2, metavar=("GATE", "SUBMISSION"), default=None)
+    ap.add_argument("--anchor-detail", type=float, default=0.0, metavar="PIXELS")
     ap.add_argument("--steps", type=int, default=int(FLAGS[1]))
     ap.add_argument("--judged-only", action="store_true")
     args = ap.parse_args()
@@ -138,6 +140,8 @@ def main() -> None:
         rule.append("--judged-only")
     if args.first_from:
         rule += ["--first-from", *map(str, args.first_from)]
+    if args.anchor_detail:
+        rule += ["--anchor-detail", f"{args.anchor_detail:g}"]
     g = args.guidance
     if g is None:
         folder = args.out.with_name(args.out.name + "_guidance")
