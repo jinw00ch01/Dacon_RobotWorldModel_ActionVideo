@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -9,7 +11,7 @@ import numpy as np
 import torch
 
 from tests.test_v5_gate import scores
-from tools.verify import verify_rough, verify_stage as vs
+from tools.verify import verify_rough, verify_stage as vs, verify_which
 from wmgen import v5_gate
 from wmgen.c3 import stage
 from wmgen.mirrored import turn_round
@@ -315,7 +317,8 @@ class WholeCheckTest(unittest.TestCase):
                 return {(a, m): scores(n).set_index("sample_id").drop(columns="user").assign(T=self.T.get(a, 0), visual=0.1) for a in arms for m in vs.IDMS}
 
             base = {p: {m: scores(n).set_index("sample_id").drop(columns="user").assign(T=0.2, visual=0.1) for m in vs.IDMS} for p, n in (("full", 192), ("shift", 64), ("rel", 64))}
-            settings = lambda folder, model, want, *_: compared.append((want["guidance"], want["abs_mode"], want["adapter_clips"], *(want.get(k.split("=")[0]) for k in expect), *([want.get("reader_weight")] if "--steer" in beat else []))) or []
+            settings = lambda folder, model, want, *_: compared.append((want["guidance"], want["abs_mode"], want["adapter_clips"], *(want.get(k.split("=")[0]) for k in expect), *([want.get("reader_weight")] if "--steer" in beat else []),
+                                                                     *([want.get("judge")] if "--ask" in beat else []))) or []
             beside = lambda found, name: {"name": name, "R1": {"192": {"n": 192, "T": {"mean": against[0]}, "followed": against[1]}, "128": {"n": 128, "T": {"mean": outside}}}}
             command = ["verify_stage.py", "--gate", str(gate), "--submission", str(sub), "--adapter", str(run / "a.pt"), "--sweep", str(sweep), "--net-blowups", *beat,
                        "--expect", "size=[256, 320]", "shift=5.0", "adapter_clips=64000", *expect, "--trained", *(f"{k}={json.dumps(v)}" for k, v in self.TRAINED.items())]
@@ -385,6 +388,32 @@ class WholeCheckTest(unittest.TestCase):
         for other in (self.FLAGS, flags.replace("v2", "v1"), flags[:-1] + "1", flags + " --reader-limit 1"):
             self.assertEqual(len(self.check(beat=steer, flags=other)[1]["problems"]), 1, other)
         self.assertEqual(len(self.check(flags=flags)[1]["problems"]), 1)  # nobody has registered a reader
+
+    def test_a_candidate_whose_model_was_asked(self):
+        """STATUS 56: which of two arms moves. The guidance was chosen without that, and nobody uses it unless our own check has accepted it."""
+        flags, looked, says = self.FLAGS + " --judge j1 --ask-model", [], []
+
+        def look(folder, root, notes):
+            looked.append(root)
+            if notes is not None:
+                notes["n"] = 1
+            return []
+
+        with mock.patch.multiple(verify_which, rule=lambda: {"judge": "j1.pt", "asked": {"seeds": 8}}, check_asked=look,
+                                 may_ask=lambda model, want: says and [f"{want['guidance']} {want.get('reader_weight')}"]):
+            code, report, _, compared = self.check(beat=("--ask",), flags=flags)
+            self.assertEqual((code, report["problems"], report["state"]), (0, [], "done"))
+            self.assertEqual([x[3] for x in compared], [None] * 4 + ["j1.pt"] * 5)
+            self.assertEqual(looked, [vs.FULL, vs.D1, vs.SUB64, vs.NEW64, vs.EVAL])
+            self.assertEqual(report["asked"], {part: {"n": 1} for part in ("full", "shift", "rel", "newer")})  # nothing of the eval clips
+            for other in (self.FLAGS, flags.replace(" --ask-model", ""), flags.replace("j1", "j2")):
+                self.assertEqual(len(self.check(beat=("--ask",), flags=other)[1]["problems"]), 1, other)
+            self.assertEqual(len(self.check(flags=flags)[1]["problems"]), 1)  # not without the option
+            says.append(True)
+            both = ("--ask", "--steer", "C:/r.pt", "3")
+            self.assertEqual(self.check(beat=both, flags=flags + " --reader C:/r.pt --reader-weight 3")[1]["problems"], ["2 3.0"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()), mock.patch.object(vs.sys, "argv", ["x", "--gate", "g", "--submission", "s", "--ask"]):
+            vs.main()
 
     def test_a_setting_that_the_text_says(self):
         """R1n gets the commands as numbers, though the rule of R1 leaves them out: what the text says is given to every comparison."""

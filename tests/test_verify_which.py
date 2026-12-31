@@ -129,18 +129,20 @@ class FlowTest(unittest.TestCase):
         (self.root / "run").mkdir()
         (self.root / "run" / "finder.pt").write_text("finder")
 
-    def run_it(self, change=None, seen=None):
-        """-> exit code, report, the settings that were asked for. change: of the lead's files after they were written; seen: of what we find"""
+    def run_it(self, change=None, seen=None, rounded=None):
+        """-> exit code, report, the settings that were asked for. change: of the lead's files after they were written; seen: of what we find;
+        rounded: by how much the second arm is preferred by a network that rounds, where we look again"""
         self.write()
         if change:
             change()
         wants, order = [], iter(self.w.index)
         same = lambda t: pd.DataFrame({"T": t})
-        answer = lambda *_: (i := next(order)) and (*({**a, "camera": torch.tensor(a["camera"]), "zero": torch.tensor(a["zero"]), "used": torch.ones(a["used"])} for a in self.arms), (seen or self.better)[i])
+        ours = lambda better: (*map(wh.answer, self.arms), better)
         scores = {(way, m): same(self.gain * (way == "on") + 0.3) for way in ("on", "off") for m in vs.IDMS}
         with mock.patch.multiple(wh, windows=lambda: self.w.assign(robot=ROBOT), SWEEP=str(self.root / "sweep"), MODEL=str(self.root / "run" / "a.pt"), SEEN=str(self.root / "seen.json"),
                                  REPORT=str(self.root / "which.json"), recorded=lambda w: (self.pictures[w.name], self.actions[w.name])), \
-             mock.patch.multiple(vr, careful=lambda *_: None, two_answers=answer, check_finder=lambda p: [], check_judge=lambda p: [], sha256=lambda p: "x",
+             mock.patch.multiple(vr, careful=lambda *_: None, two_answers=lambda *_: ours((seen or self.better)[next(order)]), rounded_answers=lambda *_: ours([rounded]),
+                                 check_finder=lambda p: [], check_judge=lambda p: [], sha256=lambda p: "x",
                                  the_finder=lambda: str(self.root / "run" / "finder.pt")), \
              mock.patch.multiple(vs, SCORES=str(self.root), wait=lambda find: find() or self.fail("nothing to wait for"), give_back=lambda: None, trained_with=lambda p: {},
                                  check_settings=lambda folder, model, want, *_: wants.append((folder, want)) or [], score=lambda *_: scores), \
@@ -161,6 +163,17 @@ class FlowTest(unittest.TestCase):
         self.assertEqual((asked, want["guidance"], want["moves"], len(want["second"])), (str(self.made), 0, {"first": names[4:5], "second": names[:3], "both": names[3:4]}, 5))
         self.assertEqual((Path(on).name, Path(off).name, last["guidance"], "reader" in last), ("on", "off", 1, False))
 
+    def steered(self, weight):
+        return f"--reader {wh.STEERED[0]['reader']} --reader-weight {weight}"
+
+    def test_videos_that_were_steered(self):
+        """The model thread decides on that by its own numbers (STATUS 53). Ours are written down beside them."""
+        change = lambda: (self.made / "check.json").write_text(json.dumps({**json.loads((self.made / "check.json").read_text()), "flags": self.steered(3)}))
+        code, report, wants = self.run_it(change)
+        self.assertEqual((code, report["problems"], report["settings"]), (0, [], {**wh.STEERED[1], "guidance": 1, "size": [256, 320]}))
+        self.assertEqual([want.get("reader_weight") for _, want in wants], [None, 3.0, 3.0])
+        self.assertEqual(report["for_information"]["reader_weight that our own steering test has chosen"], "not there")
+
     def test_what_is_wrong(self):
         names = list(self.w.index)
 
@@ -179,7 +192,9 @@ class FlowTest(unittest.TestCase):
                  "were not made with the cameras": edit("off/known.json off/raw/cameras.json", lambda x: x[names[0]].update(moves="second")),
                  "held places": edit("on/raw/cameras.json", lambda x: x[names[0]].update(held=3)),
                  "chosen was": edit("check.json", lambda x: x.update(guidance=2)),
-                 "our own steering test": edit("check.json", lambda x: x.update(flags="--reader C:/r.pt --reader-weight 1")),
+                 "nobody has registered": edit("check.json", lambda x: x.update(flags="--reader C:/r.pt --reader-weight 1")),
+                 "reader-weight 2', which nobody": edit("check.json", lambda x: x.update(flags=self.steered(2))),
+                 "--reader-limit 1', which nobody": edit("check.json", lambda x: x.update(flags=self.steered(3) + " --reader-limit 1")),
                  "the first condition": edit("check.json", lambda x: x["moves, and which one was right"]["second"].update({"the first": 1})),
                  "the second condition: mean": edit("check.json", lambda x: x["on - off, T"].update(mean=-0.02)),
                  "the verdict: better": edit("check.json", lambda x: x.update(better=False))}
@@ -191,16 +206,60 @@ class FlowTest(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertEqual([words in p for p in report["problems"]], [True], report["problems"])
 
+    def test_who_may_use_the_rule(self):
+        settings = {"guidance": 1, "size": [256, 320], **vs.pushed("C:/r.pt", 3)}
+        good = {"state": "done", "problems": [], "judge_sha256": "x", "verdict": {"accepted": True}, "settings": settings}
+        with mock.patch.multiple(wh, REPORT=str(self.root / "which.json"), MODEL="C:/a.pt"), mock.patch.object(vr, "sha256", lambda p: "x"):
+            self.assertIn("has not accepted it", wh.may_ask("C:/a.pt", settings)[0])  # there is no report yet
+            for change, want, n in (({}, {}, 0), ({"verdict": {"accepted": False}}, {}, 1), ({"state": "waiting for the videos"}, {}, 1), ({"judge_sha256": "y"}, {}, 1),
+                                    ({"problems": ["one"]}, {}, 1), ({}, {"guidance": 2}, 1), ({}, {"size": [384, 480]}, 1), ({}, {"reader_weight": 1.0}, 1),
+                                    ({"settings": {"guidance": 1, "size": [256, 320]}}, {}, 1), ({}, {"adapter_clips": 64000}, 0)):
+                (self.root / "which.json").write_text(json.dumps({**good, **change}))
+                self.assertEqual(len(wh.may_ask("C:/a.pt", {**settings, **want})), n, (change, want))
+            (self.root / "which.json").write_text(json.dumps(good))
+            self.assertIn("another model", " ".join(wh.may_ask("C:/r3.pt", settings)).replace("for another", "another"))
+
+    def test_the_videos_of_a_candidate(self):
+        """What its files say of the clips, and what our own look at the pictures says. Of the eval clips nothing is told but that something is wrong."""
+        raw, names = self.root / "set" / "raw", list(self.w.index)
+        raw.mkdir(parents=True)
+
+        def problems(root="r", looked=(), cameras=None, **changed):
+            (raw / "cameras.json").write_text(json.dumps(cameras or self.found))
+            (raw / "gen_stats.json").write_text(json.dumps({**wh.named(self.found), **changed}))
+
+            def look(folder, root, judge, made, notes, may_differ):
+                self.assertEqual((notes is None, may_differ), (True, 0.25) if root == vs.EVAL else (False, 0.1))
+                print("two arms in 5 clips")
+                if notes is not None:
+                    notes["n"] = 5
+                return list(looked), []
+
+            with mock.patch.object(vr, "two_arms", look), contextlib.redirect_stdout(io.StringIO()) as out:
+                return wh.check_asked(str(self.root / "set"), root, notes := {}), out.getvalue(), notes
+
+        self.assertEqual(problems(), ([], "two arms in 5 clips\n", {"n": 5}))
+        self.assertEqual(problems(vs.EVAL), ([], "", {}))
+        other = {**self.found, names[4]: {**self.found[names[4]], "moves": "second"}}
+        for change in ({"looked": ["2 pictures"]}, {"second": names[:2]}, {"moves": {}}, {"cameras": other}):
+            (bad,), *_ = problems(**change)
+            (hidden,), shown, _ = problems(vs.EVAL, **change)
+            self.assertEqual((shown, any(c.isdigit() for c in hidden.rsplit(": ", 1)[1])), ("", False))
+            self.assertNotEqual(bad, hidden)
+
     def test_another_answer(self):
         """A window that we would not ask about is split, and if there are many of them something is wrong."""
         names, no = list(self.w.index), np.full(11, -1.0)
-        code, report, _ = self.run_it(seen={**self.better, names[0]: no})
-        self.assertEqual((code, report["ours"]["split"], report["ours"]["another_answer"]), (0, [names[0], names[2]], names[:1]))
-        shutil.rmtree(self.root)
-        self.root.mkdir()
-        code, report, _ = self.run_it(seen={**self.better, names[0]: no, names[5]: -no})
-        self.assertEqual((code, report["ours"]["split"], len(report["problems"])), (1, [names[0], names[2]], 1))
-        self.assertIn("2 of 6 pictures have another answer", report["problems"][0])
+        both = {**self.better, names[0]: no, names[1]: no}
+        for seen, rounded, code, rounding, other in (({**self.better, names[0]: no}, -1.0, 0, names[2:3], names[:1]), (both, -1.0, 1, names[2:3], names[:2]),
+                                                     (both, 1.0, 0, names[:3], [])):  # the last: what the GPU rounds explains them, but they stay split
+            shutil.rmtree(self.root)
+            self.root.mkdir()
+            got, report, _ = self.run_it(seen=seen, rounded=rounded)
+            ours, problems = report["ours"], report["problems"]
+            self.assertEqual((got, ours["rounding_decides"], ours["another_answer"], len(problems)), (code, rounding, other, code))
+            self.assertEqual(ours["split"], names[:3] if seen is both else [names[0], names[2]])
+            self.assertTrue(all("2 of 6 pictures have another answer" in p for p in problems))
 
 
 if __name__ == "__main__":
