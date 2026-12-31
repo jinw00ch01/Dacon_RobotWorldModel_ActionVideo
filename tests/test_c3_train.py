@@ -229,7 +229,7 @@ class TrainAndGenerateTest(unittest.TestCase):
         asked = []
 
         class Looker:
-            def __init__(self, path, device, judge=None):
+            def __init__(self, path, device, judge=None, bent=None):
                 self.path = path
 
             def __call__(self, picture, q):
@@ -266,13 +266,15 @@ class TrainAndGenerateTest(unittest.TestCase):
 
         # a judge lets a second arm move in the rough video of the second clip
         class Pair:
-            def __init__(self, path, device, judge=None):
-                self.judge, self.asked = judge, 0
+            def __init__(self, path, device, judge=None, bent=None):
+                self.judge, self.bent, self.asked = judge, bent, 0
 
             def __call__(self, picture, q):
                 self.asked += 1
                 r = {"camera": torch.tensor(camera), "zero": torch.zeros(6), "cost": torch.tensor(1.0), "used": torch.ones(9)}
                 other = {**r, "camera": r["camera"] + torch.tensor([0, 0, 0, 0, 0.3, 0, 0])} if self.asked == 2 else None
+                if self.bent is not None:
+                    return {**r, "fits": [(0.4, 0.1), (0.8, 0.1)] if other else [], "second": other, "moves": "second" if other else "first"}
                 return r if self.judge is None else {**r, "scores": [0.0, 1.0 if other else -1.0], "second": other}
 
         (self.root / "judge.pt").write_text("a network")
@@ -308,7 +310,20 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual([video("asked2", i) == video("known", i) for i in range(3)], [True] * 3)
         with self.assertRaisesRegex(SystemExit, "--ask-model needs"), mock.patch.object(sys, "argv", [*argv, "--ask-model"]):
             gen.main()
+
+        # or the solid model says it, and the same arm moves and the same one is held
+        save_solid(self.root / "arm.npz")
+        by_model = ["--which-arm", str(self.root / "arm.npz")]
+        with self.assertRaisesRegex(SystemExit, "cameras that are known"), mock.patch.object(sys, "argv", [*argv, *by_model]):
+            gen.main()
         argv[argv.index("--cameras") : argv.index("--cameras") + 2] = ["--finder", str(self.root / "judge.pt")]
+        argv[argv.index("--out") + 1] = str(self.root / "bent" / "videos")
+        with mock.patch.object(sys, "argv", [*argv, *by_model]), mock.patch.object(guide.look, "Looker", Pair):
+            gen.main()
+        self.assertEqual([video("asked2", i) == video("bent", i) for i in range(3)], [True] * 3)
+        stats, name = json.loads((self.root / "bent" / "gen_stats.json").read_text())["which_arm"], hashlib.sha256((self.root / "arm.npz").read_bytes()).hexdigest()
+        self.assertEqual((stats["two"], stats["second"], stats["solid_sha256"]), (["sample_1"], ["sample_1"], name))
+        self.assertEqual({n: r["moves"] for n, r in json.loads((self.root / "bent" / "cameras.json").read_text()).items()}, {"sample_0": "first", "sample_1": "second", "sample_2": "first"})
 
         # every video drawn twice: as before, and again larger from a noise level of that, with what was found the first time
         def run(module, *a):

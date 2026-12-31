@@ -24,6 +24,7 @@ the offset set and the relative route take the zero points away, so both are gen
 instead holdout_v1_sub64_newer, the 64 windows with their commands written the way newer LeRobot versions count, which
 the pipeline has to recognize and rewrite: mean dT(idm_v2) <= G2_MAX_DT against the model's own videos of the same windows.
 PASS = G1 and this G2, with the two other sets complete.
+--judged-only beside it: these two sets were not made, because nothing depends on them, and PASS = G1 and this G2.
 
 python -m wmgen.v5_gate --dir C:/Dacon/WM_Shared/v5_gates
 """
@@ -46,6 +47,7 @@ G3_MAX_DT = 0.02
 ANCHOR_MARGIN = 0.003
 DINO_BLOWUP = 0.15
 IDMS = ("idm_v2", "idm_v1")
+NOT_JUDGED = ("shift", "rel")  # by --true-angles
 D1 = SH / "d1_shift"
 
 
@@ -73,7 +75,7 @@ def side_set(d: Path, name: str, reference: Path, max_dt: float) -> dict:
     return {**g, "pass": bool(g["idm_v2"]["n"] == 64 and g["idm_v2"]["dT"] <= max_dt)}
 
 
-def gate(d: Path, net_blowups: bool = False, true_angles: bool = False) -> dict:
+def gate(d: Path, net_blowups: bool = False, true_angles: bool = False, judged_only: bool = False) -> dict:
     choice = anchor_choice(d)
     sfx = choice["suffix"]
     g1 = {idm: summary(diff(per_window(d / f"full_v5{sfx}_{idm}.csv"), baseline_full(idm))) for idm in IDMS}
@@ -85,13 +87,13 @@ def gate(d: Path, net_blowups: bool = False, true_angles: bool = False) -> dict:
     rel = side_set(d, f"rel_v5{sfx}", D1 / "rel_16k", G3_MAX_DT)
     if true_angles:
         G2 = side_set(d, f"newer_v5{sfx}", d / f"full_v5{sfx}", G2_MAX_DT)
-        complete = all(s.get("idm_v2", {}).get("n") == 64 for s in (shift, rel))
+        complete = judged_only or all(s.get("idm_v2", {}).get("n") == 64 for s in (shift, rel))
         sets = {"G2": G2, "not_judged": {"offset_set": shift, "relative_route": rel}, "PASS": G1["pass"] and G2["pass"] and complete}
     else:
         sets = {"G2": shift, "G3": rel, "PASS": G1["pass"] and shift["pass"] and rel["pass"]}
     thresholds = {k: v for k, v in globals().items() if k.isupper() and isinstance(v, (int, float))}
     return {"anchor_choice": choice, "G1": G1, **sets,
-            "thresholds": {**thresholds, "net_blowups": net_blowups, "true_angles": true_angles},
+            "thresholds": {**thresholds, "net_blowups": net_blowups, "true_angles": true_angles, **({"judged_only": True} if judged_only else {})},
             "bootstrap": BOOTSTRAP, "board_tie_band_216": 2 * 0.13 * np.sqrt(216) / 216}
 
 
@@ -100,8 +102,11 @@ def main() -> None:
     ap.add_argument("--dir", type=Path, required=True)
     ap.add_argument("--net-blowups", action="store_true", help="G1 counts much worse minus much better windows (another backbone)")
     ap.add_argument("--true-angles", action="store_true", help="the model needs true joint angles: other G2, no G3")
+    ap.add_argument("--judged-only", action="store_true", help="with --true-angles: the sets that it does not judge were not made")
     args = ap.parse_args()
-    verdict = gate(args.dir, args.net_blowups, args.true_angles)
+    if args.judged_only and not args.true_angles:
+        raise SystemExit("--judged-only belongs to --true-angles: without that rule every set is judged")
+    verdict = gate(args.dir, args.net_blowups, args.true_angles, args.judged_only)
     (args.dir / "verdict.json").write_text(json.dumps(verdict, indent=1))
     print(json.dumps(verdict, indent=1))
 

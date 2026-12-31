@@ -87,7 +87,13 @@ class StageTest(unittest.TestCase):
                     stage.main()
                 with mock.patch.object(sys, "argv", [*argv, "--judge", "j1"]):
                     stage.main()
-            self.assertEqual(calls[0][calls[0].index("--gen-flags") + 1], "--guidance 0 --steps 30 --seed 0 --abs-mode auto --judge j1 --ask-model")
+                argv[-1:] = ["--which-arm", str(adapter)]
+                with mock.patch.object(sys, "argv", argv):
+                    stage.main()
+                with mock.patch.object(sys, "argv", [*argv, "--judge", "j1"]), self.assertRaisesRegex(SystemExit, "same question"):
+                    stage.main()
+            flags = "--guidance 0 --steps 30 --seed 0 --abs-mode auto"
+            self.assertEqual([c[c.index("--gen-flags") + 1] for c in calls], [f"{flags} --judge j1 --ask-model", f"{flags} --which-arm {adapter.as_posix()}"])
 
 
 class CheckTest(unittest.TestCase):
@@ -170,6 +176,63 @@ class CheckTest(unittest.TestCase):
             self.assertEqual((r["windows"], r["asked"], r["accepted"], r["moves, and which one was right"]["second"]["the second"]), (8, 7, True, 5))
             self.assertAlmostEqual(r["on - off, T"]["mean"], -0.4 * 0.125)
             self.assertEqual((list(table["moves"]), list(table["held"])), (["second"] * 5 + ["both", "first"], [40] * 5 + [0, 0]))
+
+    def test_with_the_solid_model(self):
+        """Fourteen clips: in all but the last two the solid model agrees better with the second arm, and once that is wrong. The last one has no second arm."""
+        ids = [f"which_{i:06d}" for i in range(14)]
+        with tempfile.TemporaryDirectory() as tmp:
+            out, flags = Path(tmp) / "check", []
+            (Path(tmp) / "fits.json").write_text(json.dumps({"bensprenger/d": {"camera": camera_above(40).tolist(), "zero": [0.0] * 6}}))
+            (out / "clips" / "actions").mkdir(parents=True)
+            for n in ids:
+                np.save(out / "clips" / "actions" / f"{n}.npy", commands().numpy().astype(np.float32))
+            pd.DataFrame({"sample_id": ids, "user": "bensprenger", "dataset": "d", "episode_index": range(14)}).to_csv(out / "clips" / "windows.csv", index=False)
+
+            def run(program, *a):
+                record = lambda turn: {"camera": camera_above(turn).tolist(), "zero": [0.0] * 6, "used": 9}
+                if program == "wmgen.arm.look":  # with the other joints one arm more is not told apart
+                    self.assertEqual(a[-4:], ("--which-arm", "arm.npz", "--joints", "joints.pt"))
+                    found = json.loads((out / "asked" / "cameras.json").read_text())
+                    found[ids[3]]["moves"] = "first"
+                    return Path(a[a.index("--out") + 1]).write_text(json.dumps(found))
+                flags.append(a[a.index("--abs-mode") + 2 :])
+                fits = lambda second: {"fits": [[0.4, 0.1], [0.75, 0.08]] if second else [[0.7, 0.1], [0.75, 0.1]], "moves": "second" if second else "first"}
+                found = {n: {**record(40 if i in (11, 12) else 200), "second": record(200 if i in (11, 12) else 40), **fits(i < 12)} for i, n in enumerate(ids[:13])}
+                to = Path(a[a.index("--out") + 1]).parent
+                to.mkdir(parents=True)
+                (to / "cameras.json").write_text(json.dumps({**found, ids[13]: {**record(40), "fits": [], "second": None, "moves": "first"}}))
+                (to / "gen_stats.json").write_text("{}")
+
+            def score(videos, root, dst):
+                table, on = pd.read_csv(root / "windows.csv")[["sample_id", "user", "dataset"]], "on" in videos.parts
+                for m in ("idm_v1", "idm_v2"):
+                    table.assign(dino=0.1, r3d=0.05, action=0.5 - 0.1 * on - 0.01 * table.index * on).to_csv(dst.with_name(f"scores_{m}.csv"), index=False)
+
+            def only(clips, names, to):
+                to.mkdir(exist_ok=True)
+                table = pd.read_csv(clips / "windows.csv")
+                table[table["sample_id"].isin(names)].to_csv(to / "windows.csv", index=False)
+                return to
+
+            argv = ["which_check", "--adapter", "a.pt", "--guidance", "2", "--out", str(out), "--which-arm", "arm.npz", "--joints", "joints.pt"]
+            with mock.patch.object(which_check, "run", run), mock.patch.object(which_check, "gen_anchor", lambda g, a, root, to, f: (to, to / "videos")), \
+                    mock.patch.object(which_check, "score", score), mock.patch.object(which_check, "only", only), \
+                    mock.patch.object(which_check.fit, "TABLE", Path(tmp) / "fits.json"), mock.patch.object(sys, "argv", argv):
+                which_check.main()
+            self.assertEqual(flags, [("--which-arm", "arm.npz", "--only-look")])
+            r, table = json.loads((out / "check.json").read_text()), pd.read_csv(out / "asked.csv", index_col=0)
+            self.assertEqual((r["windows"], r["asked"], len(table), r["on - off, T"]["windows"], "answers that change with the noise" in r), (14, 13, 13, 12, False))
+            self.assertEqual(r["moves, and which one was right"]["second"], {"the first": 1, "the second": 11, "neither or both": 0})
+            self.assertEqual((r["finds the arm"], r["accepted"]), (True, True))  # eleven right ones and one wrong one
+            self.assertAlmostEqual(table["area second / first"].iloc[0], 0.8)
+            other = r["with the joints of the network"]
+            self.assertEqual((other["finds the arm"], other["moves, and which one was right"]["second"]["the second"], other["another arm moves than with the usual joints"]), (True, 10, [ids[3]]))
+            read = lambda t, gain: which_check.read(t, {"v": pd.Series(gain, t.index[t["moves"] == "second"])}, which_check.BENT_RIGHT, which_check.BENT_TIMES)
+            self.assertEqual([read(table[k:], -0.1)["finds the arm"] for k in (2, 3)], [True, False])  # nine right ones and one wrong one, eight and one
+            near = table.assign(**{"fit first": [0.545] * 10 + [0.4] * 3})  # ten answers might have been others: their gains do not count, and two are too few
+            r = read(near, [-0.1, -0.09] * 6)
+            self.assertEqual((len(r["close to the line"]), r["on - off, T"]["upper"] < 0, r["better"], r["accepted"]), (10, True, False, False))
+            self.assertEqual(read(near.assign(**{"fit first": [0.545] * 2 + [0.4] * 11}), [-0.1, -0.09] * 6)["accepted"], True)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ python -m wmgen.v5_run --soup C:/Dacon/WM_Shared/cosmos_ac/soups/soup_mean_v5_30
 Another backbone: --generator wmgen.c3.gen, a module that takes --adapter, --eval-root, --out and --abs-mode like
 wmgen.gen_cosmos_ac and writes the same gen_stats.json. G1 then counts ruined windows net (wmgen.v5_gate --net-blowups).
 --true-angles, for a model that gets the gripper's path: one more set and the rule of the same name in wmgen.v5_gate.
+--judged-only beside it: without the two sets that this rule does not judge.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ import shutil
 from pathlib import Path
 
 from wmgen.c2_run import IDMS, THRESHOLD, run
+from wmgen.v5_gate import NOT_JUDGED
 
 SH = Path(r"C:\Dacon\WM_Shared")
 FULL, SUB64, SIM = SH / "holdout_v1", SH / "holdout_v1_sub64", SH / "holdout_v1_sub64_d1"
@@ -77,22 +79,26 @@ def main() -> None:
     ap.add_argument("--gen-flags", required=True, help="--generator flags of the candidate pipeline")
     ap.add_argument("--generator", default=GENERATOR)
     ap.add_argument("--true-angles", action="store_true")
+    ap.add_argument("--judged-only", action="store_true")
     ap.add_argument("--out", type=Path, default=SH / "v5_gates")
     ap.add_argument("--submission", type=Path, default=SH / "submissions" / "sub8")
     args = ap.parse_args()
     assert args.soup.exists(), args.soup
+    if args.judged_only and not args.true_angles:
+        raise SystemExit("--judged-only belongs to --true-angles: without that rule every set is judged")
     flags = shlex.split(args.gen_flags)
     run_args = {"soup": str(args.soup), "gen_flags": args.gen_flags, "generator": args.generator,
-                **({"true_angles": True} if args.true_angles else {})}
+                **({"true_angles": True} if args.true_angles else {}), **({"judged_only": True} if args.judged_only else {})}
     claim(args.submission, run_args, write=False)  # stop now rather than after the gate
     claim(args.out, run_args)
-    for part, root, targets, abs_mode in PARTS + (TRUE_ANGLES if args.true_angles else ()):
+    parts = [p for p in PARTS if p[0] not in NOT_JUDGED] if args.judged_only else PARTS
+    for part, root, targets, abs_mode in (*parts, *(TRUE_ANGLES if args.true_angles else ())):
         part_flags = flags if abs_mode is None else [*flags, "--abs-mode", abs_mode]  # argparse takes the last one
         raw, anchored = gen_anchor(args.generator, args.soup, root, args.out / part, part_flags)
         score(anchored, targets, args.out, f"{part}_v5")
         score(raw, targets, args.out, f"{part}_v5raw")
     run("wmgen.v5_gate", "--dir", str(args.out), *([] if args.generator == GENERATOR else ["--net-blowups"]),
-        *(["--true-angles"] if args.true_angles else []))
+        *(["--true-angles"] if args.true_angles else []), *(["--judged-only"] if args.judged_only else []))
     verdict = json.loads((args.out / "verdict.json").read_text())
     if not verdict["PASS"]:
         print("gate FAILED: no eval build", flush=True)

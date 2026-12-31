@@ -28,7 +28,7 @@ def scores(n: int, **shift: float) -> pd.DataFrame:
 class V5GateTest(unittest.TestCase):
     """The gate decides without a person whether the eval videos are generated, so a broken model must not get through."""
 
-    def judge(self, clean=None, offset=None, rel=None, raw=None, edit=None, net_blowups=False, newer=None, true_angles=False) -> dict:
+    def judge(self, clean=None, offset=None, rel=None, raw=None, edit=None, net_blowups=False, newer=None, true_angles=False, judged_only=False) -> dict:
         """clean, offset, rel: term shifts of v5 against 16k on the 192 clean windows, the 64 offset windows and the 64
         windows read relatively (False: not scored); raw: what leaving out the anchor adds to clean (default: a little
         worse); newer: what the newer way of counting adds to the model's own clean windows."""
@@ -54,7 +54,7 @@ class V5GateTest(unittest.TestCase):
                 edit(d)
             with mock.patch.object(v5_gate, "baseline_full", lambda idm: v5_gate.per_window(ref / f"full_{idm}.csv")), \
                     mock.patch.object(v5_gate, "D1", ref):
-                return v5_gate.gate(d, net_blowups, true_angles)
+                return v5_gate.gate(d, net_blowups, true_angles, judged_only)
 
     def test_equal_model_passes_with_the_anchor(self):
         v = self.judge()
@@ -116,6 +116,9 @@ class V5GateTest(unittest.TestCase):
         self.assertFalse(self.judge(true_angles=True, clean={"action": 0.015})["PASS"])
         for missing in ("newer", "offset", "rel"):
             self.assertFalse(self.judge(true_angles=True, **{missing: False})["PASS"], missing)
+            self.assertEqual(self.judge(true_angles=True, judged_only=True, **{missing: False})["PASS"], missing != "newer")
+        self.assertFalse(self.judge(true_angles=True, judged_only=True, offset=False, rel=False, clean={"action": 0.015})["PASS"])
+        self.assertFalse(self.judge(judged_only=True, offset=False)["PASS"])  # another model's sets all count
         self.assertEqual(self.judge(true_angles=True, raw={"dino": -0.02})["G2"]["idm_v2"]["dT"], 0)  # without the anchor on both sides
 
     def test_missing_windows_or_nan_fail(self):
@@ -213,6 +216,20 @@ class V5RunPipelineTest(unittest.TestCase):
             self.assertEqual("--true-angles" in gate, bool(more))
             if more:  # against the true clips, which the original commands describe
                 self.assertEqual([folder for module, o, folder in seen if module == "wmscore.score" and "newer_v5" in o["--out"]], ["clean64"] * 4)
+                self.assertNotIn("--judged-only", gate)
+        with self.assertRaisesRegex(SystemExit, "every set counts"):
+            self.hand_over("--judged-only", action_input="joints")
+
+    def test_a_shorter_gate(self):
+        """Fewer steps, and only the sets that the rule judges."""
+        seen = self.hand_over("--steps", "15", "--judged-only", action_input="pose:x:scaled:-90")
+        made = [(folder, o["--abs-mode"], o["--steps"]) for module, o, folder in seen if module == "wmgen.c3.gen"]
+        self.assertEqual(made, [("clean192", "auto", "15"), ("newer64", "auto", "15"), ("eval", "auto", "15")])
+        self.assertEqual(sum(module == "wmscore.score" for module, *_ in seen), 8)
+        gate = next(o for module, o, _ in seen if module == "wmgen.v5_gate")
+        self.assertTrue({"--judged-only", "--true-angles", "--net-blowups"} <= set(gate))
+        with self.assertRaisesRegex(SystemExit, "belongs to"):
+            self.calls(True, "--judged-only")
 
     def test_a_reader_reaches_every_set(self):
         """The CSV's name is made of the flags, and a path cannot be a part of it."""

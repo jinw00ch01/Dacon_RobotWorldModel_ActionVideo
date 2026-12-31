@@ -96,15 +96,16 @@ class Scenes:
 
 class Cameras:
     """The cameras of clips that a trained model is to continue: each found in the clip's first picture, or read from a file of such.
-    judge: network of wmgen.arm.match, with which both arms move where nobody knows which one is commanded. solid: the model of
-    wmgen.arm.solid, which then is brought onto the arm of every picture; where it came to lie is kept with the camera.
+    judge: network of wmgen.arm.match, with which both arms move where nobody knows which one is commanded. bent: a wmgen.arm.which.Fit, which
+    says which one it is. solid: the model of wmgen.arm.solid, which then is brought onto the arm of every picture; where it came to lie is
+    kept with the camera.
     counted: sha256 of the network `joints`, "" for the usual way. A camera belongs to the joints that it was found with, so a file
     with cameras that were found with others is refused."""
 
     def __init__(self, finder: Path | None, file: Path | None, device, judge: Path | None = None, solid: sd.Solid | None = None, joints=measured,
-                 counted: str = ""):
+                 counted: str = "", bent=None):
         self.solid, self.joints, self.counted = solid, joints, counted
-        self.look = look.Looker(finder, device, judge=judge) if file is None else None
+        self.look = look.Looker(finder, device, judge=judge, bent=bent) if file is None else None
         self.found = {} if file is None else json.loads(file.read_text(encoding="utf-8"))
         if any(one.get("joints", "") != counted for one in self.found.values()):
             raise SystemExit(f"the cameras in {file} were found with other joints than this model's ({counted or 'wmgen.c3.pose.measured'})")

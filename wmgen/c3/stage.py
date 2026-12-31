@@ -10,9 +10,11 @@ The adapter says how its actions go in: one that gets the gripper's path is judg
 --judge, for such a model too: with this network of wmgen.arm.match both arms move where nobody knows which one is commanded.
 --solid, for such a model that has learned with capsules: this model of the arm draws the rough videos (docs/STATUS.md 62).
 --ask-model beside --judge: the model itself says which one it is, and that one moves alone (wmgen.c3.which and hold, docs/STATUS.md 56).
+--which-arm: this model of the arm says which one it is, and that one moves alone (wmgen.arm.which, docs/STATUS.md 64).
 --reader with --reader-weight: a motion reader steers the sampler (wmgen.c3.gen), in the sweep, the gate and the eval build.
 --guidance: no sweep, because the same adapter had one that chose this value (docs/STATUS.md 53).
 --again: every video is drawn twice (wmgen.c3.gen, docs/STATUS.md 60). --again-adapter: the second time with these weights.
+--steps, --judged-only: a shorter gate, with fewer steps of the sampler and without the two sets that nothing depends on (wmgen.v5_gate).
 
 python -m wmgen.c3.stage --adapter C:/Dacon/WM_Shared/c3/runs/n1w/adapter_0064000.pt --out C:/Dacon/WM_Shared/c3_gates/n1 \
     --submission C:/Dacon/WM_Shared/submissions/c3_n1
@@ -95,11 +97,14 @@ def main() -> None:
     ap.add_argument("--judge", choices=JUDGES, default=None)
     ap.add_argument("--ask-model", action="store_true")
     ap.add_argument("--solid", type=Path, default=None)
+    ap.add_argument("--which-arm", type=Path, default=None)
     ap.add_argument("--reader", type=Path, default=None)
     ap.add_argument("--reader-weight", type=float, default=0.0)
     ap.add_argument("--guidance", type=int, default=None)
     ap.add_argument("--again", type=float, default=None, metavar="LEVEL")
     ap.add_argument("--again-adapter", type=Path, default=None)
+    ap.add_argument("--steps", type=int, default=int(FLAGS[1]))
+    ap.add_argument("--judged-only", action="store_true")
     args = ap.parse_args()
     if (args.reader is None) != (args.reader_weight == 0):
         raise SystemExit("--reader and --reader-weight belong together")
@@ -107,14 +112,21 @@ def main() -> None:
         raise SystemExit("--again-adapter needs --again")
     if args.ask_model and not args.judge:
         raise SystemExit("--ask-model needs --judge")
-    flags = [*FLAGS, *(["--rough-only"] if args.rough_only else []), *(["--judge", args.judge] if args.judge else []),
+    if args.which_arm and args.judge:
+        raise SystemExit("--which-arm and --judge are two answers to the same question")
+    flags = ["--steps", str(args.steps), *FLAGS[2:], *(["--rough-only"] if args.rough_only else []), *(["--judge", args.judge] if args.judge else []),
              *(["--ask-model"] if args.ask_model else []), *(["--solid", args.solid.as_posix()] if args.solid else []),
+             *(["--which-arm", args.which_arm.as_posix()] if args.which_arm else []),
              *(["--again", f"{args.again:g}"] if args.again is not None else []),
              *(["--again-adapter", args.again_adapter.as_posix()] if args.again_adapter else []),
              *(["--reader", args.reader.as_posix(), "--reader-weight", f"{args.reader_weight:g}"] if args.reader else [])]
-    files = args.adapter, args.reader, args.again_adapter, args.solid
+    files = args.adapter, args.reader, args.again_adapter, args.solid, args.which_arm
     assert all(f is None or f.exists() for f in files), files
     rule = ["--true-angles"] if needs_true_angles(args.adapter) else []
+    if args.judged_only:
+        if not rule:
+            raise SystemExit("--judged-only: every set counts in the gate of a model that does not need true joint angles")
+        rule.append("--judged-only")
     g = args.guidance
     if g is None:
         folder = args.out.with_name(args.out.name + "_guidance")

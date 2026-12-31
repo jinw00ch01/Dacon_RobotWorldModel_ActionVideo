@@ -7,6 +7,7 @@ being told the roll, and the zero point that agrees with what it finds is used.
 
 With a judge (wmgen.arm.match) the arm that was found is then wiped out of the picture and the network looks again. If it finds
 another arm and the judge says that this one rather is bent like the readings, nobody knows which arm they belong to. Then both move.
+With the solid model instead (wmgen.arm.which) the second one moves alone if that model, bent like the readings, agrees with it clearly better.
 
 python -m wmgen.arm.look --finder <finder.pt> --root <folder with images/ and actions/> --out cameras.json --sheet overlays.jpg
 With --windows <windows.csv> of holdout clips also: how far the arm's points are from where the cameras of wmgen.arm.fit see them.
@@ -25,7 +26,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from wmgen.arm import body, finder, fit
+from wmgen.arm import body, finder, fit, solid, which
 from wmgen.arm.rough import View, surface
 from wmgen.c3.pose import measured
 from wmgen.mirrored import MIRRORED_AT, looks_mirrored, turn_round
@@ -43,9 +44,11 @@ LINES = (("foot", "lift", (0, 200, 255)), ("lift", "corner", (0, 160, 255)), ("c
 
 
 class Looker:
-    judge = None  # says of two arms how well they are bent like the readings
+    judge = bent = None  # say of two arms how well they are bent like the readings
 
-    def __init__(self, path: Path, device="cuda", views: int = len(VIEWS), judge: Path | None = None):
+    def __init__(self, path: Path, device="cuda", views: int = len(VIEWS), judge: Path | None = None, bent=None):
+        """judge: network of wmgen.arm.match. bent: a wmgen.arm.which.Fit"""
+        self.bent = bent
         state = torch.load(path, map_location="cpu", weights_only=False)
         self.device, self.views = torch.device(device), VIEWS[:views]
         self.net = finder.Finder(state["backbone"], pretrained=False)
@@ -82,14 +85,18 @@ class Looker:
 
     def __call__(self, picture: np.ndarray, q: torch.Tensor) -> dict[str, torch.Tensor]:
         """picture (H, W, 3) uint8 RGB, q (6,) joint readings in it -> what `finder.solve` returns; with a judge also "scores", what it
-        says of this answer and of the one for the picture without its arm, and "second": that other answer if its arm is to move too, or None"""
+        says of this answer and of the one for the picture without its arm, and "second": that other answer if its arm is to move too, or None.
+        With `bent` "fits", what that says of both, "second": that other answer if both are to be trusted, or None, and "moves": which arm does"""
         first = self.answer(picture, q)
-        if self.judge is None:
+        if self.judge is None and self.bent is None:
             return first
         second = self.answer(wiped(picture, q, first), q)
+        two = min(int(r["used"].sum()) for r in (first, second)) >= SURE_POINTS
+        if self.bent is not None:
+            fits = self.bent(picture, q, [first, second]) if two else []
+            return {**first, "fits": fits, "second": second if two else None, "moves": "second" if two and which.second_moves(fits) else "first"}
         scores = self.judge(picture, q, [first, second])
-        both = scores[1] > scores[0] and min(int(r["used"].sum()) for r in (first, second)) >= SURE_POINTS
-        return {**first, "scores": scores, "second": second if both else None}
+        return {**first, "scores": scores, "second": second if two and scores[1] > scores[0] else None}
 
     def answer(self, picture: np.ndarray, q: torch.Tensor) -> dict[str, torch.Tensor]:
         places, errors, masses = self.peaks(picture, q, sure=False)
@@ -122,6 +129,8 @@ def wiped(picture: np.ndarray, q: torch.Tensor, r: dict[str, torch.Tensor]) -> n
 def record(r: dict[str, torch.Tensor]) -> dict:
     """What is kept of an answer of `Looker`."""
     judged = {"scores": [round(x, 2) for x in r["scores"]], "second": r["second"] and record(r["second"])} if "scores" in r else {}
+    if "fits" in r:
+        judged = {"fits": [[round(x, 3) for x in one] for one in r["fits"]], "second": r["second"] and record(r["second"]), "moves": r["moves"]}
     return {"camera": [round(x, 5) for x in r["camera"].tolist()], "zero": [round(x, 2) for x in r["zero"].tolist()],
             "cost": round(float(r["cost"]), 2), "used": int(r["used"].sum()), **judged}
 
@@ -132,7 +141,8 @@ def trusted(found: dict) -> bool:
 
 
 def arms(found: dict) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """Camera and zero points of every arm that is to move by this record: of both, unless wmgen.c3.which has said which one ("moves")."""
+    """Camera and zero points of every arm that is to move by this record: of both, unless wmgen.c3.which or wmgen.arm.which has said which
+    one ("moves")."""
     two = {"first": found, "second": found.get("second")}
     return [tuple(torch.tensor(r[k], dtype=torch.float64) for k in ("camera", "zero")) for n, r in two.items() if r and found.get("moves", "both") in (n, "both")]
 
@@ -181,6 +191,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--finder", type=Path, required=True)
     ap.add_argument("--judge", type=Path, default=None, help="network of wmgen.arm.match, for pictures with two arms")
+    ap.add_argument("--which-arm", type=Path, default=None, metavar="SOLID", help="model of the arm that says which of two arms in a picture is the right one (wmgen.arm.which)")
+    ap.add_argument("--joints", type=Path, default=None, help="network of wmgen.arm.shown that says how the arm in the picture is bent, instead of wmgen.c3.pose.measured")
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--sheet", type=Path, default=None, help="picture of all scenes with the arm drawn over them")
@@ -189,13 +201,16 @@ def main() -> None:
     ap.add_argument("--wrong-roll", type=float, default=0.0, help="degrees added to the wrist roll, to see whether it is found")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
-    look, out, sheet, known = Looker(args.finder, args.device, judge=args.judge), {}, [], {}
+    from wmgen.arm import shown  # which imports what imports this module
+
+    joints, bent = shown.load(args.joints) if args.joints else measured, which.Fit(solid.load(args.which_arm, args.device)) if args.which_arm else None
+    look, out, sheet, known = Looker(args.finder, args.device, judge=args.judge, bent=bent), {}, [], {}
     if args.windows is not None:
         fits = json.loads(args.fits.read_text(encoding="utf-8"))
         known = {w.sample_id: fits.get(f"{w.user}/{w.dataset}") for w in pd.read_csv(args.windows).itertuples()}
     for path in sorted((args.root / "images").glob("*.png")):
         picture = np.asarray(Image.open(path).convert("RGB"))
-        q = measured(commands_of(args.root / "actions" / f"{path.stem}.npy"))
+        q = joints(commands_of(args.root / "actions" / f"{path.stem}.npy"))
         r = look(picture, turned(q[0], args.wrong_roll))
         out[path.stem] = record(r)
         if known.get(path.stem):

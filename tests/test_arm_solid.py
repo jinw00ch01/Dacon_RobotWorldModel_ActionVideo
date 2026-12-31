@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from tests.test_arm import camera_above, commands, painted
-from wmgen.arm import body, rough, solid, solid_fit
+from wmgen.arm import body, rough, solid, solid_fit, which
 from wmgen.c3 import guide
 from wmgen.c3.pose import measured
 from wmgen.c3.vary import Change
@@ -88,6 +88,24 @@ class SolidTest(unittest.TestCase):
         self.assertLess(float(found["error"][1]), 0.8 * float(found["error"][0]))
         mask, truth = found["mask"].numpy(), arm(self.camera, self.q[0])
         self.assertGreater(float((mask & truth).sum() / (mask | truth).sum()), 0.85)
+
+    def test_which_of_two_arms_is_bent_like_the_readings(self):
+        """One picture with an arm on the left and one on the right. Only the one that is bent like the readings agrees with the model."""
+        q, other = self.q[0].double(), self.q[0].double() + torch.tensor([-50.0, -70, -60, 50, 0, 0])
+        beside = lambda x: self.camera.double() + torch.tensor([0, 0, 0, 0, x, 0, 0.1])
+        cameras = [beside(-0.22), beside(0.22)]
+        strong = lambda im: (im.max(-1).astype(int) - im.min(-1) > 120)[..., None]  # the arms have strong colours, the table has none
+        both = lambda a, b: np.where(strong(b), b, a)
+        answers, judge = [{"camera": c, "zero": torch.zeros(6, dtype=torch.float64)} for c in cameras], which.Fit(model())
+        fits = judge(both(painted(cameras[0], other), painted(cameras[1], q)), q, answers)
+        self.assertGreater(fits[1][0], 0.7)
+        self.assertGreater(fits[1][0] - fits[0][0], which.CLEARLY)
+        self.assertEqual((which.second_moves(fits), which.second_moves(fits[::-1])), (True, False))
+        self.assertFalse(which.second_moves(judge(both(painted(cameras[0], q), painted(cameras[1], q)), q, answers)))  # bent alike
+        self.assertFalse(which.second_moves([(0.3, 0.1), (0.9, 0.02)]))  # only a piece of an arm
+        found = {"camera": self.camera[None] + torch.tensor([0, 0, 0, 0, 9.0, 0, 0]), "zero": torch.zeros(1, 6), "gain": torch.ones(1), "lens": torch.zeros(1),
+                 "paint": torch.zeros(1, solid.PAINTS, 3)}
+        self.assertEqual(solid.agreement(model(), [self.truth[0]], q[None], found), [(0.0, 0.0)])  # beside the picture
 
     def test_a_clip_has_its_own_random_numbers(self):
         """What it gets does not depend on what was drawn before it, or beside it in another thread."""
