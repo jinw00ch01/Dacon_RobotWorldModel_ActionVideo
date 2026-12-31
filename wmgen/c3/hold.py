@@ -43,14 +43,15 @@ def places(scene: dict[str, torch.Tensor], camera: torch.Tensor, q: torch.Tensor
     return (F.avg_pool2d(other[None, None].float(), CELL) >= SHARE).float() * (1 - reached)
 
 
-def of(scene: dict[str, torch.Tensor], found: dict | None, commands: np.ndarray) -> torch.Tensor:
+def of(scene: dict[str, torch.Tensor], found: dict | None, commands: np.ndarray, joints=measured) -> torch.Tensor:
     """The places of the first arm of a clip in which the second one moves alone, otherwise none. scene: with the arm that moves; found: the
-    record of wmgen.arm.look, into which the number of places is written; commands (16, 6)."""
+    record of wmgen.arm.look, into which the number of places is written; commands (16, 6); joints: with
+    which the arms were looked for."""
     if not found or found.get("moves") != "second":
         h, w = scene["small"].shape[:2]
         return torch.zeros(1, (CLIP - 1) // tw.TEMPORAL, h // CELL, w // CELL)
     camera, zero = (torch.tensor(found[k], dtype=torch.float64) for k in ("camera", "zero"))
-    held = places(scene, camera, measured(torch.from_numpy(np.asarray(commands)).double())[0] + zero)
+    held = places(scene, camera, joints(torch.from_numpy(np.asarray(commands)).double())[0] + zero)
     found["held"] = int(held.sum())
     return held
 

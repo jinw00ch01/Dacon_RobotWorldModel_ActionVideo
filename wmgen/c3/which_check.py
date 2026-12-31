@@ -22,12 +22,12 @@ import pandas as pd
 import torch
 from scipy.stats import t as student
 
-from wmgen.arm import fit, look
+from wmgen.arm import fit, look, shown
 from wmgen.arm.match_check import BESIDE, mean_and_error, only
 from wmgen.arm.stage import score, tables
-from wmgen.arm.which import CLEARLY
+from wmgen.arm.which import ALIKE, CLEARLY
 from wmgen.c2_run import run
-from wmgen.c3 import which
+from wmgen.c3 import guide, which
 from wmgen.c3.pose import measured
 from wmgen.c3.stage import FLAGS, GENERATOR
 from wmgen.v5_run import gen_anchor
@@ -37,25 +37,27 @@ WINDOWS, PREFIX = REPO / "configs" / "splits" / "holdout_v1_which_windows.csv", 
 NEAR = 60.0  # pixels of a 640 px wide picture: an arm lies where another one does if the median of its points is nearer than that
 MIN_RIGHT, TIMES = 5, 2  # clips in which the second arm rightly moves alone: so many, and twice as many as wrongly
 BENT_RIGHT, BENT_TIMES = 8, 9  # the same for --which-arm
-CLOSE = 0.02  # and where the agreement of the solid model is so near to the line that rounding might decide, a gain does not count
+CLOSE = 0.02  # and where the agreement of the solid model is so near to a line that rounding might decide, a gain does not count
 SURE = 0.95  # one-sided
 
 
-def where(found: dict, commands: Path, known: dict) -> list[float]:
-    """How far the first and the second arm of a record lie from the commanded one, over the clip."""
-    q = measured(look.commands_of(commands))
+def where(found: dict, commands: Path, known: dict, joints=measured) -> list[float]:
+    """How far the first and the second arm of a record lie from the commanded one, over the clip. joints: those that the record was found
+    with. The known cameras (wmgen.arm.fit) belong to `measured`."""
+    commands = look.commands_of(commands)
+    q, own = measured(commands), joints(commands)
     answers = [{k: torch.tensor(r[k], dtype=torch.float64) for k in ("camera", "zero")} for r in (found, found["second"])]
-    places = [look.errors(q, r, known)["place"] for r in answers]
+    places = [look.errors(q, r, known, own=own)["place"] for r in answers]
     return [float("inf") if p is None else p for p in places]  # None: the commanded arm is not in the picture
 
 
-def table(found: dict, clips: Path, by_model: bool) -> pd.DataFrame:
+def table(found: dict, clips: Path, by_model: bool, joints=measured) -> pd.DataFrame:
     """What was said about the arms of the clips in which there was something to ask, and where these arms are."""
     windows, fits = pd.read_csv(clips / "windows.csv").set_index("sample_id"), json.loads(fit.TABLE.read_text(encoding="utf-8"))
     robot, rows = windows["user"] + "/" + windows["dataset"], {}
     for n, r in found.items():
         if "moves" in r and r["second"]:
-            first, second = where(r, clips / "actions" / f"{n}.npy", fits[robot[n]])
+            first, second = where(r, clips / "actions" / f"{n}.npy", fits[robot[n]], joints)
             said = {"fit first": r["fits"][0][0], "fit second": r["fits"][1][0], "area second / first": r["fits"][1][1] / max(r["fits"][0][1], 1e-6)} if by_model else \
                 {"judge": r["scores"][1] - r["scores"][0], "evidence": r["evidence"]}
             rows[n] = {"robot": robot[n], "episode": windows["episode_index"][n], "first": first, "second": second, **said, "moves": r["moves"], "held": r.get("held", 0)}
@@ -89,7 +91,8 @@ def read(asked: pd.DataFrame, gains: dict[str, pd.Series], least: int = MIN_RIGH
                 "changed beside no other arm": int((~robot.str.startswith(BESIDE)).sum()),
                 "better": upper < 0 and all(x.mean() < 0 for x in gains.values())}
         if "fit first" in asked:
-            close = ((asked["fit second"] - asked["fit first"])[names] - CLEARLY).abs() < CLOSE
+            first, second = (asked[f"fit {arm}"][names] for arm in ("first", "second"))
+            close = (second - first < CLEARLY + CLOSE) | (first > ALIKE - CLOSE)
             without = highest(*mean_and_error(d.mask(close & (d < 0), 0.0), robot + " " + asked["episode"][names].astype(str))[:2])
             out |= {"close to the line": sorted(close.index[close]), "upper without their gains": without, "better": out["better"] and without < 0}
     return {**out, "accepted": bool(out["finds the arm"] and out.get("better", False))}
@@ -113,14 +116,15 @@ def main() -> None:
         run(GENERATOR, "--adapter", str(args.adapter), "--eval-root", str(clips), "--out", str(looked / "videos"), "--guidance", "0", *FLAGS,
             *(["--which-arm", str(args.which_arm)] if args.which_arm else ["--judge", args.judge, "--ask-model"]), "--only-look")
     found = json.loads((looked / "cameras.json").read_text(encoding="utf-8"))
-    asked = table(found, clips, args.which_arm is not None)
+    _, joints, *_ = guide.shapes_of(args.adapter.parent, "cpu", None, next(iter(found.values())).get("joints"))  # the model's own ones
+    asked = table(found, clips, args.which_arm is not None, joints)
     asked.to_csv(args.out / "asked.csv")
     least, also = (BENT_RIGHT, BENT_TIMES) if args.which_arm else (MIN_RIGHT, TIMES), {}
     if args.joints:
         again = args.out / "asked_joints.json"
         if not again.exists():
             run("wmgen.arm.look", "--finder", str(args.adapter.parent / "finder.pt"), "--root", str(clips), "--out", str(again), "--which-arm", str(args.which_arm), "--joints", str(args.joints))
-        others = table(json.loads(again.read_text(encoding="utf-8")), clips, True)
+        others = table(json.loads(again.read_text(encoding="utf-8")), clips, True, shown.load(args.joints))
         others.to_csv(args.out / "asked_joints.csv")
         other_arm = lambda t: set(t.index[t["moves"] == "second"])
         also = {"with the joints of the network": {**counted(others, *least), "another arm moves than with the usual joints": sorted(other_arm(others) ^ other_arm(asked))}}

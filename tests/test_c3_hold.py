@@ -48,6 +48,9 @@ class PlacesTest(unittest.TestCase):
         got = hold.of(self.scene, found, q0)
         torch.testing.assert_close(got, hold.places(self.scene, self.there, hold.measured(commands(5.0))[0]))
         self.assertEqual(found["held"], got.sum())
+        other = hold.of(self.scene, dict(found), q0, lambda c: hold.measured(c) + torch.tensor([20.0, 0, 0, 0, 0, 0]))  # a model that counts the joints in its own way
+        torch.testing.assert_close(other, hold.places(self.scene, self.there, hold.measured(commands(5.0))[0] + torch.tensor([20.0, 0, 0, 0, 0, 0])))
+        self.assertFalse(torch.equal(other, got))
         for scene, found in ((self.scene, two), (self.scene, {**two, "moves": "both"}), (self.scene, {**two, "moves": "first"}), (guide.nothing(SIZE), None)):
             none = hold.of(scene, found, q0)
             self.assertEqual((tuple(none.shape), float(none.sum()), "held" in (found or {})), ((1, 4, 8, 12), 0, False))
