@@ -20,9 +20,10 @@ import torch
 from diffusers import AutoencoderKLWan, Cosmos3OmniTransformer
 from PIL import Image
 
+from tests.test_c3_shapes import save_solid
 from tools.analysis import compare_runs
-from wmgen.arm import cameras, finder, paint
-from wmgen.c3 import average, carry_on, choose, encode, follow, gen, guide, n1, pose, reader, train, weights, zeroshot
+from wmgen.arm import cameras, finder, paint, shown, solid
+from wmgen.c3 import average, carry_on, choose, encode, follow, gen, guide, n1, pose, reader, shapes, train, weights, zeroshot
 from wmgen.c3.vary import Vary
 from wmgen import mirrored
 from wmgen.video_io import read_mp4
@@ -371,8 +372,68 @@ class TrainAndGenerateTest(unittest.TestCase):
             gen.main()
             self.assertEqual(json.loads((self.root / "d" / "gen_stats.json").read_text())["drawer_sha256"], name)
             torch.save({"net": net.state_dict(), "widths": net.widths, "step": 2, "steps": 2}, drawn / "paint.pt")
-            with self.assertRaisesRegex(SystemExit, "another network"):
+            with self.assertRaisesRegex(SystemExit, "another file"):
                 gen.main()
+
+    def test_rough_videos_of_the_solid_model(self):
+        """A training whose rough videos show the solid model with the learned joints, and videos from its adapter."""
+        camera = [-0.105, 1.74, 0.95, -0.6, -0.05, 0.02, 0.8]
+        np.savez(self.root / "cameras.npz", names=["u/d0", "u/d1"], dataset=[0, 1], episode=[0, 1], camera=[camera, camera], zero=[[0.0] * 6] * 2, share=[0.9, 0.3])
+        load, val_cameras = cameras.load_table, self.root / "val_cameras.json"
+        val_cameras.write_text(json.dumps({"hold_000001": {"camera": camera, "zero": [0] * 6, "used": 7}}))
+        for m in (mock.patch.object(cameras, "load_table", lambda: load(self.root / "cameras.npz")), mock.patch.object(train, "VAL_CAMERAS", val_cameras),
+                  mock.patch.object(solid.align, "__defaults__", (2, 64, 0, 8, 1.0))):
+            m.start()
+            self.addCleanup(m.stop)
+        out, on = self.root / "run", ["--rough", "--solid", "--joints"]
+        with self.assertRaisesRegex(SystemExit, "solid.npz does not exist"):
+            self.train(out, 8, *on)
+        save_solid(out / "solid.npz")
+        net = shown.Shown()
+        torch.save(net.state_dict(), out / "joints.pt")
+        names = [hashlib.sha256((out / f).read_bytes()).hexdigest() for f in ("solid.npz", "joints.pt")]
+        ahead = ["shapes", "--plan", str(out / "plan.npz"), "--solid", str(out / "solid.npz"), "--joints", str(out / "joints.pt"), "--root", str(self.root / "data"),
+                 "--out", str(out / "shapes"), "--steps", "2", "--rays", "64", "--threads", "1", "--first", "0", "--last"]
+        with mock.patch.object(sys, "argv", [*ahead, "8"]):
+            shapes.main()
+        with self.assertRaisesRegex(SystemExit, "not known for"):
+            self.train(out, 16, *on)
+        with mock.patch.object(sys, "argv", [*ahead, "16"]):
+            shutil.rmtree(out / "shapes")
+            shapes.main()
+        with self.assertRaisesRegex(SystemExit, "as they are"):
+            self.train(out, 16, *on, "--vary", "0.5")
+        with self.assertRaisesRegex(SystemExit, "for --rough"):
+            self.train(out, 16, *on[1:])
+        log = self.train(out, 16, *on)
+        self.assertEqual(log[-1]["clip"], 16)
+        args = torch.load(out / "adapter_0000016.pt", weights_only=False)["args"]
+        self.assertEqual([args["solid"], args["joints"]], names)
+        self.assertEqual(carry_on.recipe_flags({"rough": True, "solid": names[0], "joints": names[1]}), ["--rough", "--solid", names[0], "--joints", names[1]])
+        with self.assertRaisesRegex(SystemExit, "solid"):
+            self.train(out, 24, "--rough")
+
+        eval_root = self.root / "eval"
+        for d in ("images", "actions"):
+            (eval_root / d).mkdir(parents=True)
+        for i in range(2):
+            Image.fromarray(np.full((48, 64, 3), 100, np.uint8)).save(eval_root / "images" / f"s{i}.png")
+            np.save(eval_root / "actions" / f"s{i}.npy", np.cumsum(np.ones((16, 6), np.float32), 0))
+        (self.root / "found.json").write_text(json.dumps({"s0": {"camera": camera, "zero": [0] * 6, "used": 7}, "s1": {"camera": camera, "zero": [0] * 6, "used": 1}}))
+        argv = ["gen", "--snapshot", str(self.root / "snap"), "--adapter", str(out / "adapter_0000016.pt"), "--eval-root", str(eval_root), "--steps", "2",
+                "--cameras", str(self.root / "found.json"), "--device", "cpu", "--out", str(self.root / "made" / "videos")]
+        with mock.patch.object(sys, "argv", argv):
+            gen.main()
+        stats = json.loads((self.root / "made" / "gen_stats.json").read_text())
+        self.assertEqual([stats["solid_sha256"], stats["joints_sha256"], stats["without_camera"]], [*names, ["s1"]])
+        self.assertEqual(set(stats["solid_seconds"]), {"found", "drawn"})
+        self.assertGreater(min(stats["solid_seconds"].values()), 0)
+        self.assertEqual(json.loads((self.root / "made" / "cameras.json").read_text())["s0"]["shapes"]["model"], names[0])
+        with mock.patch.object(sys, "argv", [*argv, "--solid", str(out / "solid.npz")]), self.assertRaisesRegex(SystemExit, "its own solid model"):
+            gen.main()
+        torch.save({k: v + 1 for k, v in net.state_dict().items()}, out / "joints.pt")
+        with mock.patch.object(sys, "argv", argv), self.assertRaisesRegex(SystemExit, "another file"):
+            gen.main()
 
     def test_numbers_of_a_rough_video(self):
         """Every token gets the numbers of its own place and time."""

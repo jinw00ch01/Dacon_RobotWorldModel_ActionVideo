@@ -61,15 +61,19 @@ class SolidTest(unittest.TestCase):
         q = self.q[:1]
         turn, origin = solid.poses(q, body.rotation(self.camera[1:4])[None], self.camera[None, 4:7])
         r = rough.View(self.camera, 60, 80).rays()
-        weight, part, _, _, depth, clear = model().march(r, turn.expand(len(r), -1, -1, -1), origin.expand(len(r), -1, -1), 48)
+        met, clear = model().march(r, turn.expand(len(r), -1, -1, -1), origin.expand(len(r), -1, -1), 48)
+        much, depth = torch.zeros(len(r), solid.PARTS), torch.zeros(len(r), solid.PARTS)
+        for p, at, weight, _, _, z in met:
+            much[at, p], depth[at, p] = weight.sum(1), z.gather(1, weight.argmax(1, keepdim=True))[:, 0]
+        torch.testing.assert_close(much.sum(1) + clear, torch.ones(len(r)))
         a, b = (body.to_camera(self.camera, x)[None] for x in body.capsules(q[0]))
         shape, miss, z, _ = rough.surface(r, a, b, body.RADIUS)
         deep = miss < -0.012
         self.assertGreater(float((1 - clear)[deep].min()), 0.9)
         self.assertLess(float((1 - clear)[miss > 0.012].max()), 0.1)
-        seen = part.gather(1, weight.argmax(1, keepdim=True))[:, 0]
+        seen = much.argmax(1)
         self.assertGreater(float((seen[deep] == body.PART[shape[deep]]).float().mean()), 0.93)
-        self.assertLess(float((depth.gather(1, weight.argmax(1, keepdim=True))[:, 0] - z)[deep].abs().median()), 0.008)
+        self.assertLess(float((depth.gather(1, seen[:, None])[:, 0] - z)[deep].abs().median()), 0.008)
 
     def test_brought_onto_a_picture(self):
         """A camera that is 15 pixels off comes nearer; joints and picture stay what they are."""
@@ -137,7 +141,8 @@ class SolidTest(unittest.TestCase):
         self.assertGreater(float(x[0].abs().max()), 0)
 
     def test_what_the_generator_keeps_of_it(self):
-        """The place that the model was brought to stands in the clip's record; a later run reads it there and gets the same scene."""
+        """The place that the model was brought to stands in the clip's record; a later run reads it there and gets the same scene.
+        Another model is brought there anew."""
         size, picture = (64, 96), self.truth[0]
         record = {"camera": self.camera.tolist(), "zero": [0.0] * 6, "used": 9}
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,8 +152,13 @@ class SolidTest(unittest.TestCase):
             with mock.patch.object(solid, "align", side_effect=lambda *a: solid_align(*a, steps=8, rays=256)):
                 first = seer.scene("a", picture, self.act.numpy(), size)
             file.write_text(json.dumps(seer.found))
+            other = model()
+            other.sha256 = "of another file"
             with mock.patch.object(solid, "align", side_effect=AssertionError("looked for again")):
                 later = guide.Cameras(None, file, "cpu", solid=model()).scene("a", picture, self.act.numpy(), size)
+                with self.assertRaisesRegex(AssertionError, "looked for again"):
+                    guide.Cameras(None, file, "cpu", solid=other).scene("a", picture, self.act.numpy(), size)
+        self.assertGreater(seer.solid.seconds["found"], 0)
         for k in set(first) - {"more"}:
             self.assertTrue(torch.equal(first[k], later[k]), k)
         self.assertFalse(torch.equal(first["camera"], self.camera))
@@ -184,9 +194,15 @@ class FitTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sha = solid_fit.save(made, Path(tmp) / "solid.npz")
             again = solid.load(Path(tmp) / "solid.npz", "cpu")
-        self.assertEqual(len(sha), 64)
+        self.assertEqual((len(sha), again.sha256), (64, sha))
         for a, b in zip(made.solid.grids, again.grids):
             torch.testing.assert_close(solid_fit.evened(a.detach()), b, atol=0.02, rtol=0.002)
+
+    def test_robots_for_the_tests_are_not_learned(self):
+        plan = {"names": np.array(["u/known", "u/kept"])}
+        with mock.patch.object(solid_fit.wdata, "load_split", lambda name: {"val_datasets": ["u/kept"]}):
+            with self.assertRaisesRegex(SystemExit, "1 robots that are kept for the tests, u/kept"):
+                solid_fit.collect(plan, Path("data"), Path("shots.npz"), 1, 1, 1)
 
     def test_noise_from_cube_to_cube_goes(self):
         """The step at a surface stays, and what is seen inside does not take on the colour of the empty cubes beside it."""

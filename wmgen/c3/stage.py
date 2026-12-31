@@ -8,7 +8,8 @@ Only these 64 holdout windows are looked at.
 The adapter says how its actions go in: one that gets the gripper's path is judged with --true-angles (docs/STATUS.md 31).
 --rough-only, for a model that takes rough videos as an input: wmgen.c3.gen gives it the numbers only where the camera is not known.
 --judge, for such a model too: with this network of wmgen.arm.match both arms move where nobody knows which one is commanded.
---ask-model beside it: the model itself says which one it is, and that one moves alone (wmgen.c3.which and hold, docs/STATUS.md 56).
+--solid, for such a model that has learned with capsules: this model of the arm draws the rough videos (docs/STATUS.md 62).
+--ask-model beside --judge: the model itself says which one it is, and that one moves alone (wmgen.c3.which and hold, docs/STATUS.md 56).
 --reader with --reader-weight: a motion reader steers the sampler (wmgen.c3.gen), in the sweep, the gate and the eval build.
 --guidance: no sweep, because the same adapter had one that chose this value (docs/STATUS.md 53).
 --again: every video is drawn twice (wmgen.c3.gen, docs/STATUS.md 60). --again-adapter: the second time with these weights.
@@ -93,6 +94,7 @@ def main() -> None:
     ap.add_argument("--rough-only", action="store_true")
     ap.add_argument("--judge", choices=JUDGES, default=None)
     ap.add_argument("--ask-model", action="store_true")
+    ap.add_argument("--solid", type=Path, default=None)
     ap.add_argument("--reader", type=Path, default=None)
     ap.add_argument("--reader-weight", type=float, default=0.0)
     ap.add_argument("--guidance", type=int, default=None)
@@ -106,10 +108,11 @@ def main() -> None:
     if args.ask_model and not args.judge:
         raise SystemExit("--ask-model needs --judge")
     flags = [*FLAGS, *(["--rough-only"] if args.rough_only else []), *(["--judge", args.judge] if args.judge else []),
-             *(["--ask-model"] if args.ask_model else []), *(["--again", f"{args.again:g}"] if args.again is not None else []),
+             *(["--ask-model"] if args.ask_model else []), *(["--solid", args.solid.as_posix()] if args.solid else []),
+             *(["--again", f"{args.again:g}"] if args.again is not None else []),
              *(["--again-adapter", args.again_adapter.as_posix()] if args.again_adapter else []),
              *(["--reader", args.reader.as_posix(), "--reader-weight", f"{args.reader_weight:g}"] if args.reader else [])]
-    files = args.adapter, args.reader, args.again_adapter
+    files = args.adapter, args.reader, args.again_adapter, args.solid
     assert all(f is None or f.exists() for f in files), files
     rule = ["--true-angles"] if needs_true_angles(args.adapter) else []
     g = args.guidance
