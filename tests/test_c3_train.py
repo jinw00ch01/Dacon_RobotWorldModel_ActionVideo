@@ -568,6 +568,11 @@ class TrainAndGenerateTest(unittest.TestCase):
         with mock.patch.object(train.cl.wdata, "decode_frames", side_effect=AssertionError("no video needed")):
             self.train(again, 8, "--read-latents", str(folder), "--save-latents", str(folder), "--val-every", "0")
         self.assertEqual(len(list(folder.glob("*.pt"))), 1)  # nothing is written twice
+        stored, k = train.SavedLatents(folder), torch.arange(4)
+        there = torch.load(next(folder.glob("*.pt")), weights_only=True)["actions"]
+        self.assertTrue(torch.equal(stored.get(k, there[:4]), stored.get(k)))
+        with self.assertRaisesRegex(SystemExit, "another order"):  # the same places of another order are other clips
+            stored.get(k, there[1:5])
         self.assertLess(abs(compare_runs.compare([plain, again], 0, 8)[1]["minus_first"]), 1e-3)  # saved in half precision
 
         log = self.train(moved, 8, "--motion-reader", str(self.root / "reader.pt"), "--motion-loss", "0.5", "--val-reader",

@@ -149,13 +149,17 @@ class SavedLatents:
         starts = [s for s in range(first, last, batch) if all(c in self.at for c in range(s, min(s + batch, last)))]
         return {c for s in starts for c in range(s, min(s + batch, last))}
 
-    def get(self, clips: torch.Tensor) -> torch.Tensor:
+    def get(self, clips: torch.Tensor, recorded: torch.Tensor | None = None) -> torch.Tensor:
+        """`recorded`: what the files of the plan say about the actions of these clips. The files here are found by the place of a clip in
+        the order alone, and in another order (wmgen.c3.clips --after) the same place is another clip: its actions tell."""
         out = []
-        for k, i in map(self.at.__getitem__, clips.tolist()):
+        for n, (k, i) in enumerate(map(self.at.__getitem__, clips.tolist())):
             if k not in self.open:
                 self.open = dict(list(self.open.items())[-1:])
-                self.open[k] = torch.load(self.files[k], map_location="cpu", weights_only=True)["latents"]
-            out.append(self.open[k][i])
+                self.open[k] = {name: v for name, v in torch.load(self.files[k], map_location="cpu", weights_only=True).items() if name != "clip"}
+            if recorded is not None and not torch.equal(self.open[k]["actions"][i], recorded[n]):
+                raise SystemExit(f"{self.files[k]} belongs to another order of clips: clip {int(clips[n])} has other actions there")
+            out.append(self.open[k]["latents"][i])
         return torch.stack(out)
 
 
@@ -616,7 +620,7 @@ def main() -> None:
         waited += time.time() - fetch
         rng = torch.Generator(device).manual_seed(args.seed * 1_000_003 + seen)  # the noise depends only on the position
         encode = frames.numel() > 0
-        x0 = vae.encode(frames) if encode else kept.get(clips).to(device, torch.float32)
+        x0 = vae.encode(frames) if encode else kept.get(clips, actions).to(device, torch.float32)
         b = len(x0)
         used = torch.rand(b, device=device, generator=rng) >= args.action_dropout
         recorded = actions  # as in the files
