@@ -17,6 +17,7 @@ REVISION = "2cb71cf6eccc2a8146b1fe1de958835cdb6266d1"
 NEEDED = ["transformer/*", "vae/*", "text_tokenizer/*", "model_index.json"]  # about 32GB; no sound or vision encoder
 FRAMES = 17
 VIEW = "third_person_view"  # the camera sentence of the prompt
+WHOLE = 24 * 30  # latent places (384x480) up to which the VAE decodes a picture in one piece
 CAPTION = "A small six-joint robot arm on a table moves its joints and gripper to handle the objects in front of it."
 
 
@@ -159,9 +160,64 @@ class Vae:
 
     @torch.no_grad()
     def decode(self, latents: torch.Tensor) -> torch.Tensor:
-        """-> (B, 3, T, H, W) in [-1, 1], float32, one clip at a time."""
+        """-> (B, 3, T, H, W) in [-1, 1], float32, one clip at a time. Pictures above WHOLE latent places are decoded in tiles,
+        because a clip of 480x640 takes 3.4 GiB beside the video model and 8 GB are not enough for both."""
         z = (latents.to(self.device) * self.std + self.mean).to(self.dtype)
-        return torch.cat([self.vae.decode(c, return_dict=False)[0].float().clamp(-1, 1) for c in z.split(1)])
+        if z.shape[-2] * z.shape[-1] <= WHOLE:
+            return torch.cat([self.vae.decode(c, return_dict=False)[0].float().clamp(-1, 1) for c in z.split(1)])
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()  # the pieces that the video model has left are too small for this
+        return torch.cat([in_tiles(self.vae, c).float().clamp(-1, 1) for c in z.split(1)])
+
+
+def cached(conv, x: torch.Tensor, seen: list, at: list[int]) -> torch.Tensor:
+    """One causal convolution of the decoder with what it remembers of the frames before, as in diffusers' WanDecoder3d.forward."""
+    k = at[0]
+    last = x[:, :, -2:].clone()
+    if last.shape[2] < 2 and seen[k] is not None:
+        last = torch.cat([seen[k][:, :, -1:], last], dim=2)
+    x = conv(x, seen[k])
+    seen[k] = last
+    at[0] += 1
+    return x
+
+
+@torch.no_grad()
+def in_tiles(vae, z: torch.Tensor, rows: int = 2, columns: int = 2) -> torch.Tensor:
+    """The decoder's video of one clip of unnormalised latents, the same but for rounding, with less memory. Its last two blocks
+    hold most of the memory and only look at near places (nothing in them averages over the picture), so they run tile by tile,
+    each tile with a margin as wide as they look and with its own memory of the frames before."""
+    dec = vae.decoder
+    early, late = dec.up_blocks[:-2], dec.up_blocks[-2:]
+    count = sum(isinstance(m, type(dec.conv_in)) for m in dec.modules())  # more than enough places to remember
+    margin = 2 * len(late[0].resnets) + len(late[1].resnets) + 1  # two convolutions of 3 in each part, half as wide in the last
+    x = vae.post_quant_conv(z)
+    seen, tiles, frames = [None] * count, None, []
+    for i in range(x.shape[2]):
+        at = [0]
+        h = cached(dec.conv_in, x[:, :, i : i + 1], seen, at)
+        h = dec.mid_block(h, feat_cache=seen, feat_idx=at)
+        for block in early:
+            h = block(h, feat_cache=seen, feat_idx=at, first_chunk=i == 0)
+        height, width = h.shape[-2:]
+        if tiles is None:
+            tops, lefts = ([size * k // parts for k in range(parts + 1)] for size, parts in ((height, rows), (width, columns)))
+            tiles = [(a, b, c, d, [None] * count) for a, b in zip(tops, tops[1:]) for c, d in zip(lefts, lefts[1:])]
+        whole = None
+        for a, b, c, d, own in tiles:
+            top, left, at = max(a - margin, 0), max(c - margin, 0), [0]
+            y = h[..., top : b + margin, left : d + margin]
+            for block in late:
+                y = block(y, feat_cache=own, feat_idx=at, first_chunk=i == 0)
+            y = cached(dec.conv_out, dec.nonlinearity(dec.norm_out(y)), own, at)
+            if whole is None:
+                whole = y.new_empty(*y.shape[:3], 2 * height, 2 * width)
+            whole[..., 2 * a : 2 * b, 2 * c : 2 * d] = y[..., 2 * (a - top) : 2 * (b - top), 2 * (c - left) : 2 * (d - left)]
+        frames.append(whole)
+    x = torch.cat(frames, dim=2)
+    p = vae.config.patch_size or 1
+    b, c, t, h, w = x.shape
+    return x.view(b, c // p**2, p, p, t, h, w).permute(0, 1, 4, 5, 3, 6, 2).reshape(b, c // p**2, t, h * p, w * p)
 
 
 def sample_sigma(n: int, device, shift: float = 5.0, grid_prob: float = 0.0, grid: torch.Tensor | None = None,
