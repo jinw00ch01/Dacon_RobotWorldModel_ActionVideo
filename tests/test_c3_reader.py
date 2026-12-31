@@ -137,6 +137,11 @@ class SteerTest(unittest.TestCase):
         one_step = lambda **kw: gen.sample(Told(), first, feats, 30, 5.0, 3.0, 0, jump=0.01, **kw)[:, :, 1:].mean().item()
         self.assertAlmostEqual(one_step(), 4.0, places=2)
         self.assertAlmostEqual(one_step(first_guidance=0.0), 1.0, places=2)
+        told = lambda guidance, **kw: gen.sample(Told(), first, feats, 30, 5.0, guidance, 0, **kw)
+        self.assertTrue(torch.equal(told(3.0, guided_above=1.01), told(0.0)))
+        self.assertTrue(torch.equal(told(3.0, guided_above=0.05), told(3.0)))
+        some = told(3.0, guided_above=0.8)
+        self.assertFalse(torch.equal(some, told(3.0)) or torch.equal(some, told(0.0)))
         whole = gen.sample(Told(), first, feats, 30, 5.0, 3.0, 0, jump=0.5, first_guidance=0.0)[:, :, 1:].mean().item()
         self.assertAlmostEqual(whole, gen.sample(Told(), first, feats, 30, 5.0, 3.0, 0)[:, :, 1:].mean().item(), places=1)
 
