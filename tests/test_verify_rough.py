@@ -19,7 +19,7 @@ from PIL import Image
 from tests.test_arm import REST, camera_above, painted
 from tools.verify import verify_rough as vr
 from tools.verify import verify_stage as vs
-from wmgen.arm import finder, gen, learn, look, match_check, paint, rough, stage
+from wmgen.arm import finder, gen, learn, look, match_check, paint, rough, shown, stage
 from wmgen.c3.pose import measured
 from wmgen.conventions import to_older
 from wmgen.mirrored import turn_round
@@ -901,7 +901,7 @@ class InputTest(unittest.TestCase):
         self.cameras[self.ids[3]]["used"] = 4
         self.before = json.loads(json.dumps(self.cameras))
 
-    def problems(self, val=None, clips=16, **changed):
+    def problems(self, val=None, clips=16, want=None, trained=None, **changed):
         val = {"act_0.3": 0.3, "act_1.0": 0.2, "act_skill": 0.5, "act_motion_0.3": 9.0, "rough_0.3": 0.31, "rough_1.0": 0.18, "bare_0.3": 0.1, **(val or {})}
         rows = [{"step": 1, "clip": 8, "val": {**val, "act_0.3": 0.1}}, {"step": 2, "clip": 16, "loss": 0.1}, {"step": 2, "clip": 16, "val": val}]
         (self.d / "log.jsonl").write_text("\n".join(map(json.dumps, rows)))
@@ -911,7 +911,7 @@ class InputTest(unittest.TestCase):
         (self.d / "before.json").write_text(json.dumps(self.before))
         root = str(self.d / "root")
         with mock.patch.object(vs, "expected_notes", lambda *a: {}), mock.patch.dict(vr.FOUND, {root: str(self.d / "before.json")}):
-            return vs.check_settings(str(self.d), str(self.d / "a.pt"), {"abs_mode": "auto"}, root, {"rough": True})
+            return vs.check_settings(str(self.d), str(self.d / "a.pt"), {"abs_mode": "auto", **(want or {})}, root, {"rough": True, **(trained or {})})
 
     def test_the_numbers_are_left_out_if_the_last_validation_says_so(self):
         self.assertEqual(self.problems(), [])
@@ -933,6 +933,46 @@ class InputTest(unittest.TestCase):
         self.assertEqual(self.problems(), [])
         self.cameras[self.ids[0]]["camera"] = [-0.1, 0.5, 0.0, 0.0, -0.1, 0.0, 0.9]
         self.assertIn("1 cameras look through the desk", self.problems()[0])
+
+    def test_a_model_of_the_arm(self):
+        """STATUS 62 and 63: it is brought onto every arm with a camera. The weights have learned with it, or the text says so."""
+        for i in self.ids:
+            if i != self.ids[3]:  # its camera is not trusted
+                self.cameras[i]["shapes"] = {"model": "abc", "0": {}}
+        self.assertEqual(self.problems(trained={"solid": "abc"}, solid_sha256="abc"), [])
+        self.assertEqual(self.problems(want={"solid": "x.npz", "solid_sha256": "abc"}, solid="x.npz", solid_sha256="abc"), [])
+        for change, n in (({"trained": {"solid": "abc"}}, 1), ({"trained": {"solid": "abd"}, "solid_sha256": "abc"}, 2), ({"solid_sha256": "abc"}, 2),
+                          ({"want": {"solid": "x.npz", "solid_sha256": "abc"}, "solid": "y.npz", "solid_sha256": "abc"}, 1), ({"trained": {"solid": "abc"}, "solid_sha256": "abc", "joints_sha256": "d"}, 1)):
+            self.assertEqual(len(self.problems(**change)), n, change)
+        del self.cameras[self.ids[5]]["shapes"]
+        self.assertIn("1 pictures were looked at with other joints than None or another model of the arm than abc", self.problems(trained={"solid": "abc"}, solid_sha256="abc")[0])
+
+    def test_joints_that_a_network_gives(self):
+        """Its finder starts from other joints than before, so the zero points that it finds differ by as much, and the arm lies where it lay."""
+        torch.manual_seed(0)
+        net = shown.Shown()
+        with torch.no_grad():
+            net.net[-1].bias[:] = torch.tensor([4.0, 8, -7, 3, 0, 0]).repeat(17)
+        torch.save(net.state_dict(), self.d / "joints.pt")
+        told = torch.from_numpy(vr.commands(self.d / "root", self.ids[0])[0])
+        with torch.no_grad():
+            apart = (net.eval()(told) - measured(told))[0]
+        self.assertGreater(float(apart.abs().max()), 6)
+        name = vr.sha256(self.d / "joints.pt")
+        about = {"trained": {"joints": name}, "joints_sha256": name}
+        self.assertIn("40 pictures were looked at with other joints", self.problems(**about)[0])
+        for i in self.ids:
+            self.cameras[i]["joints"] = name
+        self.assertRegex(self.problems(**about)[0], "39 another one than before")
+        for i in self.ids:
+            self.cameras[i]["zero"] = (-apart).tolist()
+        self.assertEqual(self.problems(**about), [])
+        self.assertEqual(len(self.problems()), 2)  # without the network the same cameras do not fit
+        for n, i in enumerate(self.ids[4:9]):  # some may lie elsewhere: 4 of 40, with the usual joints 2
+            self.cameras[i]["zero"] = [0.0] * 6
+            self.assertEqual(len(self.problems(**about)), n // 4)
+        torch.save({k: v + 1 for k, v in net.state_dict().items()}, self.d / "joints.pt")
+        self.assertIn(f"is not {name}", self.problems(**about)[0])
 
 
 class FinderTest(unittest.TestCase):

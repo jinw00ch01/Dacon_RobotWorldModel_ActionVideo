@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -347,7 +348,7 @@ class WholeCheckTest(unittest.TestCase):
 
             base = {p: {m: scores(n).set_index("sample_id").drop(columns="user").assign(T=0.2, visual=0.1) for m in vs.IDMS} for p, n in (("full", 192), ("shift", 64), ("rel", 64))}
             settings = lambda folder, model, want, *_: compared.append((want["guidance"], want["abs_mode"], want["adapter_clips"], *(want.get(k.split("=")[0]) for k in expect), *([want.get("reader_weight")] if "--steer" in beat else []),
-                                                                     *([want.get("judge")] if "--ask" in beat else []))) or []
+                                                                     *([want.get("judge")] if "--ask" in beat else []), *([want.get("solid_sha256")] if "--solid" in beat else []))) or []
             beside = lambda found, name: {"name": name, "R1": {"192": {"n": 192, "T": {"mean": against[0]}, "followed": against[1], "ruined": ruined}, "128": {"n": 128, "T": {"mean": outside}}}}
             command = ["verify_stage.py", "--gate", str(gate), "--submission", str(sub), "--adapter", str(run / "a.pt"), *(["--sweep", str(sweep)] if swept else []), "--net-blowups", *beat,
                        "--expect", "size=[256, 320]", "shift=5.0", "adapter_clips=64000", *expect, "--trained", *(f"{k}={json.dumps(v)}" for k, v in self.TRAINED.items())]
@@ -482,6 +483,20 @@ class WholeCheckTest(unittest.TestCase):
         self.assertEqual(len(self.check(flags=self.FLAGS + " --again 0.85")[1]["problems"]), 1)  # not without the option
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.check(beat=("--again", "0.85", "--steer", "C:/r.pt", "3"))
+
+    def test_a_candidate_with_a_model_of_the_arm(self):
+        """STATUS 62: it draws the rough videos of weights that have learned with capsules, but not those that chose the guidance."""
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "solid.npz"
+            file.write_text("the model")
+            solid, flags, says = ("--solid", file.as_posix()), f"{self.FLAGS} --solid {file.as_posix()}", hashlib.sha256(b"the model").hexdigest()
+            for swept, before in (("old", [None] * 4), (None, [])):
+                code, report, _, compared = self.check(beat=solid, flags=flags, swept=swept, expect=() if swept else ("guidance=2",))
+                self.assertEqual((code, report["problems"], report["state"]), (0, [], "done"))
+                self.assertEqual([x[-1] for x in compared], before + [says] * 5)
+            for other in (self.FLAGS, flags.replace("solid.npz", "another.npz")):
+                self.assertEqual(len(self.check(beat=solid, flags=other)[1]["problems"]), 1, other)
+            self.assertEqual(len(self.check(flags=flags)[1]["problems"]), 1)  # nobody has registered it
 
     def test_a_setting_that_the_text_says(self):
         """R1n gets the commands as numbers, though the rule of R1 leaves them out: what the text says is given to every comparison."""
