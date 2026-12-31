@@ -104,6 +104,34 @@ class TowerTest(unittest.TestCase):
                 self.assertEqual(action.reshape(16, 8).shape, got["action"][i].shape)
                 self.assertLess(float((got["action"][i] - action.reshape(16, 8)).abs().max() / action.abs().max()), 1e-4)
 
+    def test_pieces_of_a_larger_picture(self):
+        """Two clips that show different parts: their tokens have the places of those parts, by hand and with autograd."""
+        _, cfg, model, _, _ = build("nano", rank=4, train_small=True)
+        with torch.no_grad():
+            for p in model.lora.b.values():
+                p.normal_(0, 0.05)
+        corner = torch.tensor([[1, 2], [3, 0]])
+        whole = [x[:-tw.ACTION_STEPS].unflatten(0, (3, 5, 6)) for x in model.rope(3, 5, 6, 30.0, corner.device)]
+        for got, x in zip(model.places(3, 2, 3, 30.0, corner.device, ((5, 6), corner)), whole):
+            for i, (top, left) in enumerate(corner.tolist()):
+                self.assertTrue(torch.equal(got[i, :18].unflatten(0, (3, 2, 3)), x[:, top : top + 2, left : left + 3]))
+                self.assertTrue(torch.equal(got[i, 18:], got[0, 18:]))
+        xt, sigma, feats = self.inputs()
+        seen, grads = {}, {}
+        for by_hand in (True, False):
+            model.by_hand = by_hand
+            for name, piece in (("two", ((5, 6), corner)), ("same", ((5, 6), corner[:1].expand(2, -1))), ("none", None), ("all", ((2, 3), 0 * corner))):
+                model.zero_grad(set_to_none=True)
+                model.loss_backward(xt, sigma, feats, lambda v: seen.__setitem__((name, by_hand), v.detach().clone()) or v.pow(2).mean(), fps=30.0, piece=piece)
+                grads[name, by_hand] = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+            self.assertTrue(torch.equal(seen["none", by_hand], seen["all", by_hand]))
+            self.assertLess(float((seen["two", by_hand][0] - seen["same", by_hand][0]).abs().max()), 1e-5)  # each clip has its own places
+            self.assertGreater(float((seen["two", by_hand][1] - seen["same", by_hand][1]).abs().max()), 1e-4)
+        for name in ("two", "none"):
+            self.assertLess(float((seen[name, True] - seen[name, False]).abs().max()), 1e-4)
+            for n, want in grads[name, False].items():
+                self.assertLess(float((grads[name, True][n] - want).abs().max()), 1e-5 + 1e-4 * float(want.abs().max()), n)
+
     def test_layerwise_backward_equals_autograd(self):
         for kind, by_hand, keep in (("nano", True, 0), ("nano", True, 2), ("nano", False, 0), ("nano", False, 2), ("edge", False, 1)):
             _, cfg, model, _, _ = build(kind, rank=4, train_small=True)

@@ -34,6 +34,7 @@ from wmgen.c3 import guide
 from wmgen.c3 import reader as rd
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
+from wmgen.c3 import window as wd
 from wmgen.c3.pose import POSE_NUMBERS, ActionInput, Corrections
 from wmgen.c3.vary import Vary
 from wmscore import data as wdata
@@ -267,7 +268,8 @@ class Mirror:
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
           "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored", "fix_wrist",
-          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "arm_weight", "vary", "noise_below", "drawer", "ema", "seed")
+          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "arm_weight", "vary", "noise_below", "window", "drawer", "ema",
+          "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -463,6 +465,8 @@ def parser() -> argparse.ArgumentParser:
                     help="share of the clips that are shown in other colours and from a slightly turned and nearer camera (wmgen.c3.vary)")
     ap.add_argument("--noise-below", type=float, default=1.0, metavar="LEVEL",
                     help="only noise levels up to this one are learned, for a model that finishes videos from there (wmgen.c3.gen --again)")
+    ap.add_argument("--window", type=int, nargs=2, default=None, metavar=("H", "W"),
+                    help="learn from pieces of this size of pictures of --size, mostly from where something moves (wmgen.c3.window)")
     ap.add_argument("--drawer", nargs="?", const="", default=None, metavar="SHA256",
                     help="the network paint.pt (wmgen.arm.paint) in the run folder draws the arm of the rough videos first")
     ap.add_argument("--rough-start", type=float, default=0.1, help="how strongly a new input layer lets the rough video in, see wmgen.c3.guide.start")
@@ -524,6 +528,8 @@ def main() -> None:
     height, width = args.size
     if height % 32 or width % 32:
         raise SystemExit("--size must be multiples of 32")
+    if args.window and any(n % 32 or n > whole for n, whole in zip(args.window, args.size)):
+        raise SystemExit("--window must be multiples of 32 and fit into --size")
     args.snapshot = wt.find_snapshot(args.snapshot)
     torch.manual_seed(args.seed)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -563,8 +569,8 @@ def main() -> None:
         raise SystemExit("--motion-loss needs --motion-reader")
     if args.arm_weight != 1 and not args.rough:
         raise SystemExit("--arm-weight needs --rough")
-    if args.vary and (args.read_latents or args.save_latents):
-        raise SystemExit("--vary changes the clips, so their latents are neither those of other runs nor of use to them")
+    if (args.vary or args.window) and (args.read_latents or args.save_latents):
+        raise SystemExit("--vary and --window change the clips, so their latents are neither those of other runs nor of use to them")
     if args.joint_prob and action_input.robot:
         raise SystemExit("--joint-prob only knows the noise scale of the joint features")
     judge = MotionJudge(args.motion_reader, device, *args.motion_noise, vars(args)) if args.motion_loss else None
@@ -596,7 +602,8 @@ def main() -> None:
         planned = planned_end(args.out / "log.jsonl") if args.finish_in_session else None
         if planned is not None and seen >= planned:  # started once more by mistake: the learning rates would go up again
             raise SystemExit(f"this run has ended as planned at clip {planned}")
-    tokens = 5 * (height // 32) * (width // 32) + tw.ACTION_STEPS
+    whole = height // 32, width // 32  # the pictures in tokens
+    tokens = 5 * math.prod(n // 32 for n in args.window or args.size) + tw.ACTION_STEPS
     keep = args.keep if args.keep >= 0 else auto_keep(model, opt, args.batch, tokens, args.reserve_gib)
     log({"gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu", "store": store, "keep": keep,
          "by_hand": model.by_hand,
@@ -626,7 +633,11 @@ def main() -> None:
     for micro, (frames, actions, clips, *scene) in enumerate(loader, 1):
         waited += time.time() - fetch
         rng = torch.Generator(device).manual_seed(args.seed * 1_000_003 + seen)  # the noise depends only on the position
-        encode = frames.numel() > 0
+        encode, corner = frames.numel() > 0, None
+        if args.window:
+            frames = frames.to(device)
+            corner = wd.corners(frames, args.window, rng)
+            frames = torch.stack([wd.cut(f, c, args.window) for f, c in zip(frames, corner)])
         x0 = vae.encode(frames) if encode else kept.get(clips, actions).to(device, torch.float32)
         b = len(x0)
         used = torch.rand(b, device=device, generator=rng) >= args.action_dropout
@@ -656,7 +667,7 @@ def main() -> None:
         if args.rough:
             shown = scene[0]["known"].to(device) & used & (torch.rand(b, device=device, generator=rng) >= args.rough_dropout)
             feats[shown & (torch.rand(b, device=device, generator=rng) < args.rough_only)] = 0
-            rough = guide.numbers({**scene[0], "known": shown.cpu()}, vae.encode, device, better, near)
+            rough = guide.numbers({**scene[0], "known": shown.cpu()}, vae.encode, device, better, near, args.window and (args.window, corner))
         errors, counts = [], None if frozen is None else (~frozen[clips]).float().to(device)
 
         def loss_fn(v: torch.Tensor, v_act: torch.Tensor | None = None) -> torch.Tensor:
@@ -676,7 +687,7 @@ def main() -> None:
                 e = e + args.motion_loss * e_motion
             return (e if counts is None else e * counts).mean() / args.accum
 
-        model.loss_backward(xt, sigma, feats, loss_fn, keep=keep, noisy=noisy, rough=rough)
+        model.loss_backward(xt, sigma, feats, loss_fn, keep=keep, noisy=noisy, rough=rough, piece=args.window and (whole, corner))
         seen += b
         if encode:
             latents.add(clips, x0, recorded)

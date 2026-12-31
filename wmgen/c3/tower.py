@@ -95,10 +95,10 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """x (B, N, heads, head_dim); cos, sin (N, head_dim)."""
+    """x (B, N, heads, head_dim); cos, sin (N, head_dim), or (B, N, head_dim) if they differ between the clips."""
     half = x.shape[-1] // 2
     turned = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
-    return x * cos[:, None] + turned * sin[:, None]
+    return x * cos.unsqueeze(-2) + turned * sin.unsqueeze(-2)
 
 
 def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, causal: bool = False) -> torch.Tensor:
@@ -377,6 +377,20 @@ class GenModel(nn.Module):
             self._rope_key = key
         return self._rope
 
+    def places(self, t: int, h: int, w: int, fps: float, device, piece: tuple[tuple[int, int], torch.Tensor] | None = None):
+        """cos, sin of the tokens of clips of t x h x w. piece: ((H, W), corner (B, 2)), all in tokens, if every clip is a part of a picture
+        of H x W whose upper left token is at `corner` (wmgen.c3.window). Its tokens have the places that they have in there."""
+        if piece is None:
+            return self.rope(t, h, w, fps, device)
+        (height, width), corner = piece
+        cos, sin = self.rope(t, height, width, fps, device)
+        rows, columns = (corner[:, k, None].to(device) + torch.arange(n, device=device) for k, n in enumerate((h, w)))  # (B, h), (B, w)
+        frames = torch.arange(t, device=device)[None, :, None, None] * height * width
+        video = (frames + rows[:, None, :, None] * width + columns[:, None, None, :]).flatten(1)
+        actions = torch.arange(len(cos) - ACTION_STEPS, len(cos), device=device).expand(len(corner), -1)
+        index = torch.cat([video, actions], dim=1)
+        return cos[index], sin[index]
+
     def patchify(self, x: torch.Tensor) -> torch.Tensor:
         return patchify(x, self.cfg.patch)
 
@@ -440,16 +454,17 @@ class GenModel(nn.Module):
         return self.head(x, t, h, w)
 
     def loss_backward(self, xt: torch.Tensor, sigma: torch.Tensor, feats: torch.Tensor, loss_fn, fps: float = FPS,
-                      keep: int = 0, noisy: torch.Tensor | None = None, rough: torch.Tensor | None = None) -> torch.Tensor:
+                      keep: int = 0, noisy: torch.Tensor | None = None, rough: torch.Tensor | None = None,
+                      piece: tuple[tuple[int, int], torch.Tensor] | None = None) -> torch.Tensor:
         """Forward, loss_fn(velocity) -> scalar, and backward into every trainable parameter; returns the loss.
 
         The first `keep` layers hold what the backward pass needs from the forward pass (more memory, no recomputation);
         with autograd that is not possible in a StreamStore. With `noisy` (see embed) loss_fn gets the velocity of the
-        actions as its second argument.
+        actions as its second argument. piece: see places.
         """
         c = self.cfg
         t, h, w = xt.shape[2], xt.shape[3] // c.patch, xt.shape[4] // c.patch
-        cos, sin = self.rope(t, h, w, fps, xt.device)
+        cos, sin = self.places(t, h, w, fps, xt.device, piece)
         tokens = self.embed(xt, sigma, feats, noisy, rough)
         order = list(range(c.layers))
         self.store.plan(order + order[::-1])
