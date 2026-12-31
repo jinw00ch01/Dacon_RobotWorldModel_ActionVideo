@@ -51,8 +51,6 @@ from wmgen.video_io import NUM_FRAMES, read_mp4, write_mp4
 from wmscore import data as wdata
 
 LATENT_FRAMES = 1 + (cl.CLIP - 1) // tw.TEMPORAL
-LATENT_PIXELS = 16  # of the video per latent place, in both directions
-ROUGH_CHANGE = 20  # a grey level difference from the given image by which a place of a rough video counts as moved
 
 
 def range_of(trained: dict) -> str:
@@ -110,16 +108,6 @@ class Steer:
         push = -self.weight * s / (1 - s) * grad[:, :, 1:]
         size = push.flatten(1).norm(dim=1) / v.flatten(1).norm(dim=1)
         return push * (self.limit / size.clamp(min=self.limit)).view(-1, 1, 1, 1, 1)
-
-
-def moved_places(rough: torch.Tensor) -> torch.Tensor:
-    """(B, 17, H, W, 3) uint8 rough videos -> (B, 1, T - 1, h, w): 1 for the latent places after the first frame in which the
-    video differs from its first frame."""
-    x = rough.permute(0, 1, 4, 2, 3).float()
-    x = F.avg_pool2d(x.flatten(0, 1), 4).unflatten(0, x.shape[:2])  # single pixels do not count
-    apart = (x[:, 1:] - x[:, :1]).abs().amax(dim=2)  # (B, 16, H / 4, W / 4)
-    apart = F.max_pool3d(apart[:, None], (tw.TEMPORAL, LATENT_PIXELS // 4, LATENT_PIXELS // 4))
-    return (apart > ROUGH_CHANGE).float()
 
 
 @torch.no_grad()
@@ -183,7 +171,7 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
         told["still"] = (vae.encode(small.repeat(1, cl.CLIP, 1, 1, 1)), held.to(vae.device))
     if rough is not None:
         rough = torch.from_numpy(rough)
-        jump, start = rough_level, {"begin": vae.encode(rough), "places": moved_places(rough).to(vae.device), "hold": rough_hold}
+        jump, start = rough_level, {"begin": vae.encode(rough), "places": guide.moved_places(rough).to(vae.device), "hold": rough_hold}
     lats = [sample(model, first, feats.to(vae.device), steps, shift, guidance, seed + k, steer, want, jump, first_guidance, **start, **told)
             for k in range(samples)]
     lat = lats[0]

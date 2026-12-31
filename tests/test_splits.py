@@ -43,6 +43,16 @@ class HoldoutV1Test(unittest.TestCase):
         datasets = [f"{r['user']}/{r['dataset']}" for r in which]
         self.assertEqual({d: datasets.count(d) for d in datasets}, {d: 40 if d.startswith("bensprenger/") else 4 for d in self.m["val_datasets"]})
 
+    def test_windows_of_learned_robots(self):
+        """From training robots only, each from an episode of its own (docs/STATUS.md 60)."""
+        rows = list(csv.DictReader(open(os.path.join(SPLITS, "learned_v1_windows.csv"), encoding="utf-8")))
+        robots = [f"{r['user']}/{r['dataset']}" for r in rows]
+        self.assertEqual((len(rows), len(set(robots)), max(robots.count(d) for d in robots)), (51, 28, 2))
+        self.assertFalse(set(robots) - set(self.m["train_datasets"]))
+        self.assertEqual(len({r["parquet"] for r in rows}), 51)
+        for r in rows:
+            self.assertTrue(r["parquet"].endswith(f"episode_{int(r['episode_index']):06d}.parquet") and r["video"].endswith(f"episode_{int(r['episode_index']):06d}.mp4"))
+
 
 if __name__ == "__main__":
     unittest.main()

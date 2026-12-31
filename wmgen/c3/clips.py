@@ -6,6 +6,12 @@ window comes back only after its dataset has run out. So any prefix of the order
 trains on N samples encodes exactly N clips, and a stopped run continues at the next unseen clip.
 
 python -m wmgen.c3.clips --out plan.npz        (needs only open/data/train; about a minute)
+
+With --after a trained model goes on with all provided robots, also those that the split keeps for the tests (with_every_robot,
+docs/STATUS.md 60). What such a model makes of the holdout says nothing about robots that it does not know.
+
+python -m wmgen.c3.clips --after C:/Dacon/WM_Shared/c3/runs/r1/plan.npz --seen 64000 --total 16000 \
+    --leave-out configs/splits/holdout_v1_val_windows.csv configs/splits/learned_v1_windows.csv --out <new run>/plan.npz
 """
 from __future__ import annotations
 
@@ -28,10 +34,10 @@ STEPS = CLIP - 1
 MOTION_FLOOR = 0.1
 
 
-def train_episodes(train_root: Path, split: str) -> pd.DataFrame:
+def train_episodes(train_root: Path, split: str, robots: str = "train_datasets") -> pd.DataFrame:
     eps = episodes_from_meta(train_root)
     eps["key"] = eps.user + "/" + eps.dataset
-    eps = eps[eps.key.isin(set(wdata.load_split(split)["train_datasets"])) & (eps.rows >= CLIP)]
+    eps = eps[eps.key.isin(set(wdata.load_split(split)[robots])) & (eps.rows >= CLIP)]
     return eps.sort_values(["key", "episode_index"]).reset_index(drop=True)
 
 
@@ -59,8 +65,9 @@ def draw_order(dataset: np.ndarray, motion: np.ndarray, total: int, seed: int) -
     return out
 
 
-def build_plan(train_root: Path, total: int, seed: int = 0, stride: int = 1, split: str = "holdout_v1") -> dict:
-    eps = train_episodes(train_root, split)
+def build_plan(train_root: Path, total: int, seed: int = 0, stride: int = 1, split: str = "holdout_v1", eps: pd.DataFrame | None = None) -> dict:
+    """eps: the episodes, if not all of the split's training datasets (train_episodes)."""
+    eps = train_episodes(train_root, split) if eps is None else eps
     _, std = wdata.load_action_stats()
     with ThreadPoolExecutor(8) as pool:
         actions = list(pool.map(lambda rel: wdata.read_actions(train_root / rel), eps.parquet))
@@ -77,6 +84,28 @@ def build_plan(train_root: Path, total: int, seed: int = 0, stride: int = 1, spl
     return {"video": eps.video.to_numpy(str), "parquet": eps.parquet.to_numpy(str), "episode": ep_of[order].astype(np.int32),
             "start": start_of[order].astype(np.int32), "dataset": codes[ep_of][order].astype(np.int32), "names": names.astype(str),
             "windows": np.int64(len(ep_of)), "seed": np.int64(seed), "stride": np.int64(stride)}
+
+
+def with_every_robot(old: dict, seen: int, total: int, train_root: Path, leave_out: set[str], split: str = "holdout_v1") -> dict:
+    """The order in which a model that has learned the first `seen` clips of `old` goes on with `total` clips of all robots. As many
+    of them show the robots that the split keeps for the tests as makes every robot come as often, in the end, as if all had been in
+    the order from the beginning. The others are the next ones of the old order. leave_out: parquet files of episodes that stay unseen."""
+    kept = train_episodes(train_root, split, "val_datasets")
+    kept = kept[~kept.parquet.isin(leave_out)].reset_index(drop=True)
+    weight = lambda eps: float(np.sqrt((eps.rows - CLIP + 1).groupby(eps.key).sum()).sum())  # as in draw_order
+    share = weight(kept) / (weight(kept) + weight(train_episodes(train_root, split)))
+    seed, stride, more = int(old["seed"]), int(old["stride"]), round(share * (seen + total))
+    rest = np.arange(seen, len(old["start"]))
+    rest = rest[~np.isin(old["parquet"], sorted(leave_out))[old["episode"][rest]]][: max(total - more, 0)]
+    if more + len(rest) != total:
+        raise SystemExit(f"{total} clips are too few or too many: {more} have to show the new robots, {len(rest)} are left of the old order")
+    new = build_plan(train_root, more, seed, stride, split, kept)
+    place, out = np.random.default_rng(seed).permutation(total) < more, {}
+    for key, shift in (("episode", len(old["video"])), ("start", 0), ("dataset", len(old["names"]))):
+        out[key] = np.empty(total, np.int32)
+        out[key][place], out[key][~place] = new[key] + shift, old[key][rest]
+    return {**{k: np.concatenate([old[k], new[k]]) for k in ("video", "parquet", "names")}, **out,
+            "windows": old["windows"] + new["windows"], "seed": old["seed"], "stride": old["stride"]}
 
 
 def frozen_clips(plan: dict) -> np.ndarray:
@@ -123,13 +152,22 @@ def main() -> None:
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--split", default="holdout_v1")
     ap.add_argument("--train-root", type=Path, default=wdata.TRAIN_ROOT)
+    ap.add_argument("--after", type=Path, default=None, help="plan.npz of a training that is to go on with all robots")
+    ap.add_argument("--seen", type=int, default=0, help="with --after: how many clips of that order the model has learned")
+    ap.add_argument("--leave-out", type=Path, nargs="+", default=[], help="with --after: tables of windows (parquet) whose episodes stay unseen")
     args = ap.parse_args()
-    plan = build_plan(args.train_root, args.total, args.seed, args.stride, args.split)
+    if args.after is None:
+        plan = build_plan(args.train_root, args.total, args.seed, args.stride, args.split)
+    else:
+        unseen = {p for f in args.leave_out for p in pd.read_csv(f)["parquet"]}
+        plan = with_every_robot(dict(np.load(args.after)), args.seen, args.total, args.train_root, unseen, args.split)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.out, **plan)
     first = plan["episode"][:64_000].astype(np.int64) * 100_000 + plan["start"][:64_000]
+    kept = np.isin(plan["names"], wdata.load_split(args.split)["val_datasets"])
     print(json.dumps({"episodes": len(plan["video"]), "datasets": len(plan["names"]), "windows": int(plan["windows"]),
-                      "order": args.total, "unique_in_first_64k": int(len(np.unique(first)))}))
+                      "order": args.total, "unique_in_first_64k": int(len(np.unique(first))),
+                      "clips_of_test_robots": {str(plan["names"][d]): int((plan["dataset"] == d).sum()) for d in np.flatnonzero(kept)}}))
 
 
 if __name__ == "__main__":

@@ -2,6 +2,8 @@
 --batch): mean training error per run over a range of clips, and the difference to the first run with its standard error.
 
 python tools/analysis/compare_runs.py C:/Dacon/WM_Shared/c3/runs/lr_a C:/Dacon/WM_Shared/c3/runs/lr_b --first 800 --last 1600
+
+With --near the errors near the arm that moves in the rough video, of the clips that were shown one.
 """
 from __future__ import annotations
 
@@ -14,13 +16,13 @@ import numpy as np
 import pandas as pd
 
 
-def load(run: Path) -> pd.DataFrame:
-    t = pd.read_csv(run / "clip_errors.csv", names=["clip", "sigma", "error"])
+def load(run: Path, name: str = "clip_errors.csv") -> pd.DataFrame:
+    t = pd.read_csv(run / name, names=["clip", "sigma", "error"])
     return t.drop_duplicates("clip", keep="last").set_index("clip").sort_index()
 
 
-def compare(runs: list[Path], first: int, last: int) -> list[dict]:
-    tables = [load(r) for r in runs]
+def compare(runs: list[Path], first: int, last: int, name: str = "clip_errors.csv") -> list[dict]:
+    tables = [load(r, name) for r in runs]
     clips = tables[0].index
     for t in tables[1:]:
         clips = clips.intersection(t.index)
@@ -54,8 +56,9 @@ def main() -> None:
     ap.add_argument("runs", type=Path, nargs="+")
     ap.add_argument("--first", type=int, default=0)
     ap.add_argument("--last", type=int, default=10**9)
+    ap.add_argument("--near", action="store_true")
     args = ap.parse_args()
-    for run, row in zip(args.runs, compare(args.runs, args.first, args.last)):
+    for run, row in zip(args.runs, compare(args.runs, args.first, args.last, "near_errors.csv" if args.near else "clip_errors.csv")):
         print(json.dumps(row | {"val": last_validation(run)}))
 
 

@@ -8,7 +8,7 @@ from unittest import mock
 import numpy as np
 import torch
 
-from wmgen.c3 import choose, gen, pose
+from wmgen.c3 import choose, gen, guide, pose
 from wmgen.c3 import reader as rd
 from wmgen.c3 import weights as wt
 from wmgen.mirrored import MIRRORED
@@ -114,7 +114,7 @@ class SteerTest(unittest.TestCase):
         rough[0, 9, 0, 0] = 255  # a single pixel is noise
         want = torch.zeros(1, 1, 4, 4, 4)
         want[0, 0, 1, 1, 2] = 1
-        self.assertTrue(torch.equal(gen.moved_places(rough), want))
+        self.assertTrue(torch.equal(guide.moved_places(rough), want))
 
     def test_rough_videos_get_the_size_of_the_model(self):
         with tempfile.TemporaryDirectory() as d:
