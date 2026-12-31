@@ -40,6 +40,7 @@ LEARNED = {FINDER: {"steps": "8000", "batch": "32", "lr": "0.0002", "seed": "0"}
            SECOND: {"steps": "4000", "batch": "32", "lr": "0.0001", "seed": "0", "cut": "0.5"}}
 TWO_ARMS = ("frk2/so100large", "bensprenger/right_arm_p_brick_in_box_with_y_noise_v0")  # a second arm on the desk misled the first
 NAME, DRAWS = "rough", 20000  # of our files in verify_scores; random draws for the 95% ranges
+RUINED = 0.1  # by which T of a window has to change to be counted as ruined, or as saved (STATUS 61)
 CODING = 1.0  # by which a network's video may differ from what it draws here, the mean of 0..255: coding (0.3) and half precision (0.6 to 0.9)
 RULE = {"gain": 0.015, "followed": 0.9, "sure_points": 5, "levels": (0.9, 0.75, 0.6), "better": 0.005, "like": 1.5,
         "sure": 2.5, "unseen_robots": 0.7,  # of a network that draws: standard errors against the candidate before it; see judge_input
@@ -57,7 +58,7 @@ FURTHER = "n1 0.9"  # a second candidate next to the rough videos as they are, w
 R0N, FIRST = os.path.join(vs.SH, "arm_gates", "r0_n1"), "gate_" + FURTHER.replace(" ", "_")  # its gate, and the name of our report on it
 R0N_SETS = {**{root: os.path.join(R0N, part) for root, part in ((vs.FULL, "full"), (vs.NEW64, "newer"), (vs.D1, "shift"), (vs.SUB64, "rel"))},
             vs.EVAL: os.path.join(vs.SH, "submissions", "arm_r0_n1")}  # where its videos of the clips of a folder are
-RIVALS = {"R0n": (R0N, f"{NAME}_{FIRST}"), **{n: (os.path.join(vs.SH, "c3_gates", n.lower()), f"c3_gates_{n.lower()}") for n in ("R1", "R1n", "R1s")}}
+RIVALS = {"R0n": (R0N, f"{NAME}_{FIRST}"), **{n: (os.path.join(vs.SH, "c3_gates", n.lower()), f"c3_gates_{n.lower()}") for n in ("R1", "R1n", "R1s", "R1a")}}
 # their gates, and our names of the scores; not all of them come to their gate
 JUDGE = os.path.join(ARM, "match", "judge.pt")  # says which of two arms is bent like the readings (STATUS 48 (퍼)), and its registered training
 JUDGED = {"steps": "6000", "batch": "40", "lr": "0.0003", "cut": "0.7", "most": "300", "seed": "0"}
@@ -103,9 +104,10 @@ def clips(root):
 
 
 def spread(x, who):
-    """Mean of x over windows, its standard error if windows or whole robots or uploaders were drawn, and the 95% ranges."""
+    """Mean of x over windows, its standard error if windows or whole robots or uploaders (or episodes, if `who` has them) were drawn, and the
+    95% ranges."""
     rng, v, out = np.random.default_rng(2026), x.to_numpy(float), {"mean": float(x.mean())}
-    for name, by in (("windows", None), ("robots", "robot"), ("uploaders", "user")):
+    for name, by in (("windows", None), *([("episodes", "episode")] if "episode" in who else []), ("robots", "robot"), ("uploaders", "user")):
         groups = [v[i : i + 1] for i in range(len(v))] if by is None else [v[(who[by].reindex(x.index) == g).to_numpy()] for g in sorted(set(who[by].reindex(x.index)))]
         total, size, k = np.array([g.sum() for g in groups]), np.array([len(g) for g in groups]), len(groups)
         se = np.sqrt(k / max(k - 1, 1) * ((total - size * v.mean()) ** 2).sum()) / len(v)
@@ -130,21 +132,23 @@ def commanded(ids):
     return a - a[:, :1]
 
 
-def motion(read, ids):
+def motion(read, ids, told=None):
     """The mean size of the motion since the first frame, which share of the commanded motion it holds, and the size of the rest (rms),
-    which nobody has commanded."""
-    x, told = np.stack([read[i] - read[i][:1] for i in ids]), commanded(ids)
+    which nobody has commanded. told: the commanded motion, if these are not windows of FULL"""
+    x, told = np.stack([read[i] - read[i][:1] for i in ids]), commanded(ids) if told is None else told
     share = float((x * told).sum() / (told**2).sum())
     return {"movement": float(np.abs(x).mean()), "share": share, "rest": float(np.sqrt(((x - share * told) ** 2).mean()))}
 
 
-def compare(found, base, read, usual, ids, who):
-    """found, base: {idm: table}; read, usual: their readings. T is the mean over both IDMs, as registered."""
+def compare(found, base, read, usual, ids, who, told=None):
+    """found, base: {idm: table}; read, usual: their readings. T is the mean over both IDMs, as registered. ruined: windows whose T is higher by
+    more than RUINED, less those in which it is lower by as much. told: see `motion`"""
     d = {m: found[m].loc[ids] - base[m].loc[ids] for m in vs.IDMS}
     values = {"T": sum(x["T"] for x in d.values()) / len(d), "visual": d["idm_v2"]["visual"],
               **{f"action_{m}": x["action"] for m, x in d.items()}}
-    ours, theirs = motion(read, ids), motion(usual, ids)
+    ours, theirs = motion(read, ids, told), motion(usual, ids, told)
     out = {"n": len(ids), **{k: spread(x, who) for k, x in values.items()}, "movement": ours["movement"] / theirs["movement"],
+           "ruined": int((values["T"] > RUINED).sum()) - int((values["T"] < -RUINED).sum()),
            "followed": ours["share"] / theirs["share"], "motion": [ours, theirs]}
     robot = values["T"].groupby(who.robot.reindex(ids))
     out["T_by_robot"] = {k: [round(float(v), 4), int(robot.size()[k])] for k, v in robot.mean().sort_values().items()}
