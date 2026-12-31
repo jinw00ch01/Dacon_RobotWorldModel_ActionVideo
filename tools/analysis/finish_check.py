@@ -27,9 +27,18 @@ def scores(gate: Path, ids: list[str]) -> dict[str, pd.DataFrame]:
     return {m: t.assign(T=0.3 * t["dino"] + 0.3 * t["r3d"] + 0.4 * t["action"]) for m, t in tables.items()}
 
 
+def anchored(gate: Path) -> Path:
+    """The gate's 192 videos with the anchor, of whatever kind it is (wmgen.v5_run.anchor_name)."""
+    found = sorted((gate / "full").glob("anchor_t20*/videos"))
+    if len(found) != 1:
+        raise SystemExit(f"{gate}: {len(found)} kinds of anchored videos, not one")
+    return found[0]
+
+
 def moves(gate: Path, ids: list[str], want: np.ndarray, reads: Path) -> dict[str, float]:
     """The share of the commanded motion that idm_v2 reads in the gate's 192 videos, and how much it sees the arm move."""
-    kept = reads / f"{gate.name}_192_v2.npy"
+    videos_at = anchored(gate)
+    kept = reads / f"{gate.name}{videos_at.parent.name.removeprefix('anchor_t20')}_192_v2.npy"
     if not kept.exists():
         import torch
 
@@ -42,7 +51,7 @@ def moves(gate: Path, ids: list[str], want: np.ndarray, reads: Path) -> dict[str
         net, got = load_idm(SHARED / "idm" / "idm_v2.pt", "cpu"), []
         with torch.no_grad():
             for k in range(0, len(ids), 8):
-                videos = [read_mp4(gate / "full" / "anchor_t20" / "videos" / f"{i}.mp4")[:16] for i in ids[k : k + 8]]
+                videos = [read_mp4(videos_at / f"{i}.mp4")[:16] for i in ids[k : k + 8]]
                 x = np.stack([[letterbox(p, IDM_H, IDM_W) for p in v] for v in videos])
                 got.append(net(torch.from_numpy(x).permute(0, 1, 4, 2, 3).float().div(255.0)).float().numpy())
         reads.mkdir(parents=True, exist_ok=True)

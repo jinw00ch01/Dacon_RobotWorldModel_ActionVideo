@@ -1,5 +1,7 @@
 """The lines of docs/STATUS.md 66 that a candidate with another second drawing has to pass on the 192 holdout windows."""
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -46,6 +48,19 @@ class FinishCheckTest(unittest.TestCase):
             out = asked(new, **more)
             self.assertIn(line, self.failed(out))
             self.assertFalse(out["PASS"])
+
+    def test_the_videos_of_either_anchor(self):
+        want = np.arange(12.0).reshape(1, 2, 6)
+        with tempfile.TemporaryDirectory() as d:
+            gate, reads = Path(d) / "r1f", Path(d) / "reads"
+            reads.mkdir()
+            for name, kept, share in (("anchor_t20", "r1f_192_v2.npy", 0.5), ("anchor_t20_detail4", "r1f_detail4_192_v2.npy", 0.75)):
+                (gate / "full" / name / "videos").mkdir(parents=True)
+                np.save(reads / kept, want * share)
+                self.assertAlmostEqual(fc.moves(gate, ["hold_000000"], want, reads)["share"], share)
+                (gate / "full" / name).rename(gate / name)
+            with self.assertRaises(SystemExit):
+                fc.anchored(gate)
 
 
 if __name__ == "__main__":
