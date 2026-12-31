@@ -401,12 +401,15 @@ class TrainAndGenerateTest(unittest.TestCase):
         with mock.patch.object(sys, "argv", [*ahead, "16"]):
             shutil.rmtree(out / "shapes")
             shapes.main()
-        with self.assertRaisesRegex(SystemExit, "as they are"):
-            self.train(out, 16, *on, "--vary", "0.5")
         with self.assertRaisesRegex(SystemExit, "for --rough"):
             self.train(out, 16, *on[1:])
         log = self.train(out, 16, *on)
         self.assertEqual(log[-1]["clip"], 16)
+        varied = self.root / "varied"  # changed clips need no shapes of their own
+        shutil.copytree(out / "shapes", varied / "shapes")
+        for f in ("solid.npz", "joints.pt"):
+            shutil.copyfile(out / f, varied / f)
+        self.assertEqual(self.train(varied, 8, *on, "--vary", "0.5")[-1]["clip"], 8)
         args = torch.load(out / "adapter_0000016.pt", weights_only=False)["args"]
         self.assertEqual([args["solid"], args["joints"]], names)
         self.assertEqual(carry_on.recipe_flags({"rough": True, "solid": names[0], "joints": names[1]}), ["--rough", "--solid", names[0], "--joints", names[1]])
@@ -419,9 +422,13 @@ class TrainAndGenerateTest(unittest.TestCase):
         for i in range(2):
             Image.fromarray(np.full((48, 64, 3), 100, np.uint8)).save(eval_root / "images" / f"s{i}.png")
             np.save(eval_root / "actions" / f"s{i}.npy", np.cumsum(np.ones((16, 6), np.float32), 0))
-        (self.root / "found.json").write_text(json.dumps({"s0": {"camera": camera, "zero": [0] * 6, "used": 7}, "s1": {"camera": camera, "zero": [0] * 6, "used": 1}}))
+        found = {"s0": {"camera": camera, "zero": [0] * 6, "used": 7}, "s1": {"camera": camera, "zero": [0] * 6, "used": 1}}
+        (self.root / "found.json").write_text(json.dumps(found))
         argv = ["gen", "--snapshot", str(self.root / "snap"), "--adapter", str(out / "adapter_0000016.pt"), "--eval-root", str(eval_root), "--steps", "2",
                 "--cameras", str(self.root / "found.json"), "--device", "cpu", "--out", str(self.root / "made" / "videos")]
+        with mock.patch.object(sys, "argv", argv), self.assertRaisesRegex(SystemExit, "with other joints"):
+            gen.main()
+        (self.root / "found.json").write_text(json.dumps({n: {**one, "joints": names[1]} for n, one in found.items()}))
         with mock.patch.object(sys, "argv", argv):
             gen.main()
         stats = json.loads((self.root / "made" / "gen_stats.json").read_text())

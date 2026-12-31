@@ -15,6 +15,7 @@ from tests.test_arm_solid import model
 from wmgen.arm import cameras, shown
 from wmgen.c3 import guide, shapes
 from wmgen.c3.pose import Corrections, measured
+from wmgen.c3.vary import Change
 
 
 def save_solid(path: Path) -> None:
@@ -86,8 +87,12 @@ class ShapesTest(unittest.TestCase):
         self.assertFalse(bool(own(1, picture, act)["known"]))
         both = guide.together([own(2, self.pictures["e0.mp4", 2], act), own(1, picture, act)])
         self.assertEqual(both["known"].tolist(), [True, False])
-        with self.assertRaisesRegex(ValueError, "as they are"):
-            own(2, picture, act, change=object())
+        # in a changed clip the arm lies where the change takes it
+        change = Change(hue=60.0, turn=4.0, zoom=1.2)
+        moved = own(3, change.frames(picture[None])[0], act, change=change)
+        torch.testing.assert_close(moved["camera"], change.camera(one["camera"]).float())
+        torch.testing.assert_close(moved["q"], one["q"])
+        self.assertGreater(float((moved["paint"] - one["paint"]).abs().max()), 0.05)
 
     def test_goes_on_and_knows_what_others_have_found(self):
         self.run_it("shapes", 0, 4)

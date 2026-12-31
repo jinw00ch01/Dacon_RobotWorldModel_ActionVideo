@@ -581,8 +581,6 @@ def main() -> None:
         raise SystemExit("--arm-weight needs --rough")
     if (args.vary or args.window) and (args.read_latents or args.save_latents):
         raise SystemExit("--vary and --window change the clips, so their latents are neither those of other runs nor of use to them")
-    if args.vary and solid is not None:
-        raise SystemExit("--vary changes the pictures, and the solid model was brought onto them as they are")
     if args.joint_prob and action_input.robot:
         raise SystemExit("--joint-prob only knows the noise scale of the joint features")
     judge = MotionJudge(args.motion_reader, device, *args.motion_noise, vars(args)) if args.motion_loss else None

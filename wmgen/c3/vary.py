@@ -72,6 +72,18 @@ class Change:
         turn = body.rotation(torch.tensor([0.0, 0.0, math.radians(self.turn)], dtype=torch.float64))
         return torch.cat([camera[:1] + math.log(self.zoom), finder.rotation_vector(turn @ body.rotation(camera[1:4])), turn @ camera[4:7]])
 
+    def shape(self, shape: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Where the solid model of the arm lies in the changed picture, from where it lies in the picture as it is
+        (wmgen.arm.solid.fitted): the joints are the same, the lens bends as much at the same places, and the model has other paint."""
+        matrix, table = self.colours()
+        paint = table[(shape["paint"].numpy().astype(np.float64) @ matrix.T * 255).round().clip(0, 255).astype(np.uint8)]
+        mask = shape["mask"].numpy()
+        h, w = mask.shape
+        back = np.linalg.inv(self._view(h, w))[:2]
+        mask = cv2.warpAffine(mask.astype(np.uint8), back, (w, h), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+        return {**shape, "camera": self.camera(shape["camera"]).float(), "lens": shape["lens"] / self.zoom**2,
+                "paint": torch.from_numpy(paint.astype(np.float32) / 255), "mask": torch.from_numpy(mask > 0)}
+
 
 class Vary:
     """The change of each clip of an order, or None for the clips that stay as they are. It depends only on the clip's place."""
