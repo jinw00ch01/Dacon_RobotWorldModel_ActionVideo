@@ -54,7 +54,7 @@ FINISH = {"gain": 0.003, "errors": 2, "action": 0.005, "followed": 0.95, "moveme
 SAME_SCORE = 0.003  # means over 64 windows from the GPU and from our code on the CPU have differed by up to 0.001
 SETTINGS = {"steps": 30, "guidance": 3.0, "seed": 0, "size": [240, 320]}
 AGAIN = {"size": [480, 640], "guidance": 0.0, "rough_hold": 0.0, "judge": None, "asked": None}  # STATUS 60: what the second drawing does otherwise
-UNUSED = dict.fromkeys(("reader", "reader_weight", "choose", "repaint", "jump", "rough", "guided_above", "again", "against", "guided_without"))  # ways of making videos that have to be registered
+UNUSED = dict.fromkeys(("reader", "reader_weight", "choose", "repaint", "jump", "rough_jump", "rough", "guided_above", "again", "against", "guided_without", "temperature"))  # ways of making videos that have to be registered
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 

@@ -12,6 +12,8 @@ times as large. A long step leaves the share 1 - jump of it in the state, so the
 
 The mean of several finished samples is another way to the middle, one that keeps the guidance. It shows an arm several times,
 half transparent, so it is taken back to noise level `jump` and the last steps draw one picture from it (repaint).
+
+The first step from a video that is already there can be a long one, too (wmgen.c3.gen --rough-jump).
 """
 from __future__ import annotations
 
@@ -29,8 +31,8 @@ def repaint(scheduler, land: int, clean, noise):
 
 
 def step(scheduler, i: int, land: int, v, t, x):
-    """What scheduler.step does, except that step 0 ends at level `land`. The caller leaves out the steps between the two."""
+    """What scheduler.step does, except that a step from before level `land` ends there. The caller leaves out the steps between the two."""
     if i >= land:
         return scheduler.step(v, t, x, return_dict=False)[0]
     scheduler.set_begin_index(land)
-    return x + float(scheduler.sigmas[land] - scheduler.sigmas[0]) * v
+    return x + float(scheduler.sigmas[land] - scheduler.sigmas[i]) * v

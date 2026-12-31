@@ -63,6 +63,19 @@ class SteerTest(unittest.TestCase):
             self.assertTrue(np.allclose(asked, [levels[0], *rest], atol=1e-3), asked)
             self.assertAlmostEqual(float(x.std()), rest[0] / ((1 - rest[0]) ** 2 + rest[0] ** 2) ** 0.5, delta=0.05)
         self.assertLess(len(asked), 8)
+        # and from another video
+        begin, noise = torch.full((1, 48, 5, 16, 20), 2.0), torch.randn(48, 4, 16, 20, generator=torch.Generator().manual_seed(0))
+        draw = lambda **more: gen.sample(World(), first, feats, 30, 5.0, 0.0, 0, jump=0.85, begin=begin, **more)[:, :, 1:]
+        plain = draw()
+        for leap in (0.6, 0.01):
+            asked.clear()
+            x, high = draw(leap=leap), [s for s in levels if s <= 0.85]
+            rest = [s for s in levels if s <= leap]
+            self.assertTrue(np.allclose(asked, [high[0], *rest], atol=1e-3), asked)
+            self.assertLess(float(x.std()), float(plain.std()) - 0.1)
+        start, told = (1 - high[0]) * 2 + high[0] * noise, asked[0]  # in one step to the end
+        self.assertTrue(torch.allclose(x[0], start * (1 - high[0] * (2 * told - 1) / ((1 - told) ** 2 + told**2)), atol=1e-4))
+        self.assertTrue(torch.equal(draw(leap=0.85), plain))
 
     def test_less_noise_leads_nearer_to_the_middle(self):
         """Where the possible videos are spread like a Gaussian, a video lies as far from their middle as its noise was large, whether it

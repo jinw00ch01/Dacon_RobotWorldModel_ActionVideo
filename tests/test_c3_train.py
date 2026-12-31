@@ -351,7 +351,7 @@ class TrainAndGenerateTest(unittest.TestCase):
                 self.assertGreater(held[1], held[0])
                 self.assertEqual(*known)
                 first(2).unlink(), second(2).unlink()  # as if it had been stopped before the last clip
-            with self.assertRaisesRegex(SystemExit, "one plain video"), mock.patch.object(sys, "argv", [*twice, "--jump", "0.9"]):
+            with self.assertRaisesRegex(SystemExit, "one plain video"), mock.patch.object(sys, "argv", [*twice, "--repaint", "0.9"]):
                 gen.main()
         (self.root / "lost.json").write_text(json.dumps({k: v for k, v in found.items() if k != "sample_2"}))
         lost = [*argv[: argv.index("--finder")], "--cameras", str(self.root / "lost.json"), *argv[argv.index("--finder") + 2 :]]
@@ -365,16 +365,25 @@ class TrainAndGenerateTest(unittest.TestCase):
         with mock.patch.object(gen, "run", run), mock.patch.object(guide.look, "Looker", Pair), mock.patch.object(gen, "JUDGES", {"j1": self.root / "judge.pt"}), \
                 mock.patch.object(gen.which, "says", lambda evidence: "second"):
             for name, more in (("guided", ("--again-guidance", "1")), ("against", ("--again-guidance", "1", "--again-against", str(self.root / "as_filmed" / "adapter_0000008.pt"))),
-                               ("cooler", ("--again-temperature", "0.5"))):
+                               ("cooler", ("--again-temperature", "0.5")), ("leap", ("--again-jump", "0.4"))):
                 twice[twice.index("--out") + 1] = str(self.root / "twice" / name / "videos")
-                with mock.patch.object(sys, "argv", [*twice, *more]):
+                with mock.patch.object(sys, "argv", [*twice, *more]), mock.patch.object(gen, "sample", wraps=gen.sample) as sampled:
                     gen.main()
-                look[name] = (self.root / "twice" / name / "videos" / "sample_2.mp4").read_bytes()
+                self.assertEqual(sampled.call_args.kwargs.get("leap"), 0.4 if name == "leap" else None)
+                if name != "leap":  # with so few steps there is none to leave out
+                    look[name] = (self.root / "twice" / name / "videos" / "sample_2.mp4").read_bytes()
                 stats = json.loads((self.root / "twice" / name / "gen_stats.json").read_text())
                 self.assertEqual((stats["guidance"], stats.get("against_clips"), "guided_without" in stats, stats.get("temperature")),
-                                 (name != "cooler", 8 if name == "against" else None, False, 0.5 if name == "cooler" else None))
+                                 (name in ("guided", "against"), 8 if name == "against" else None, False, 0.5 if name == "cooler" else None))
+                self.assertEqual((stats.get("rough_jump"), "jump" in stats), (0.4 if name == "leap" else None, False))
+            # a long first step of the first drawing
+            twice[twice.index("--out") + 1] = str(self.root / "longer" / "raw" / "videos")
+            with mock.patch.object(sys, "argv", [*twice, "--jump", "0.8", "--first-guidance", "0"]):
+                gen.main()
+        stats = [json.loads((self.root / "longer" / f / "gen_stats.json").read_text()) for f in ("first", "raw")]
+        self.assertEqual([(s.get("jump"), s.get("first_guidance"), s.get("rough_jump")) for s in stats], [(0.8, 0.0, None), (None, None, None)])
         self.assertEqual((len(set(look.values())), first(2).read_bytes()), (4, video("asked2", 2)))
-        for wrong in (("--guidance", "0", "--against", "a.pt"), ("--again-against", "a.pt"), ("--again-guidance", "1"), ("--again-temperature", "0.5")):
+        for wrong in (("--guidance", "0", "--against", "a.pt"), ("--again-against", "a.pt"), ("--again-guidance", "1"), ("--again-temperature", "0.5"), ("--again-jump", "0.5")):
             with self.assertRaisesRegex(SystemExit, "needs --(guidance|again)"), mock.patch.object(sys, "argv", [*argv, *wrong]):
                 gen.main()
         argv[argv.index("--finder") : argv.index("--finder") + 2] = ["--cameras", str(self.root / "given.json"), "--rough-only"]
@@ -485,12 +494,13 @@ class TrainAndGenerateTest(unittest.TestCase):
             made = mock.Mock(side_effect=lambda *a: (cameras.parent.mkdir(exist_ok=True), cameras.write_text("{}")))
             args = {"adapter": self.root / f"{first}.pt", "again_adapter": second and self.root / f"{second}.pt", "again": 0.85, "again_size": [480, 640],
                     "out": self.root / "raw" / "videos", "which_arm": None, "solid": None, "again_guidance": 0.0, "again_against": None, "against": arm, "batch": 4,
-                    "temperature": 0.7, "again_temperature": 1.0, **more}
+                    "temperature": 0.7, "again_temperature": 1.0, "jump": 0.75, "first_guidance": 0.0, "again_jump": 0.0, **more}
             with mock.patch.object(gen, "run", made), mock.patch.object(sys, "argv", ["gen", "--steps", "2", "--again", "0.85"]):
                 r = gen.drawn_once(argparse.Namespace(**args))
             self.assertEqual(made.call_args.args, ("wmgen.c3.gen", "--steps", "2", "--out", str(self.root / "first" / "videos")))
             self.assertEqual((r.size, r.rough, r.rough_level, r.finder), ([480, 640], self.root / "first" / "videos", 0.85, None))
             self.assertEqual((r.guidance, r.against, r.temperature), (more.get("again_guidance", 0.0), more.get("again_against"), more.get("again_temperature", 1.0)))
+            self.assertEqual((r.jump, r.first_guidance, r.rough_jump), (0.0, None, more.get("again_jump", 0.0)))
             self.assertEqual(r.batch, 2 if r.guidance and r.against is None else 4)  # both halves of the guidance are on the card at once
             return r.adapter.stem, r.cameras, r.solid
 
@@ -500,7 +510,9 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual(then("solid", "better", again_guidance=1.0, again_against=cameras), ("better", cameras, None))
         self.assertEqual(then("solid", "better", again_guidance=1.0), ("better", cameras, None))
         self.assertEqual(then("solid", "better", again_temperature=0.8), ("better", cameras, None))
-        self.assertEqual(gen.of_the_first(["--temperature", "0.9", "--again", "0.85", "--again-temperature", "0.8", "--steps", "2"]), ["--temperature", "0.9", "--steps", "2"])
+        self.assertEqual(then("solid", "better", again_jump=0.6), ("better", cameras, None))
+        self.assertEqual(gen.of_the_first(["--temperature", "0.9", "--jump", "0.7", "--again", "0.85", "--again-temperature", "0.8", "--again-jump", "0.6", "--steps", "2"]),
+                         ["--temperature", "0.9", "--jump", "0.7", "--steps", "2"])
         with self.assertRaisesRegex(SystemExit, "might move another arm"):
             then("capsules", "solid", which_arm=arm)
 

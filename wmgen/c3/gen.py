@@ -23,6 +23,8 @@ for the cameras themselves if they count the joints in another way (wmgen.arm.sh
 from the video without the rough one, or with --again-against from what other weights would draw.
 --temperature: the size of the noise that a video starts from, in place of 1. Below 1 the videos stay nearer to the middle of the possible
 ones (see sample). --again-temperature: the same for the second drawing.
+--again-jump s: the first step of the second drawing goes straight from noise level L to s, as --jump does it for the first drawing;
+--rough-jump is this for a video drawn from --rough.
 Without --adapter the untouched release makes the videos, with the actions as --action-input says (wmgen.c3.pose).
 """
 from __future__ import annotations
@@ -150,7 +152,8 @@ def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: 
            seed: int, steer: Steer | None = None, want: torch.Tensor | None = None, jump: float = 0.0,
            first_guidance: float | None = None, begin: torch.Tensor | None = None, places: torch.Tensor | None = None,
            hold: float = 0.0, numbers: torch.Tensor | None = None, still: tuple[torch.Tensor, torch.Tensor] | None = None,
-           guided_above: float = 0.0, keeps_actions: bool = False, against: Others | None = None, temperature: float = 1.0) -> torch.Tensor:
+           guided_above: float = 0.0, keeps_actions: bool = False, against: Others | None = None, temperature: float = 1.0,
+           leap: float = 0.0) -> torch.Tensor:
     """first (B, C, 1, h, w) clean latents of the given images -> (B, C, T, h, w). Every clip starts from the same noise.
     want (B, 16, 6): the commanded relative actions in z units, for `steer`. jump, first_guidance: see wmgen.long_step. begin: latents of a video to repaint from noise
     level `jump` instead of starting from pure noise; at the `places` it is put back after every step down to noise level `hold`.
@@ -159,17 +162,20 @@ def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: 
     guided_above: guidance only from this noise level upwards, where the motion is decided. Below it, where the look is, there is none.
     keeps_actions: the other half of the guidance lacks only the rough video. against: it lacks nothing, but these weights compute it.
     temperature: the size of the noise. If the possible videos were spread like a Gaussian, the sampler would carry the noise to a video as far
-    from their middle as the noise is large. The score compares with one true video, and the middle is nearer to it than a random one."""
+    from their middle as the noise is large. The score compares with one true video, and the middle is nearer to it than a random one.
+    leap: the noise level that the first step from `begin` reaches (0: the sampler's own steps)."""
     b, c, _, h, w = first.shape
     noise = temperature * torch.randn(c, LATENT_FRAMES - 1, h, w, generator=torch.Generator().manual_seed(seed)).to(first)
     x = noise = noise.expand(b, -1, -1, -1, -1)
     scheduler = wt.make_scheduler(steps, shift)
     land = long_step.landing(scheduler, jump)
     told, both = ({}, {}) if numbers is None else ({"rough": numbers}, {"rough": torch.cat([numbers, torch.zeros_like(numbers)])})
+    start = 0
     if begin is not None:
         x = long_step.repaint(scheduler, land, begin[:, :, 1:], x)
+        start, land = land, max(land, long_step.landing(scheduler, leap))
     for i, t in enumerate(scheduler.timesteps):
-        if i < land and (i > 0 or begin is not None):
+        if i < start or start < i < land:
             continue
         lat = torch.cat([first, x], dim=2)
         sigma = torch.full((b,), float(t) / 1000, device=first.device)
@@ -190,7 +196,7 @@ def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: 
         if still is not None:
             v = holding.straight(v, x, float(scheduler.sigmas[i]), still[0][:, :, 1:], still[1])
         x = long_step.step(scheduler, i, land, v, t, x)
-        s = float(scheduler.sigmas[i + 1])
+        s = float(scheduler.sigmas[max(i + 1, land)])
         if places is not None and s >= hold > 0:
             x = places * ((1 - s) * begin[:, :, 1:] + s * noise) + (1 - places) * x
             scheduler.last_sample = None  # else the sampler's corrector goes back to the state before this
@@ -204,19 +210,21 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
              repaint: float = 0.0, chooser: ch.Chooser | None = None, keep=None, rough: np.ndarray | None = None,
              rough_level: float = 0.0, rough_hold: float = 0.0, scenes: dict[str, torch.Tensor] | None = None,
              better=None, held: torch.Tensor | None = None, guided_above: float = 0.0, solid=None, keeps_actions: bool = False,
-             against: Others | None = None, temperature: float = 1.0) -> list[np.ndarray]:
+             against: Others | None = None, temperature: float = 1.0, leap: float = 0.0) -> list[np.ndarray]:
     """One 16-frame uint8 video per image; frame 0 is the image itself. Of several samples the one stays whose motion the
     reader (or the chooser) finds closest to the commanded one; with `repaint` their mean is drawn again from that noise level
     instead. notes: receives the reader's error of every sample, one row per image. keep: called with the latents of all samples.
     rough (B, 17, height, width, 3): videos from which every sample starts at noise level `rough_level`, see sample. scenes: for a
     model with rough videos as an input, see wmgen.c3.guide, like better and solid. held: places that keep the given image, see
-    wmgen.c3.hold. guided_above, keeps_actions, against, temperature: see sample."""
+    wmgen.c3.hold. guided_above, keeps_actions, against, temperature, leap: see sample."""
     small = torch.from_numpy(np.stack([cl.resize_clip(im[None], height, width) for im in images]))
     first = vae.encode(small)
     want = None if want is None else want.to(vae.device)
     start, told = {}, {k: v for k, v in (("guided_above", guided_above), ("keeps_actions", keeps_actions), ("against", against)) if v}
     if temperature != 1:
         told["temperature"] = temperature
+    if leap:
+        told["leap"] = leap
     if scenes is not None:
         told["numbers"] = guide.numbers(scenes, vae.encode, vae.device, better, solid=solid)
     if held is not None and held.any():
@@ -290,6 +298,7 @@ def of_the_first(flags: list[str]) -> list[str]:
     own.add_argument("--again-guidance")
     own.add_argument("--again-against")
     own.add_argument("--again-temperature")
+    own.add_argument("--again-jump")
     return own.parse_known_args(flags)[1]
 
 
@@ -306,7 +315,7 @@ def drawn_once(args: argparse.Namespace) -> argparse.Namespace:
     cameras = first.parent / "cameras.json"
     halves = 2 if args.again_guidance and args.again_against is None else 1  # of the guidance, on the card together
     then = {"size": args.again_size, "guidance": args.again_guidance, "against": args.again_against, "guided_above": 0.0,
-            "temperature": args.again_temperature,
+            "temperature": args.again_temperature, "jump": 0.0, "first_guidance": None, "rough_jump": args.again_jump,
             "batch": max(1, args.batch // halves), "rough": first, "rough_level": args.again, "rough_hold": 0.0,
             "adapter": args.again_adapter or args.adapter, "finder": None, "judge": None, "ask_model": False, "which_arm": None,
             "solid": None if after.get("solid") else args.solid}
@@ -345,6 +354,7 @@ def main() -> None:
     ap.add_argument("--repaint", type=float, default=0.0, help="average the samples and draw their mean again from this noise level")
     ap.add_argument("--rough", type=Path, default=None, help="folder with a rough video <id>.mp4 of every clip to start from")
     ap.add_argument("--rough-level", type=float, default=0.9, help="noise level at which the sampler starts from it")
+    ap.add_argument("--rough-jump", type=float, default=0.0, help="noise level that the first step from there reaches (0: the sampler's own steps)")
     ap.add_argument("--rough-hold", type=float, default=0.0, help="noise level down to which its moved places are put back (0: never)")
     ap.add_argument("--finder", type=Path, default=None, help="network of wmgen.arm.learn for a model that takes rough videos as an input")
     ap.add_argument("--rough-only", action="store_true", help="such a model gets the actions as numbers only where the camera is not known")
@@ -362,6 +372,7 @@ def main() -> None:
     ap.add_argument("--again-against", type=Path, default=None, metavar="ADAPTER", help="--against of the second drawing")
     ap.add_argument("--temperature", type=float, default=1.0, help="size of the noise that the videos start from")
     ap.add_argument("--again-temperature", type=float, default=1.0, help="the same for the second drawing")
+    ap.add_argument("--again-jump", type=float, default=0.0, metavar="LEVEL", help="--rough-jump of the second drawing")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -381,10 +392,12 @@ def main() -> None:
         raise SystemExit("--first-guidance needs --jump")
     if (args.against and not args.guidance) or (args.again_against and not args.again_guidance) or (args.again_guidance and args.again is None):
         raise SystemExit("--against needs --guidance, --again-against needs --again-guidance, and that needs --again")
-    if args.again is None and args.again_temperature != 1:
-        raise SystemExit("--again-temperature needs --again")
+    if args.again is None and (args.again_temperature != 1 or args.again_jump):
+        raise SystemExit("--again-temperature and --again-jump: this needs --again")
+    if args.rough_jump and not (args.rough and args.rough_jump < args.rough_level and not args.rough_hold):
+        raise SystemExit("--rough-jump needs --rough and a level below --rough-level, and leaves out the steps that --rough-hold is for")
     if args.again is not None:
-        if args.rough or args.jump or args.repaint or args.reader or args.samples > 1 or args.only_look:
+        if args.rough or args.repaint or args.reader or args.samples > 1 or args.only_look or args.again_jump >= args.again:
             raise SystemExit("--again is for one plain video of every clip")
         args = drawn_once(args)
     device = torch.device(args.device)
@@ -473,7 +486,8 @@ def main() -> None:
             steer, torch.stack(want), args.samples, notes, args.jump, args.first_guidance, args.repaint, chooser,
             keep if args.keep_all is not None else None,
             rough_videos(args.rough, chunk, height, width) if args.rough else None, args.rough_level, args.rough_hold,
-            guide.together(scenes) if scenes else None, better, torch.stack(held) if held else None, args.guided_above, shape, keeps_actions, against, args.temperature)
+            guide.together(scenes) if scenes else None, better, torch.stack(held) if held else None, args.guided_above, shape, keeps_actions, against,
+            args.temperature, args.rough_jump)
         for p, frames in zip(chunk, videos):
             write_mp4(frames, args.out / f"{p.stem}.mp4")
         if notes:
@@ -488,7 +502,7 @@ def main() -> None:
              **({"against": str(args.against), "against_clips": against.seen} if against is not None else {}),
              **({"guided_without": "rough video"} if args.guidance and against is None and keeps_actions else {}),
              **({"again": args.again} if args.again is not None else {}), **({"temperature": args.temperature} if args.temperature != 1 else {}),
-             **({"jump": args.jump, "first_guidance": args.first_guidance} if args.jump else {}),
+             **({"jump": args.jump, "first_guidance": args.first_guidance} if args.jump else {}), **({"rough_jump": args.rough_jump} if args.rough_jump else {}),
              **({"samples": args.samples, "repaint": args.repaint} if args.repaint else {}),
              **({"samples": args.samples, "choose": args.choose, "idm": str(args.idm)} if args.choose else {}),
              **({"rough": str(args.rough), "rough_level": args.rough_level, "rough_hold": args.rough_hold} if args.rough else {}),
