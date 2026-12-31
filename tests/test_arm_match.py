@@ -120,8 +120,17 @@ class TwoArmsTest(unittest.TestCase):
             given.append(videos)
             return torch.zeros(len(videos), 48, 5, 4, 6)
 
-        x = guide.numbers(scenes, encode, "cpu")
+        x, near = guide.numbers(scenes, encode, "cpu"), []
         self.assertEqual((float(x[3].abs().max()), len(given[0])), (0, 3))
+        self.assertTrue(torch.equal(guide.numbers(scenes, encode, "cpu", near=near), x))  # near: where the arms move, and beside it
+        there = guide.moved_places(given[0])[:, 0].bool()
+        self.assertEqual((len(near), tuple(near[0].shape), float(near[0][3].max())), (1, (4, 4, 4, 6), 0))
+        for i in range(3):
+            row, col = (d * 1.0 for d in torch.meshgrid(torch.arange(4), torch.arange(6), indexing="ij"))
+            for t in range(4):
+                close = [bool(((row[there[i, t]] - r).abs().maximum((col[there[i, t]] - c).abs()) <= 1).any()) for r in range(4) for c in range(6)]
+                self.assertEqual(near[0][i, t].flatten().bool().tolist(), close)
+        self.assertTrue(0 < float(near[0][1].mean()) < 1)
         made = [rough.render(s, s["q"], s["camera"]) for s in ({k: v[i] for k, v in scenes.items()} for i in (1, 2))]
         torch.testing.assert_close(given[0][0], rough.laid(made)[0])
         differs = (given[0][0] != given[0][1]).any(-1)[1:]

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from wmgen.arm import cameras, look, rough
 from wmgen.c3 import tower as tw
@@ -26,6 +27,8 @@ TOKEN = 32  # pixels
 CELLS = TOKEN // rough.HINT_CELL
 LATENTS = 4 * 48
 NUMBERS = LATENTS + tw.TEMPORAL * CELLS**2 * rough.HINTS + 1
+LATENT_PIXELS = 16  # of the video per latent place, in both directions
+ROUGH_CHANGE = 20  # a grey level difference from the given image by which a place of a rough video counts as moved
 
 
 def scene(picture: np.ndarray, commands: torch.Tensor, camera: torch.Tensor, zero: torch.Tensor, size: tuple[int, int]) -> dict[str, torch.Tensor]:
@@ -84,6 +87,16 @@ class Cameras:
         return {**first, "more": more}
 
 
+def moved_places(rough: torch.Tensor) -> torch.Tensor:
+    """(B, 17, H, W, 3) uint8 rough videos -> (B, 1, T - 1, h, w): 1 for the latent places after the first frame in which the
+    video differs from its first frame."""
+    x = rough.permute(0, 1, 4, 2, 3).float()
+    x = F.avg_pool2d(x.flatten(0, 1), 4).unflatten(0, x.shape[:2])  # single pixels do not count
+    apart = (x[:, 1:] - x[:, :1]).abs().amax(dim=2)  # (B, 16, H / 4, W / 4)
+    apart = F.max_pool3d(apart[:, None], (tw.TEMPORAL, LATENT_PIXELS // 4, LATENT_PIXELS // 4))
+    return (apart > ROUGH_CHANGE).float()
+
+
 def tokens(latents: torch.Tensor, hints: torch.Tensor) -> torch.Tensor:
     """Latents (B, 48, T, h, w) of the rough videos and their hints (B, 4 T - 3, 2 h, 2 w, HINTS) -> (B, T h w / 4, NUMBERS)."""
     b, _, t, h, w = latents.shape
@@ -110,8 +123,10 @@ def drawer(folder: Path, device, sha256: str = ""):
 
 
 @torch.no_grad()
-def numbers(scenes: dict[str, torch.Tensor], encode, device, better=None) -> torch.Tensor:
-    """A batch of scenes -> (B, N, NUMBERS). encode: uint8 videos (B, T, H, W, 3) -> latents (B, 48, T', h, w). better: see drawer."""
+def numbers(scenes: dict[str, torch.Tensor], encode, device, better=None, near: list | None = None) -> torch.Tensor:
+    """A batch of scenes -> (B, N, NUMBERS). encode: uint8 videos (B, T, H, W, 3) -> latents (B, 48, T', h, w). better: see drawer.
+    near: gets (B, T' - 1, h, w), 1 at the latent places where the arm moves in the rough video and at those beside them, because a
+    camera is only known to about half a place. Clips without a rough video have none."""
     b, height, width = scenes["small"].shape[:3]
     out = torch.zeros(b, (1 + (CLIP - 1) // tw.TEMPORAL) * (height // TOKEN) * (width // TOKEN), NUMBERS, device=device)
     videos, hints, known = [], [], scenes["known"].nonzero()[:, 0].tolist()
@@ -125,6 +140,10 @@ def numbers(scenes: dict[str, torch.Tensor], encode, device, better=None) -> tor
         hints.append(torch.stack([rough.hints(arm["q"], arm["camera"], marks) for arm in arms]).amax(0))
     if known:
         out[known] = tokens(encode(torch.stack(videos)).to(device), torch.stack(hints))
+    if near is not None:
+        near.append(torch.zeros(b, (CLIP - 1) // tw.TEMPORAL, height // LATENT_PIXELS, width // LATENT_PIXELS, device=device))
+        if known:
+            near[-1][known] = F.max_pool2d(moved_places(torch.stack(videos))[:, 0], 3, 1, 1).to(device)
     return out
 
 

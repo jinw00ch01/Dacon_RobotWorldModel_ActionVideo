@@ -179,6 +179,27 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual((b["step"], b["seen"]), (a["step"], a["seen"]))
         self.assertGreater(max(float((a["params"][n] - b["params"][n]).abs().max()) for n in a["params"]), 0)  # the loss counts
 
+        # the same with more weight on the places near the arm: from the same start the same clips and noise, but another step
+        heavy, plain = self.root / "heavy", self.root / "as_before"
+        shutil.copytree(out, heavy)
+        with self.assertRaisesRegex(SystemExit, "arm_weight"):
+            self.train(heavy, 32, "--rough", "--arm-weight", "4")
+        log = self.train(heavy, 32, "--rough", "--arm-weight", "4", "--change-settings")
+        with self.assertRaisesRegex(SystemExit, "needs --rough"):
+            self.train(self.root / "heavy2", 8, "--arm-weight", "4")
+        weighted = torch.load(heavy / "resume.pt", weights_only=False)
+        self.assertEqual((weighted["seen"], weighted["args"]["arm_weight"]), (32, 4.0))
+        self.assertGreater(max(float((weighted["params"][n] - b["params"][n]).abs().max()) for n in b["params"]), 0)
+        every, near = ({d.name: compare_runs.load(d, f"{k}_errors.csv") for d in (heavy, plain)} for k in ("clip", "near"))
+        first = range(24, 28)  # before the first step the two runs are the same, and what is logged has no weight
+        for t in (every, near):
+            pd.testing.assert_frame_equal(*(t[d.name].loc[lambda x: x.index.isin(first)] for d in (heavy, plain)))
+            self.assertEqual(t["heavy"].index.tolist(), t["as_before"].index.tolist())
+        self.assertEqual(every["heavy"].index.tolist(), list(range(8, 32)))
+        self.assertTrue(0 < len(near["heavy"]) < 24)  # some clips were shown no rough video
+        said = compare_runs.compare([plain, heavy], 24, 32, "near_errors.csv")
+        self.assertEqual((said[0]["minus_first"], said[1]["clips"]), (0.0, int((near["heavy"].index >= 24).sum())))
+
         # against the run without rough videos, on the same windows; the camera is looked for once in every first picture
         asked = []
 

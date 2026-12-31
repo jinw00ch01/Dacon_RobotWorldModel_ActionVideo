@@ -262,7 +262,7 @@ class Mirror:
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
           "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored", "fix_wrist",
-          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "drawer", "ema", "seed")
+          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "arm_weight", "drawer", "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -451,6 +451,9 @@ def parser() -> argparse.ArgumentParser:
                     help="share of the clips with a rough video that do not get the actions as numbers, so that the model does not lean on "
                          "what numbers mean for the robots it has seen")
     ap.add_argument("--rough-lr", type=float, default=1e-4, help="input layer of the rough video")
+    ap.add_argument("--arm-weight", type=float, default=1.0,
+                    help="how many times as much the error counts near the arm that moves in the rough video as elsewhere. The places come "
+                         "from the rough video and not from the true one, so the answer that is best stays the same at every place")
     ap.add_argument("--drawer", nargs="?", const="", default=None, metavar="SHA256",
                     help="the network paint.pt (wmgen.arm.paint) in the run folder draws the arm of the rough videos first")
     ap.add_argument("--rough-start", type=float, default=0.1, help="how strongly a new input layer lets the rough video in, see wmgen.c3.guide.start")
@@ -526,11 +529,13 @@ def main() -> None:
         with (args.out / "log.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
 
-    def log_clips(rows: list[tuple]) -> None:
+    def log_clips(rows: list[tuple], name: str = "clip_errors.csv") -> None:
         """clip, sigma, error of every training clip: runs over the same clips can be compared pairwise
-        (tools/analysis/compare_runs.py). A resumed run repeats some clips; the last line counts."""
-        with (args.out / "clip_errors.csv").open("a", encoding="utf-8") as f:
-            f.writelines(f"{c},{s:.4f},{e:.5f}\n" for c, s, e in rows)
+        (tools/analysis/compare_runs.py). A resumed run repeats some clips; the last line counts. near_errors.csv has the errors
+        near the arm that moves in the rough video, for the clips that were shown one."""
+        if rows:
+            with (args.out / name).open("a", encoding="utf-8") as f:
+                f.writelines(f"{c},{s:.4f},{e:.5f}\n" for c, s, e in rows)
 
     plan_path = args.out / "plan.npz"
     if not plan_path.exists():
@@ -547,6 +552,8 @@ def main() -> None:
                          val_judge, args.rough, better)
     if args.motion_loss and args.motion_reader is None:
         raise SystemExit("--motion-loss needs --motion-reader")
+    if args.arm_weight != 1 and not args.rough:
+        raise SystemExit("--arm-weight needs --rough")
     if args.joint_prob and action_input.robot:
         raise SystemExit("--joint-prob only knows the noise scale of the joint features")
     judge = MotionJudge(args.motion_reader, device, *args.motion_noise, vars(args)) if args.motion_loss else None
@@ -602,7 +609,7 @@ def main() -> None:
     rms = torch.tensor(FEATURE_RMS, device=device)
     frozen = torch.from_numpy(cl.frozen_clips(plan)) if args.skip_frozen else None
     start = saved = mark = time.time()
-    mark_seen, waited, losses, bins, joint_losses, motion_losses, rows = seen, 0.0, [], {}, [], [], []
+    mark_seen, waited, losses, bins, joint_losses, motion_losses, rows, near_rows = seen, 0.0, [], {}, [], [], [], []
     before, end, paces = seen, planned or args.samples, []  # clips seen at the last optimizer step, where the run is to end, its speed
     fetch = time.time()
     for micro, (frames, actions, clips, *scene) in enumerate(loader, 1):
@@ -634,16 +641,20 @@ def main() -> None:
             told = used if noisy is None else used & ~noisy
         if args.pose_dropout and action_input.robot:  # the last draw, so that all others stay those of a run without it
             feats[torch.rand(b, device=device, generator=rng) < args.pose_dropout, :, :POSE_NUMBERS] = 0
-        rough = None
+        rough, near, errors_near = None, [], []
         if args.rough:
             shown = scene[0]["known"].to(device) & used & (torch.rand(b, device=device, generator=rng) >= args.rough_dropout)
             feats[shown & (torch.rand(b, device=device, generator=rng) < args.rough_only)] = 0
-            rough = guide.numbers({**scene[0], "known": shown.cpu()}, vae.encode, device, better)
+            rough = guide.numbers({**scene[0], "known": shown.cpu()}, vae.encode, device, better, near)
         errors, counts = [], None if frozen is None else (~frozen[clips]).float().to(device)
 
         def loss_fn(v: torch.Tensor, v_act: torch.Tensor | None = None) -> torch.Tensor:
-            e = (v.float() - target).pow(2).mean(dim=(1, 2, 3, 4))
-            errors.append(e.detach())
+            e = (v.float() - target).pow(2)
+            if near:  # of every clip near the arm that moves in its rough video
+                errors_near.append((e.detach().mean(dim=1) * near[0]).sum(dim=(1, 2, 3)) / near[0].sum(dim=(1, 2, 3)))
+            weight = 1 + (args.arm_weight - 1) * near[0][:, None] if near and args.arm_weight != 1 else None
+            errors.append(e.detach().mean(dim=(1, 2, 3, 4)))
+            e = e.mean(dim=(1, 2, 3, 4)) if weight is None else (e.mean(dim=1, keepdim=True) * weight).sum(dim=(1, 2, 3, 4)) / weight.sum(dim=(1, 2, 3, 4))
             if v_act is not None:
                 e_act = (v_act.float() - act_target).pow(2).mean(dim=(1, 2)) * noisy
                 joint_losses.append((e_act.sum().detach(), noisy.sum()))
@@ -662,6 +673,8 @@ def main() -> None:
             bins.setdefault(min(int(lvl * 4), 3), []).append(e)
             losses.append(e)
             rows.append((c, lvl, e))
+        if near:  # nothing for clips without a rough video or without motion in it
+            near_rows += [r for r in zip(clips.tolist(), sigma.tolist(), errors_near[0].tolist()) if math.isfinite(r[2])]
         if micro % args.accum:
             fetch = time.time()
             continue
@@ -687,12 +700,14 @@ def main() -> None:
                     if joint_losses else {}),
                  **({"motion": round(float(sum(e for e, _ in motion_losses) / max(sum(int(n) for _, n in motion_losses), 1)), 4)}
                     if motion_losses else {}),
+                 **({"near_arm": round(float(np.mean([e for _, _, e in near_rows])), 4)} if near_rows else {}),
                  "s_per_clip": round(pace, 3), "hours_to_go": round((end - seen) * pace / 3600, 1),
                  "session_reaches": int(min(end, seen + max(left, 0) / pace)),
                  "wait_share": round(waited / (time.time() - mark), 2),
                  "peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device.type == "cuda" else 0})
             log_clips(rows)
-            losses, bins, waited, mark, mark_seen, joint_losses, motion_losses, rows = [], {}, 0.0, time.time(), seen, [], [], []
+            log_clips(near_rows, "near_errors.csv")
+            losses, bins, waited, mark, mark_seen, joint_losses, motion_losses, rows, near_rows = [], {}, 0.0, time.time(), seen, [], [], [], []
             paces.append(pace)
             if args.finish_in_session and end == args.samples:
                 end = session_end(seen, end, left, paces, args.final_clips, args.batch * args.accum)
@@ -717,6 +732,7 @@ def main() -> None:
     latents.flush()
     run.save(step, before, milestone=True)
     log_clips(rows)
+    log_clips(near_rows, "near_errors.csv")
     mirror.wait()
     log({"done": before >= min(end, len(data)) - args.batch * args.accum, "step": step, "clip": before,
          "hours": round((time.time() - start) / 3600, 2)})
