@@ -13,7 +13,9 @@ choosing one and draws the mean again from noise level s.
 The sampler starts from it at noise level --rough-level, and down to --rough-hold it is put back wherever it differs from the image.
 A model that was trained with rough videos as an input (wmgen.c3.guide) makes them itself. It finds the camera of every image with
 the network --finder (default: finder.pt beside the adapter), or takes it from --cameras. With --judge both arms of a picture move
-in the rough video where nobody knows which one the commands belong to (wmgen.arm.look).
+in the rough video where nobody knows which one the commands belong to (wmgen.arm.look). With --ask-model too the model itself says
+which one it is (wmgen.c3.which). If that is the second one, it moves alone, and the first one is held still (wmgen.c3.hold).
+--only-look stops there: it writes cameras.json and makes no videos.
 Without --adapter the untouched release makes the videos, with the actions as --action-input says (wmgen.c3.pose).
 """
 from __future__ import annotations
@@ -36,8 +38,10 @@ from wmgen.c3 import choose as ch
 from wmgen.c3 import reader as rd
 from wmgen.c3 import clips as cl
 from wmgen.c3 import guide
+from wmgen.c3 import hold as holding
 from wmgen.c3 import tower as tw
 from wmgen.c3 import weights as wt
+from wmgen.c3 import which
 from wmgen.c3.pose import ActionInput, measured
 from wmgen.c3.train import load_trainable
 from wmgen.conventions import looks_newer, to_older
@@ -122,11 +126,12 @@ def moved_places(rough: torch.Tensor) -> torch.Tensor:
 def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: int, shift: float, guidance: float,
            seed: int, steer: Steer | None = None, want: torch.Tensor | None = None, jump: float = 0.0,
            first_guidance: float | None = None, begin: torch.Tensor | None = None, places: torch.Tensor | None = None,
-           hold: float = 0.0, numbers: torch.Tensor | None = None) -> torch.Tensor:
+           hold: float = 0.0, numbers: torch.Tensor | None = None, still: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
     """first (B, C, 1, h, w) clean latents of the given images -> (B, C, T, h, w). Every clip starts from the same noise.
     want (B, 16, 6): the commanded relative actions in z units, for `steer`. jump, first_guidance: see wmgen.long_step. begin: latents of a video to repaint from noise
     level `jump` instead of starting from pure noise; at the `places` it is put back after every step down to noise level `hold`.
-    numbers: rough videos as the model's input, see wmgen.c3.guide; the other half of the guidance has neither them nor the actions."""
+    numbers: rough videos as the model's input, see wmgen.c3.guide; the other half of the guidance has neither them nor the actions.
+    still: latents of a video and the places (B, 1, T - 1, h, w) that are kept as they are in it, see wmgen.c3.hold."""
     b, c, _, h, w = first.shape
     noise = torch.randn(c, LATENT_FRAMES - 1, h, w, generator=torch.Generator().manual_seed(seed)).to(first)
     x = noise = noise.expand(b, -1, -1, -1, -1)
@@ -148,6 +153,8 @@ def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: 
             v = model.velocity(lat, sigma, feats, **told).float()
         if steer is not None:
             v = v + steer.push(lat, sigma, want, v)
+        if still is not None:
+            v = holding.straight(v, x, float(scheduler.sigmas[i]), still[0][:, :, 1:], still[1])
         x = long_step.step(scheduler, i, land, v, t, x)
         s = float(scheduler.sigmas[i + 1])
         if places is not None and s >= hold > 0:
@@ -162,16 +169,18 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
              samples: int = 1, notes: list | None = None, jump: float = 0.0, first_guidance: float | None = None,
              repaint: float = 0.0, chooser: ch.Chooser | None = None, keep=None, rough: np.ndarray | None = None,
              rough_level: float = 0.0, rough_hold: float = 0.0, scenes: dict[str, torch.Tensor] | None = None,
-             better=None) -> list[np.ndarray]:
+             better=None, held: torch.Tensor | None = None) -> list[np.ndarray]:
     """One 16-frame uint8 video per image; frame 0 is the image itself. Of several samples the one stays whose motion the
     reader (or the chooser) finds closest to the commanded one; with `repaint` their mean is drawn again from that noise level
     instead. notes: receives the reader's error of every sample, one row per image. keep: called with the latents of all samples.
     rough (B, 17, height, width, 3): videos from which every sample starts at noise level `rough_level`, see sample. scenes: for a
-    model with rough videos as an input, see wmgen.c3.guide, like better."""
+    model with rough videos as an input, see wmgen.c3.guide, like better. held: places that keep the given image, see wmgen.c3.hold."""
     small = torch.from_numpy(np.stack([cl.resize_clip(im[None], height, width) for im in images]))
     first = vae.encode(small)
     want = None if want is None else want.to(vae.device)
     start, told = {}, {} if scenes is None else {"numbers": guide.numbers(scenes, vae.encode, vae.device, better)}
+    if held is not None and held.any():
+        told["still"] = (vae.encode(small.repeat(1, cl.CLIP, 1, 1, 1)), held.to(vae.device))
     if rough is not None:
         rough = torch.from_numpy(rough)
         jump, start = rough_level, {"begin": vae.encode(rough), "places": moved_places(rough).to(vae.device), "hold": rough_hold}
@@ -266,6 +275,8 @@ def main() -> None:
     ap.add_argument("--rough-only", action="store_true", help="such a model gets the actions as numbers only where the camera is not known")
     ap.add_argument("--cameras", type=Path, default=None, help="cameras.json of an earlier run or of wmgen.arm.look instead of --finder")
     ap.add_argument("--judge", choices=JUDGES, default=None, help="network of wmgen.arm.match for pictures with two arms, beside --finder")
+    ap.add_argument("--ask-model", action="store_true", help="where that network prefers the second arm, the model says which of the two moves (wmgen.c3.which)")
+    ap.add_argument("--only-look", action="store_true", help="write cameras.json and make no videos")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -305,15 +316,18 @@ def main() -> None:
         if args.cameras is not None and args.judge is not None:
             raise SystemExit("--judge is for looking, not for cameras that are known")
         seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge))
-    elif args.rough_only or args.judge is not None:
-        raise SystemExit("--rough-only and --judge are for a model that takes rough videos as an input")
+    elif args.rough_only or args.judge is not None or args.ask_model or args.only_look:
+        raise SystemExit("--rough-only, --judge, --ask-model and --only-look are for a model that takes rough videos as an input")
+    if args.ask_model and args.judge is None:
+        raise SystemExit("--ask-model needs --judge")
+    ask = lambda arms: which.evidence(model, vae.encode, arms, feats[-1], device)
     paths = sorted((args.eval_root / "images").glob("*.png"))[: args.limit or None]
     todo = [p for p in paths if not (args.out / f"{p.stem}.mp4").exists()]
     routed, hidden, counted, blind, t0 = {}, [], {"newer": [], "backwards": []}, [], time.time()
     for i in range(0, len(todo), args.batch):
         chunk = todo[i : i + args.batch]
         images = [np.asarray(Image.open(p).convert("RGB")) for p in chunk]
-        feats, want, notes, scenes = [], [], [], []
+        feats, want, notes, scenes, held = [], [], [], [], []
         for p in chunk:
             actions = np.load(args.eval_root / "actions" / f"{p.stem}.npy")
             commands, rel, hide, counts = read_commands(actions, args.abs_mode, action_input, trained, env)
@@ -325,6 +339,10 @@ def main() -> None:
             feats.append(action_input.features(commands, rel, hide))
             if seer is not None:
                 scenes.append(seer.scene(p.stem, images[len(scenes)], commands, (height, width)))
+                found = seer.found.get(p.stem)
+                if args.ask_model:
+                    scenes[-1] = which.settled(scenes[-1], found, ask)
+                held.append(holding.of(scenes[-1], found, commands))
                 if args.rough_only and scenes[-1]["known"]:
                     feats[-1] = torch.zeros_like(feats[-1])
             want.append(rd.relative_z(torch.from_numpy(commands)[None].float(), std)[0])
@@ -338,11 +356,12 @@ def main() -> None:
                 torch.save({"latents": every[:, i].half().cpu(), **{k: v[:, i].clone() for k, v in chooser.last.items()}},
                            args.keep_all / f"{p.stem}.pt")
 
-        videos = generate(model, vae, images, torch.stack(feats), height, width, args.steps, shift, args.guidance, args.seed,
-                          steer, torch.stack(want), args.samples, notes, args.jump, args.first_guidance, args.repaint, chooser,
-                          keep if args.keep_all is not None else None,
-                          rough_videos(args.rough, chunk, height, width) if args.rough else None, args.rough_level, args.rough_hold,
-                          guide.together(scenes) if scenes else None, better)
+        videos = [] if args.only_look else generate(
+            model, vae, images, torch.stack(feats), height, width, args.steps, shift, args.guidance, args.seed,
+            steer, torch.stack(want), args.samples, notes, args.jump, args.first_guidance, args.repaint, chooser,
+            keep if args.keep_all is not None else None,
+            rough_videos(args.rough, chunk, height, width) if args.rough else None, args.rough_level, args.rough_hold,
+            guide.together(scenes) if scenes else None, better, torch.stack(held) if held else None)
         for p, frames in zip(chunk, videos):
             write_mp4(frames, args.out / f"{p.stem}.mp4")
         if notes:
@@ -361,6 +380,9 @@ def main() -> None:
              **({"without_camera": blind, "rough_only": args.rough_only} if seer is not None else {}),
              **({"judge": str(JUDGES[args.judge]), "judge_sha256": hashlib.sha256(JUDGES[args.judge].read_bytes()).hexdigest(),
                  "second": sorted(n for n, r in seer.found.items() if r["second"])} if args.judge else {}),
+             **({"asked": {"levels": which.LEVELS, "seeds": which.SEEDS, "lines": [which.FIRST, which.SECOND],
+                           "hold": {"wider": holding.WIDER, "share": holding.SHARE, "near": holding.NEAR, "same": holding.SAME}},
+                 "moves": {w: sorted(n for n, r in seer.found.items() if r.get("moves") == w) for w in ("first", "second", "both")}} if args.ask_model else {}),
              **({"drawer": str(args.adapter.parent / "paint.pt"), "drawer_sha256": trained["drawer"]} if better is not None else {}),
              **({"turned": counted["backwards"], "mirrored_at": MIRRORED_AT, "pose_hidden": hidden} if action_input.robot else {}),
              "size": [height, width], "action_input": str(action_input), "n": len(todo), "batch": args.batch,

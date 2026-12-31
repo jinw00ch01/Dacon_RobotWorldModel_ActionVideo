@@ -8,6 +8,7 @@ Only these 64 holdout windows are looked at.
 The adapter says how its actions go in: one that gets the gripper's path is judged with --true-angles (docs/STATUS.md 31).
 --rough-only, for a model that takes rough videos as an input: wmgen.c3.gen gives it the numbers only where the camera is not known.
 --judge, for such a model too: with this network of wmgen.arm.match both arms move where nobody knows which one is commanded.
+--ask-model beside it: the model itself says which one it is, and that one moves alone (wmgen.c3.which and hold, docs/STATUS.md 56).
 --reader with --reader-weight: a motion reader steers the sampler (wmgen.c3.gen), in the sweep, the gate and the eval build.
 --guidance: no sweep, because the same adapter had one that chose this value (docs/STATUS.md 53).
 
@@ -90,13 +91,17 @@ def main() -> None:
     ap.add_argument("--submission", type=Path, required=True)
     ap.add_argument("--rough-only", action="store_true")
     ap.add_argument("--judge", choices=JUDGES, default=None)
+    ap.add_argument("--ask-model", action="store_true")
     ap.add_argument("--reader", type=Path, default=None)
     ap.add_argument("--reader-weight", type=float, default=0.0)
     ap.add_argument("--guidance", type=int, default=None)
     args = ap.parse_args()
     if (args.reader is None) != (args.reader_weight == 0):
         raise SystemExit("--reader and --reader-weight belong together")
+    if args.ask_model and not args.judge:
+        raise SystemExit("--ask-model needs --judge")
     flags = [*FLAGS, *(["--rough-only"] if args.rough_only else []), *(["--judge", args.judge] if args.judge else []),
+             *(["--ask-model"] if args.ask_model else []),
              *(["--reader", args.reader.as_posix(), "--reader-weight", f"{args.reader_weight:g}"] if args.reader else [])]
     assert args.adapter.exists() and (args.reader is None or args.reader.exists()), (args.adapter, args.reader)
     rule = ["--true-angles"] if needs_true_angles(args.adapter) else []

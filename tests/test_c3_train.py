@@ -240,6 +240,29 @@ class TrainAndGenerateTest(unittest.TestCase):
         self.assertEqual(same, [True, False, True])
         stats = json.loads((self.root / "two" / "gen_stats.json").read_text())
         self.assertEqual((stats["second"], stats["judge_sha256"]), (["sample_1"], hashlib.sha256(b"a network").hexdigest()))
+
+        # asked for it, the model says which of the two moves
+        for folder, moves, more in (("asked", "first", ()), ("asked2", "second", ()), ("asked3", "both", ()), ("looked", "second", ("--only-look",))):
+            argv[argv.index("--out") + 1] = str(self.root / folder / "videos")
+            with mock.patch.object(sys, "argv", [*argv, "--judge", "j1", "--ask-model", *more]), mock.patch.object(guide.look, "Looker", Pair), \
+                    mock.patch.object(gen, "JUDGES", {"j1": self.root / "judge.pt"}), mock.patch.object(gen.which, "says", lambda evidence: moves):
+                gen.main()
+        video = lambda folder, i: (self.root / folder / "videos" / f"sample_{i}.mp4").read_bytes()
+        self.assertEqual([[video("one", i) == video(f, i) for i in range(3)] for f in ("asked", "asked2", "asked3")], [[True] * 3, *[[True, False, True]] * 2])
+        self.assertEqual((video("two", 1) == video("asked2", 1), video("two", 1) == video("asked3", 1)), (False, True))
+        self.assertEqual(list((self.root / "looked").rglob("*.mp4")), [])
+        found, again = (json.loads((self.root / f / "cameras.json").read_text()) for f in ("asked2", "looked"))
+        self.assertEqual((found, found["sample_1"]["moves"], len(found["sample_1"]["evidence"]), "moves" in found["sample_0"]), (again, "second", gen.which.SEEDS, False))
+        self.assertGreater(found["sample_1"]["held"], 0)
+        self.assertEqual(json.loads((self.root / "looked" / "gen_stats.json").read_text())["moves"], {"first": [], "second": ["sample_1"], "both": []})
+        argv[argv.index("--out") + 1] = str(self.root / "known" / "videos")
+        argv[argv.index("--finder") : argv.index("--finder") + 2] = ["--cameras", str(self.root / "looked" / "cameras.json")]
+        with mock.patch.object(sys, "argv", argv):  # what was found is used again without asking
+            gen.main()
+        self.assertEqual([video("asked2", i) == video("known", i) for i in range(3)], [True] * 3)
+        with self.assertRaisesRegex(SystemExit, "--ask-model needs"), mock.patch.object(sys, "argv", [*argv, "--ask-model"]):
+            gen.main()
+        argv[argv.index("--cameras") : argv.index("--cameras") + 2] = ["--finder", str(self.root / "judge.pt")]
         argv[argv.index("--finder") : argv.index("--finder") + 2] = ["--cameras", str(self.root / "given.json"), "--rough-only"]
         with self.assertRaisesRegex(SystemExit, "cameras that are known"), mock.patch.object(sys, "argv", [*argv, "--judge", "j1"]):
             gen.main()
