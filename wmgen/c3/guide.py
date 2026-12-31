@@ -85,10 +85,8 @@ class Scenes:
     def __call__(self, clip: int, picture: np.ndarray, commands: torch.Tensor, change=None) -> dict[str, torch.Tensor]:
         """change: what has been done to the picture (wmgen.c3.vary.Change)."""
         if self.shapes is not None and self.known[int(self.episode[clip])] is not None:
-            if change is not None:
-                raise ValueError("the shapes belong to the pictures as they are")
             commands = self.corrected(commands[None], [int(self.robot[clip])])[0]
-            shape = self.shapes(clip)
+            shape = self.shapes(clip) if change is None else change.shape(self.shapes(clip))
             return scene(picture, commands, shape["camera"], torch.zeros(6), self.size, shape, self.joints)
         found = self.found(clip, commands, change)
         if found is None:
@@ -99,18 +97,23 @@ class Scenes:
 class Cameras:
     """The cameras of clips that a trained model is to continue: each found in the clip's first picture, or read from a file of such.
     judge: network of wmgen.arm.match, with which both arms move where nobody knows which one is commanded. solid: the model of
-    wmgen.arm.solid, which then is brought onto the arm of every picture; where it came to lie is kept with the camera."""
+    wmgen.arm.solid, which then is brought onto the arm of every picture; where it came to lie is kept with the camera.
+    counted: sha256 of the network `joints`, "" for the usual way. A camera belongs to the joints that it was found with, so a file
+    with cameras that were found with others is refused."""
 
-    def __init__(self, finder: Path | None, file: Path | None, device, judge: Path | None = None, solid: sd.Solid | None = None, joints=measured):
-        self.solid, self.joints = solid, joints
+    def __init__(self, finder: Path | None, file: Path | None, device, judge: Path | None = None, solid: sd.Solid | None = None, joints=measured,
+                 counted: str = ""):
+        self.solid, self.joints, self.counted = solid, joints, counted
         self.look = look.Looker(finder, device, judge=judge) if file is None else None
         self.found = {} if file is None else json.loads(file.read_text(encoding="utf-8"))
+        if any(one.get("joints", "") != counted for one in self.found.values()):
+            raise SystemExit(f"the cameras in {file} were found with other joints than this model's ({counted or 'wmgen.c3.pose.measured'})")
 
     def scene(self, name: str, image: np.ndarray, commands: np.ndarray, size: tuple[int, int]) -> dict[str, torch.Tensor]:
         """The clip's scene, or nothing if the joint readings and the image do not fit together. "more": those of other arms that move too."""
         commands = torch.from_numpy(np.asarray(commands)).double()
         if self.look is not None and name not in self.found:
-            self.found[name] = look.record(self.look(image, self.joints(commands)[0]))
+            self.found[name] = {**look.record(self.look(image, self.joints(commands)[0])), **({"joints": self.counted} if self.counted else {})}
         one = self.found.get(name)
         if one is None or not look.trusted(one):
             return nothing(size, self.solid is not None)

@@ -341,7 +341,7 @@ def main() -> None:
             raise SystemExit(f"this model takes rough videos as an input and needs --finder ({finder} does not exist) or --cameras")
         if args.cameras is not None and args.judge is not None:
             raise SystemExit("--judge is for looking, not for cameras that are known")
-        seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge), shape, joints)
+        seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge), shape, joints, own_joints or "")
         earlier = args.out.parent / "cameras.json"
         if earlier.exists():  # of a run that was stopped: what its finished videos were made with
             found = json.loads(earlier.read_text(encoding="utf-8"))

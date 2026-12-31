@@ -14,6 +14,7 @@ from tests.test_arm import camera_above, commands, painted
 from wmgen.arm import body, rough, solid, solid_fit
 from wmgen.c3 import guide
 from wmgen.c3.pose import measured
+from wmgen.c3.vary import Change
 
 SIZE = (240, 320)
 solid_align = solid.align
@@ -135,6 +136,26 @@ class SolidTest(unittest.TestCase):
         video, marks = solid.render(model(), scene, scene["q"], scene["camera"])
         self.assertTrue(bool((video == video[:1]).all()))
         self.assertEqual(set(marks[1:].unique().tolist()), {rough.KEPT, rough.MOVED})
+
+    def test_in_a_changed_clip(self):
+        """The rough video from a picture in other colours and from another view is the picture's own rough video, changed alike."""
+        def draw(picture, shape):
+            scene = guide.scene(picture, self.act, shape["camera"], torch.zeros(6), SIZE, shape)
+            return solid.render(model(), scene, scene["q"], scene["camera"])[0].numpy()[[0, 4, 10, 16]].astype(np.int16)
+
+        shape, change = self.shaped(), Change(hue=100.0, saturation=0.9, gains=(1.1, 0.95, 1.0), gamma=1.1, turn=5.0, zoom=1.25)
+        plain = draw(self.truth[0], shape)
+        want, made = change.frames(plain.astype(np.uint8)).astype(np.int16), draw(change.frames(self.truth[0][None])[0], change.shape(shape))
+        moves = np.abs(want - want[:1]).max(-1) > 40
+        self.assertGreater(moves[1:].mean(), 0.05)
+        self.assertLess(float((np.abs(made - want).max(-1) > 60)[moves].mean()), 0.2)  # outlines, which the change of the finished video blurs
+        self.assertLess(float((np.abs(made - want).max(-1) > 60)[~moves].mean()), 0.01)
+        self.assertGreater(float((np.abs(plain - want).max(-1) > 60)[moves].mean()), 0.5)
+        # a lens that bends keeps bending the same places
+        focal, lens, x = self.camera[0].exp(), torch.tensor(0.2), torch.tensor([[0.1, -0.2, 0.9], [-0.3, 0.1, 0.7]])
+        turn, new = body.rotation(torch.deg2rad(torch.tensor([0.0, 0.0, change.turn]))), change.shape({**shape, "lens": lens})
+        after = solid.places(x @ turn.T, new["camera"][0].exp(), new["lens"])[0]
+        torch.testing.assert_close(after, change.zoom * solid.places(x, focal, lens)[0] @ turn[:2, :2].T, atol=1e-4, rtol=0)
 
     def test_as_the_input_of_the_video_model(self):
         size = (64, 96)
