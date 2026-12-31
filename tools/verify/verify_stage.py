@@ -21,6 +21,8 @@ actions as numbers too, and its windows are compared with those of submission 5 
 --ask: in the same videos the model itself was asked which of two arms moves, and the other one was held still (STATUS 56, verify_which.py).
 --again <level>: each of these videos was drawn like those that chose the guidance, into first/ beside raw/, and then once more from this
 noise level on, larger and without guidance (STATUS 60).
+--again-adapter <file>: other weights have drawn the second time (STATUS 66), with --again-trained for what their training was registered with. With
+--beat such a candidate has limits of its own, see `finishes`. --first-from <gate> <submission>: its first drawings are those of this earlier candidate.
 --solid <file>: this model of the arm draws the rough videos for weights that have learned with capsules (STATUS 62). Weights that have learned with
 such a model have it beside them, and with --trained its sha256 (STATUS 63).
 Writes C:/Dacon/WM_Shared/verify_scores/<gate folder, "/" as "_">.json after each part; exits non-zero on any problem.
@@ -48,6 +50,7 @@ MIRRORED_AT = 3.0  # STATUS 29: threshold for a robot that counts lift and elbow
 RULE = {"ANCHOR_MARGIN": 0.003, "G1_MAX_DT": 0.005, "G1_MAX_VISUAL": 0.005, "G1_MAX_BLOWUPS": 4, "DINO_BLOWUP": 0.15,
         "G2_MAX_DT": 0.005, "G3_MAX_DT": 0.02}  # copied from the text, not from wmgen.v5_gate
 BEAT = {"gain": 0.005, "followed": 0.95, "ruined": 4}  # STATUS 51 (라), 53 and 61: what a candidate has to do better than an earlier one, see `beats`
+FINISH = {"gain": 0.003, "errors": 2, "action": 0.005, "followed": 0.95, "movement": 0.95, "ruined": 4}  # STATUS 66: if only the second drawing is another, see `finishes`
 SAME_SCORE = 0.003  # means over 64 windows from the GPU and from our code on the CPU have differed by up to 0.001
 SETTINGS = {"steps": 30, "guidance": 3.0, "seed": 0, "size": [240, 320]}
 AGAIN = {"size": [480, 640], "guidance": 0.0, "rough_hold": 0.0, "judge": None, "asked": None}  # STATUS 60: what the second drawing does otherwise
@@ -183,6 +186,17 @@ def beats(d, outside=None, ruined=False):
     return good and (outside is None or (outside["n"] == 128 and outside["T"]["mean"] < 0))
 
 
+def finishes(d, outside):
+    """STATUS 66, 1 to 3: {line: does it hold?} for a candidate whose second drawing alone is made by other weights than the earlier one's. d, outside: see
+    `beats`. T has to be lower by more than the gain and by more than two standard errors, those of whole episodes, and no IDM may see an action error
+    that is worse by more than its limit."""
+    from tools.verify.verify_rough import surely_lower
+
+    return {"T": d["n"] == 192 and d["T"]["mean"] < -FINISH["gain"] and surely_lower(d["T"], "episodes", FINISH["errors"]),
+            "T_outside": outside["n"] == 128 and outside["T"]["mean"] < 0, "action": all(d[f"action_{m}"]["mean"] <= FINISH["action"] for m in IDMS),
+            "followed": d["followed"] >= FINISH["followed"], "movement": d["movement"] >= FINISH["movement"], "ruined": d["ruined"] <= FINISH["ruined"]}
+
+
 def named(folder):
     return os.path.relpath(folder, SH).replace(os.sep, "_")
 
@@ -286,6 +300,10 @@ def same_file(a, b):
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
+def not_as_registered(name, trained, want):
+    return [f"{name} trained with {k} {(trained or {}).get(k)}, registered {v}" for k, v in want.items() if (trained or {}).get(k) != v]
+
+
 def written_newer(root, clip):
     """STATUS 31: which clips come from a robot that counts its joints as newer LeRobot software does. The list is written
     down here, so a generator whose rule judges otherwise is found."""
@@ -352,16 +370,23 @@ def check_settings(folder, model, want, root=None, trained=None, made="raw", wit
     return bad
 
 
-def check_again(folder, model, want, root, trained, level):
+def check_again(folder, model, want, root, trained, level, finisher=None):
     """-> problems of videos that were drawn twice (STATUS 60), beyond those of the first drawing: the second one has to begin at the registered
-    noise level with the first videos of the same folder, and to take over which arm stands where and which one moves. want: of the first."""
+    noise level with the first videos of the same folder, and to take over which arm stands where and which one moves. want: of the first.
+    finisher: (file, settings of its training) of the weights that drew the second time, if these are others (STATUS 66). If they know the joints
+    from another network, they have to look for the arm themselves; check_settings compares what they found with the cameras of before."""
     first = os.path.join(folder, "first", "videos")
     g, a, b = read_json(folder, "raw", "gen_stats.json"), *(read_json(folder, d, "cameras.json") for d in ("first", "raw"))
+    take_over = True
+    if finisher:
+        take_over = (trained.get("joints") or None) == (finisher[1].get("joints") or None)
+        model, trained = finisher
+        want = {**{k: v for k, v in want.items() if not (trained.get("solid") and k.startswith("solid"))}, "adapter_clips": trained["seen"]}
     bad = check_settings(folder, model, {**want, **AGAIN, "again": level, "rough_level": level, "rough": g.get("rough")}, root, trained)
     if not same_file(g.get("rough") or "", first):
         bad.append(f"{folder}: the second drawing began with {g.get('rough')}, not with the first one")
     known = lambda c: {k: v for k, v in c.items() if k != "held"}  # held: so many places of the picture stand still, more of them in a larger one
-    if other := sorted(i for i in {*a, *b} if i not in a or i not in b or known(a[i]) != known(b[i])):
+    if take_over and (other := sorted(i for i in {*a, *b} if i not in a or i not in b or known(a[i]) != known(b[i]))):
         bad.append(f"{folder}: {len(other)} clips have another camera in the second drawing" + ("" if same_file(root, EVAL) else f", e.g. {other[:3]}"))
     time_of = lambda d, name: os.path.getmtime(os.path.join(folder, d, "videos", name))
     names = [sorted(f for f in os.listdir(os.path.join(folder, d, "videos")) if f.endswith(".mp4")) for d in ("first", "raw")]
@@ -370,6 +395,15 @@ def check_again(folder, model, want, root, trained, level):
     elif late := [f for f in names[0] if time_of("first", f) > time_of("raw", f)]:
         bad.append(f"{folder}: {len(late)} first videos are younger than what was drawn from them, e.g. {late[:3]}")
     return bad
+
+
+def check_copied(folder, source):
+    """-> problems of first drawings that were taken over from an earlier candidate (STATUS 66): the videos and what was written down about them have
+    to be its files, byte for byte."""
+    here, there = (os.path.join(d, "first") for d in (folder, source))
+    files = {os.path.relpath(os.path.join(d, f), top) for top in (here, there) for d, _, names in os.walk(top) for f in names}
+    same, *other = filecmp.cmpfiles(here, there, sorted(files), shallow=False)
+    return [] if files and len(same) == len(files) else [f"{sum(map(len, other))} of {len(files)} files in {here} are not those of {there}"]
 
 
 def options(flags):
@@ -388,11 +422,12 @@ def options(flags):
     return out
 
 
-def check_run(gate, model, want, again=None, judged_only=False):
+def check_run(gate, model, want, again=None, judged_only=False, finisher=None, first_from=None):
     """-> problems of a gate for a model that takes rough videos as an input: the generator must have run with the registered options alone,
     and with the network that finds the cameras which was accepted. The sets themselves do not say which one it was. With the option --judge
     alone two arms could move, which was decided against before the first video of such a model (docs/VERIFY_C3_GATE.md 9); with --ask-model
-    too the model says which one does (12). again: the noise level of a second drawing (13). judged_only: see `judge`"""
+    too the model says which one does (12). again: the noise level of a second drawing (13). judged_only: see `judge`. finisher: the weights of the
+    second drawing, if these are others; first_from: whose first drawings were taken over (18)"""
     from tools.verify.verify_rough import same_bytes, the_finder
 
     run, made = read_json(gate, "run_args.json"), read_json(gate, "full", "raw", "gen_stats.json")
@@ -405,12 +440,17 @@ def check_run(gate, model, want, again=None, judged_only=False):
         flags += f" --solid {want['solid']}"
     if again:
         flags += f" --again {again}"
+    if finisher:
+        flags += f" --again-adapter {finisher}"
     registered = {"generator": "wmgen.c3.gen", "true_angles": True, "judged_only": judged_only or None}
     bad = [f"the gate ran with {k} {run.get(k)}, registered {v}" for k, v in registered.items() if run.get(k) != v]
+    taken, asked = run.get("first_from") or [], first_from or []
+    if len(taken) != len(asked) or not all(map(same_file, taken, asked)):
+        bad.append(f"the gate took its first drawings from {taken}, registered {asked}")
     if options(run.get("gen_flags", "")) != options(flags):
         bad.append(f"the gate ran with gen_flags {run.get('gen_flags')}, registered {flags}")
-    beside, finder = os.path.join(os.path.dirname(model), "finder.pt"), the_finder()
-    return bad + ([] if same_bytes(beside, finder) else [f"{beside} is not the accepted network {finder}"])
+    finder, beside = the_finder(), [os.path.join(os.path.dirname(m), "finder.pt") for m in (model, finisher) if m]
+    return bad + [f"{f} is not the accepted network {finder}" for f in beside if not same_bytes(f, finder)]
 
 
 def check_eval(sub, anchor, how_made):
@@ -476,6 +516,9 @@ def main():
     ap.add_argument("--steer", nargs=2, metavar=("READER", "WEIGHT"), help="with --sweep: a motion reader pushes the sampler, but not in the sweep")
     ap.add_argument("--ask", action="store_true", help="with --sweep: the model was asked which of two arms moves, but not in the sweep")
     ap.add_argument("--again", type=float, metavar="LEVEL", help="drawn once more, larger, from this noise level on, but not in a sweep")
+    ap.add_argument("--again-adapter", metavar="FILE", help="with --again: other weights draw the second time")
+    ap.add_argument("--again-trained", nargs="*", default=[], metavar="KEY=JSON", help="registered settings of their training")
+    ap.add_argument("--first-from", nargs=2, metavar=("GATE", "SUBMISSION"), help="with --again: the first drawings are those of this earlier candidate")
     ap.add_argument("--solid", metavar="FILE", help="this model of the arm draws the rough videos instead of capsules, but not in a sweep")
     ap.add_argument("--judged-only", action="store_true", help="the gate of a model that reads poses has not made the two sets that it does not judge")
     ap.add_argument("--beat-outside", action="store_true", help="with --beat and --sweep: T has to be lower on the 128 windows outside of SUB64 too")
@@ -485,6 +528,8 @@ def main():
         ap.error("--steer and --ask need --sweep")
     if args.steer and args.again:
         ap.error("nobody has registered videos that were steered and drawn twice")
+    if (args.again_adapter or args.first_from) and not args.again:
+        ap.error("--again-adapter and --first-from need --again")
     os.environ.setdefault("OMP_NUM_THREADS", "3")  # a training may need the other cores
     sys.path.insert(0, REPO)
     if args.beat:  # fail now, not at night, if nobody knows it
@@ -516,16 +561,18 @@ def main():
 
     bases = baselines()  # fail now, not at night, if one is missing
     trained = trained_with(model) if args.adapter else None
+    finisher = (args.again_adapter, trained_with(args.again_adapter)) if args.again_adapter else None
     pose = trained is not None and trained.get("action_input", "joints") != "joints"
     if args.judged_only and not pose:
         ap.error("--judged-only is for a model that reads poses, every set counts for the others")
     parts = {p: x for p, x in (POSE_PARTS if pose else PARTS).items() if not args.judged_only or p in ("full", "newer")}
 
-    def made_right(folder, inputs, abs_mode, notes=None):
+    def made_right(folder, inputs, abs_mode, notes=None, source=None):
         how, first = {**want, "abs_mode": abs_mode}, "first" if args.again else "raw"
         bad = check_settings(folder, model, how, inputs, trained, first)
         bad += verify_which.check_asked(folder, inputs, notes, first) if args.ask else []
-        return bad + (check_again(folder, model, how, inputs, trained, args.again) if args.again else [])
+        bad += check_again(folder, model, how, inputs, trained, args.again, finisher) if args.again else []
+        return bad + (check_copied(folder, source) if source else [])
 
     save("scoring what the gate has made")
     if args.sweep:
@@ -557,8 +604,13 @@ def main():
         report["problems"].append(f"the gate judged {judged}, expected {model}")
     if sources:
         report["problems"] += check_soup(model, sources)
-    report["problems"] += [f"trained with {k} {(trained or {}).get(k)}, registered {v}" for k, v in settings(args.trained).items()
-                           if (trained or {}).get(k) != v]
+    report["problems"] += not_as_registered("the model was", trained, settings(args.trained))
+    if finisher:
+        report["problems"] += not_as_registered("the weights of the second drawing were", finisher[1], settings(args.again_trained))
+    if args.first_from:
+        earlier = read_json(SCORES, named(args.first_from[0]) + ".json")
+        if earlier["state"] != "done" or earlier["problems"]:
+            report["problems"].append(f"our check of {args.first_from[0]}, whose first drawings these are, says {earlier['state']}, problems {earlier['problems']}")
     rule = {**RULE, "net_blowups": args.net_blowups, "judged_only": args.judged_only or None}
     report["problems"] += [f"the gate used {k} {lead['thresholds'].get(k)}, registered {v}" for k, v in rule.items()
                            if lead["thresholds"].get(k) != v]
@@ -570,12 +622,13 @@ def main():
         if not os.path.isdir(folder):  # a gate started from older code
             report["problems"].append(f"the gate has no {part} set")
             continue
-        report["problems"] += made_right(folder, inputs, abs_mode, report["asked"].setdefault(part, {}) if args.ask else None)
+        report["problems"] += made_right(folder, inputs, abs_mode, report["asked"].setdefault(part, {}) if args.ask else None,
+                                         args.first_from and os.path.join(args.first_from[0], part))
         sets[part] = score_part(args.gate, tag, part, sets.get("full"))
     ours = report["ours"] = judge(sets, bases, args.net_blowups, pose, args.judged_only)
     arm = "raw" if ours["anchor"] == "none" else "t20"
     if (trained or {}).get("rough"):
-        report["problems"] += check_run(args.gate, model, want, args.again, args.judged_only)
+        report["problems"] += check_run(args.gate, model, want, args.again, args.judged_only, args.again_adapter, args.first_from)
     if (trained or {}).get("rough") or args.beat:
         from tools.verify.verify_rough import beside
 
@@ -591,9 +644,11 @@ def main():
         return 1 if report["problems"] else 0
     if args.beat:
         d, outside = (report["beside"][args.beat][n] for n in ("192", "128"))
-        good = beats(d, outside if args.beat_outside else None, args.beat_ruined)
-        report["beats"] = {"candidate": args.beat, "limits": BEAT, "T": d["T"]["mean"], "followed": d["followed"], "T_outside": outside["T"]["mean"],
-                           "outside_counts": args.beat_outside, "ruined": d["ruined"], "ruined_counts": args.beat_ruined, "PASS": good}
+        lines = finishes(d, outside) if finisher else {}
+        good = all(lines.values()) if finisher else beats(d, outside if args.beat_outside else None, args.beat_ruined)
+        report["beats"] = {"candidate": args.beat, "limits": FINISH if finisher else BEAT, "T": d["T"]["mean"], "followed": d["followed"], "T_outside": outside["T"]["mean"],
+                           "outside_counts": args.beat_outside or bool(finisher), "ruined": d["ruined"], "ruined_counts": args.beat_ruined or bool(finisher),
+                           **({"lines": lines} if finisher else {}), "PASS": good}
         if not good:
             save(f"done: the gate passed, but the candidate does not beat {args.beat}, no submission")
             return 1 if report["problems"] else 0
@@ -603,7 +658,7 @@ def main():
     while os.path.getsize(csv) != size:  # still being written
         size = os.path.getsize(csv)
         time.sleep(30)
-    bad, report["eval"] = check_eval(args.submission, ours["anchor"], lambda folder: made_right(folder, EVAL, "auto"))
+    bad, report["eval"] = check_eval(args.submission, ours["anchor"], lambda folder: made_right(folder, EVAL, "auto", source=args.first_from and args.first_from[1]))
     report["problems"] += bad
     _, *other = filecmp.cmpfiles(arms_of(args.submission)[arm], BEST, os.listdir(BEST), shallow=False)
     report["eval"]["changed"] = sum(map(len, other))

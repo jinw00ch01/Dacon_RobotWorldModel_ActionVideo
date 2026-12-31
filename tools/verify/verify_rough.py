@@ -58,7 +58,7 @@ FURTHER = "n1 0.9"  # a second candidate next to the rough videos as they are, w
 R0N, FIRST = os.path.join(vs.SH, "arm_gates", "r0_n1"), "gate_" + FURTHER.replace(" ", "_")  # its gate, and the name of our report on it
 R0N_SETS = {**{root: os.path.join(R0N, part) for root, part in ((vs.FULL, "full"), (vs.NEW64, "newer"), (vs.D1, "shift"), (vs.SUB64, "rel"))},
             vs.EVAL: os.path.join(vs.SH, "submissions", "arm_r0_n1")}  # where its videos of the clips of a folder are
-RIVALS = {"R0n": (R0N, f"{NAME}_{FIRST}"), **{n: (os.path.join(vs.SH, "c3_gates", n.lower()), f"c3_gates_{n.lower()}") for n in ("R1", "R1n", "R1s", "R1a", "S1")}}
+RIVALS = {"R0n": (R0N, f"{NAME}_{FIRST}"), **{n: (os.path.join(vs.SH, "c3_gates", n.lower()), f"c3_gates_{n.lower()}") for n in ("R1", "R1n", "R1s", "R1a", "S1", "R1F")}}
 # their gates, and our names of the scores; not all of them come to their gate
 JUDGE = os.path.join(ARM, "match", "judge.pt")  # says which of two arms is bent like the readings (STATUS 48 (퍼)), and its registered training
 JUDGED = {"steps": "6000", "batch": "40", "lr": "0.0003", "cut": "0.7", "most": "300", "seed": "0"}
@@ -94,9 +94,9 @@ def fits():
 
 
 def windows():
-    """sample_id -> robot and uploader of the 192 windows; the 64 of SUB64 are among them."""
+    """sample_id -> robot, uploader and episode of the 192 windows; the 64 of SUB64 are among them."""
     w = pd.read_csv(os.path.join(vs.FULL, "windows.csv")).set_index("sample_id")
-    return w.assign(robot=w.user + "/" + w.dataset)[["robot", "user"]]
+    return w.assign(robot=w.user + "/" + w.dataset, episode=w.parquet)[["robot", "user", "episode"]]
 
 
 def clips(root):

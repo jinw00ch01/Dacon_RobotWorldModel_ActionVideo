@@ -156,9 +156,10 @@ def rate(step, clip):
     return min(1, step / REGISTERED["warmup"]) * (0.1 + 0.9 * (TOTAL - clip) / TOTAL)
 
 
-def check_shapes(run, folders, own):
+def check_shapes(run, folders, own, first=0, last=None):
     """-> (problems, facts) of a training whose rough videos show a model of the arm: its files, and where the model came to lie in the first
-    picture of every clip whose camera is known. error: how far the drawn arm is from the picture's, before and after it was brought there."""
+    picture of every clip whose camera is known, of those from `first` to `last` in its order. error: how far the drawn arm is from the picture's,
+    before and after it was brought there."""
     bad = [f"{f} in {run} is not the registered one" for k, f in OWN.items() if vr.sha256(os.path.join(run, f)) != own[k]]
     plan, there, errors = os.path.join(run, "plan.npz"), set(), []
     for folder in folders:
@@ -168,8 +169,8 @@ def check_shapes(run, folders, own):
             with np.load(piece) as z:
                 there |= set(z["clips"][z["there"]].tolist())
                 errors += [z["error"]] if len(z["there"]) else []
-    clips = [f"{p}:{s}" for p, s in learned(dict(np.load(plan)), 0, None)[0]]
-    known = {clips[k] for k, *_ in vr.learned_from(plan, len(clips))}
+    clips = [f"{p}:{s}" for p, s in learned(dict(np.load(plan)), 0, last)[0]]
+    known, clips = {clips[k] for k, *_ in vr.learned_from(plan, len(clips)) if first <= k < len(clips)}, clips[first:]
     if known != there & set(clips):
         bad.append(f"{len(known)} clips have a known camera, but {len(there & set(clips))} a shape, {len(known & there)} of them the same")
     before, after = np.concatenate(errors).T if errors else np.full((2, 1), np.nan)
@@ -177,27 +178,33 @@ def check_shapes(run, folders, own):
                  "share that got worse": float((after > before).mean())}
 
 
-def start(report, args):
-    bad, now, before = report["problems"], vs.read_json(args.run, "config.json"), vs.read_json(R1, "config.json")
-    own = CANDIDATES[args.candidate]
-    bad += [f"the training runs with {k} {now.get(k)}, registered {v}" for k, v in {**REGISTERED, **own}.items() if now.get(k) != v]
-    bad += [f"the training runs with {k} {v}, R1 had {before.get(k)}" for k, v in now.items() if k not in {*REGISTERED, *FREE} and v != before.get(k)]
-    first = os.path.join(R1, f"adapter_{BEGIN:07d}.pt")
-    if not vs.same_file(now.get("init_adapter") or "", first) or vs.trained_with(first)["seen"] != BEGIN:
+def check_training(report, run, registered, first, seen, begin, rate):
+    """Does it run with the registered settings, and with those of R1 for all else? It has to begin with the weights `first`, which know so many clips
+    (seen), at the clip `begin` of its order. rate(step, clip): its learning rate over the highest value. -> its settings"""
+    bad, now, before = report["problems"], vs.read_json(run, "config.json"), vs.read_json(R1, "config.json")
+    bad += [f"the training runs with {k} {now.get(k)}, registered {v}" for k, v in registered.items() if now.get(k) != v]
+    bad += [f"the training runs with {k} {v}, R1 had {before.get(k)}" for k, v in now.items() if k not in {*registered, *FREE} and v != before.get(k)]
+    if not vs.same_file(now.get("init_adapter") or "", first) or vs.trained_with(first)["seen"] != seen:
         bad.append(f"the training began with {now.get('init_adapter')}, registered {first}")
-    if not vr.same_bytes(os.path.join(args.run, "finder.pt"), os.path.join(R1, "finder.pt")):
+    if not vr.same_bytes(os.path.join(run, "finder.pt"), os.path.join(R1, "finder.pt")):
         bad.append("finder.pt is not that of R1")
+    log = log_of(run)
+    report["began_at"], report["learned"] = [r["from_clip"] for r in log if "from_clip" in r], max([r.get("clip", 0) for r in log], default=0)
+    if report["began_at"][:1] != [begin] or report["began_at"] != sorted(report["began_at"]):
+        bad.append(f"the training began at the clips {report['began_at']}, registered {begin}")
+    if off := [(r["clip"], r["lr_scale"]) for r in log if "lr_scale" in r and abs(r["lr_scale"] - rate(r["step"], r["clip"])) > 0.002]:
+        bad.append(f"the learning rate is another one at {len(off)} places, e.g. {off[0][1]} times its highest value after {off[0][0]} clips")
+    return now
+
+
+def start(report, args):
+    bad, own = report["problems"], CANDIDATES[args.candidate]
+    now = check_training(report, args.run, {**REGISTERED, **own}, os.path.join(R1, f"adapter_{BEGIN:07d}.pt"), BEGIN, 0, rate)
     if not vr.sha256(os.path.join(args.run, "plan.npz")).startswith(ORDER):
         bad.append("the order of the clips is another file than the one that was checked before")
     if own:
         more, report["shapes"] = check_shapes(args.run, now.get("shapes") or [os.path.join(args.run, "shapes")], own)
         bad += more
-    log = log_of(args.run)
-    report["began_at"], report["learned"] = [r["from_clip"] for r in log if "from_clip" in r], max([r.get("clip", 0) for r in log], default=0)
-    if report["began_at"][:1] != [0] or report["began_at"] != sorted(report["began_at"]):
-        bad.append(f"the training began at the clips {report['began_at']}, not at the first one of its order")
-    if off := [(r["clip"], r["lr_scale"]) for r in log if "lr_scale" in r and abs(r["lr_scale"] - rate(r["step"], r["clip"])) > 0.002]:
-        bad.append(f"the learning rate is another one at {len(off)} places, e.g. {off[0][1]} times its highest value after {off[0][0]} clips")
     episodes, judges = index(), {p for f in JUDGES.values() for p in pd.read_csv(os.path.join(SPLITS, f)).parquet}
     out = judges | {q for same in copies(judges, episodes).values() for q in same}
     if len(out) != UNSEEN:
