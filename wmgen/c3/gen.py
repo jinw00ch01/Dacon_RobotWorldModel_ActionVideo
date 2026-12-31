@@ -16,6 +16,9 @@ the network --finder (default: finder.pt beside the adapter), or takes it from -
 in the rough video where nobody knows which one the commands belong to (wmgen.arm.look). With --ask-model too the model itself says
 which one it is (wmgen.c3.which). If that is the second one, it moves alone, and the first one is held still (wmgen.c3.hold).
 --only-look stops there: it writes cameras.json and makes no videos.
+--again L draws every video twice (docs/STATUS.md 60): first as the other flags say, into <folder>/first/videos if --out is
+<folder>/raw/videos, then again from noise level L of that video at --again-size and without guidance. The first time decides the motion,
+the second one the look. The second time takes the cameras and the answers of the first.
 Without --adapter the untouched release makes the videos, with the actions as --action-input says (wmgen.c3.pose).
 """
 from __future__ import annotations
@@ -34,6 +37,7 @@ from PIL import Image
 
 from wmgen import long_step
 from wmgen.arm.match import JUDGES
+from wmgen.c2_run import run
 from wmgen.c3 import choose as ch
 from wmgen.c3 import reader as rd
 from wmgen.c3 import clips as cl
@@ -233,6 +237,19 @@ def rough_videos(folder: Path, images: list[Path], height: int, width: int) -> n
     return np.stack(out)
 
 
+def drawn_once(args: argparse.Namespace) -> argparse.Namespace:
+    """--again: makes the first videos, in a process of its own because of the memory. -> what is left to do with them."""
+    own = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    own.add_argument("--again")
+    own.add_argument("--again-size", nargs=2)
+    first = args.out.parents[1] / "first" / "videos"
+    run("wmgen.c3.gen", *own.parse_known_args()[1], "--out", str(first))  # of two --out the last one counts
+    cameras = first.parent / "cameras.json"
+    then = {"size": args.again_size, "guidance": 0.0, "guided_above": 0.0, "rough": first, "rough_level": args.again, "rough_hold": 0.0,
+            "finder": None, "judge": None, "ask_model": False}
+    return argparse.Namespace(**{**vars(args), **then, "cameras": cameras if cameras.exists() else None})
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--snapshot", type=Path, default=None, help="default: the pinned weights in the Hugging Face cache")
@@ -270,6 +287,8 @@ def main() -> None:
     ap.add_argument("--judge", choices=JUDGES, default=None, help="network of wmgen.arm.match for pictures with two arms, beside --finder")
     ap.add_argument("--ask-model", action="store_true", help="where that network prefers the second arm, the model says which of the two moves (wmgen.c3.which)")
     ap.add_argument("--only-look", action="store_true", help="write cameras.json and make no videos")
+    ap.add_argument("--again", type=float, default=None, metavar="LEVEL", help="draw every video again from this noise level, larger and without guidance")
+    ap.add_argument("--again-size", type=int, nargs=2, default=[480, 640], metavar=("H", "W"))
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -287,6 +306,10 @@ def main() -> None:
         raise SystemExit("--rough has a start of its own, so not with --jump or --repaint")
     if args.first_guidance is not None and not args.jump:
         raise SystemExit("--first-guidance needs --jump")
+    if args.again is not None:
+        if args.rough or args.jump or args.repaint or args.reader or args.samples > 1 or args.only_look:
+            raise SystemExit("--again is for one plain video of every clip")
+        args = drawn_once(args)
     device = torch.device(args.device)
     snapshot = wt.find_snapshot(args.snapshot)
     args.out.mkdir(parents=True, exist_ok=True)
@@ -309,6 +332,10 @@ def main() -> None:
         if args.cameras is not None and args.judge is not None:
             raise SystemExit("--judge is for looking, not for cameras that are known")
         seer = guide.Cameras(finder, args.cameras, device, JUDGES.get(args.judge))
+        earlier = args.out.parent / "cameras.json"
+        if earlier.exists():  # of a run that was stopped: what its finished videos were made with
+            found = json.loads(earlier.read_text(encoding="utf-8"))
+            seer.found.update({n: r for n, r in found.items() if (args.out / f"{n}.mp4").exists()})
     elif args.rough_only or args.judge is not None or args.ask_model or args.only_look:
         raise SystemExit("--rough-only, --judge, --ask-model and --only-look are for a model that takes rough videos as an input")
     if args.ask_model and args.judge is None:
@@ -316,6 +343,8 @@ def main() -> None:
     ask = lambda arms: which.evidence(model, vae.encode, arms, feats[-1], device)
     paths = sorted((args.eval_root / "images").glob("*.png"))[: args.limit or None]
     todo = [p for p in paths if not (args.out / f"{p.stem}.mp4").exists()]
+    if seer is not None and args.cameras is not None and (lost := [p.stem for p in todo if p.stem not in seer.found]):
+        raise SystemExit(f"{args.cameras} says nothing about {len(lost)} clips, not even that their camera is not known: {lost[:3]}")
     routed, hidden, counted, blind, t0 = {}, [], {"newer": [], "backwards": []}, [], time.time()
     for i in range(0, len(todo), args.batch):
         chunk = todo[i : i + args.batch]
@@ -366,6 +395,7 @@ def main() -> None:
     stats = {"adapter": str(args.adapter), "adapter_step": state["step"], "adapter_clips": state["seen"], "steps": args.steps,
              "shift": shift, "guidance": args.guidance, "seed": args.seed, "abs_mode": args.abs_mode, "newer": counted["newer"],
              "routed": routed, **({"guided_above": args.guided_above} if args.guided_above else {}),
+             **({"again": args.again} if args.again is not None else {}),
              **({"jump": args.jump, "first_guidance": args.first_guidance} if args.jump else {}),
              **({"samples": args.samples, "repaint": args.repaint} if args.repaint else {}),
              **({"samples": args.samples, "choose": args.choose, "idm": str(args.idm)} if args.choose else {}),

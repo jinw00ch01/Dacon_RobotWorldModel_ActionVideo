@@ -295,6 +295,40 @@ class TrainAndGenerateTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "--ask-model needs"), mock.patch.object(sys, "argv", [*argv, "--ask-model"]):
             gen.main()
         argv[argv.index("--cameras") : argv.index("--cameras") + 2] = ["--finder", str(self.root / "judge.pt")]
+
+        # every video drawn twice: as before, and again larger from a noise level of that, with what was found the first time
+        def run(module, *a):
+            self.assertEqual(module, "wmgen.c3.gen")
+            with mock.patch.object(sys, "argv", ["gen", *a]):
+                gen.main()
+
+        argv[argv.index("--out") + 1] = str(self.root / "twice" / "raw" / "videos")
+        twice = [*argv, "--judge", "j1", "--ask-model", "--again", "0.7", "--again-size", "96", "128"]
+        first, second = ((lambda i, f=f: (self.root / "twice" / f / "videos" / f"sample_{i}.mp4")) for f in ("first", "raw"))
+        with mock.patch.object(gen, "run", run), mock.patch.object(guide.look, "Looker", Pair), mock.patch.object(gen, "JUDGES", {"j1": self.root / "judge.pt"}), \
+                mock.patch.object(gen.which, "says", lambda evidence: "second"):
+            for stopped in (False, True):
+                with mock.patch.object(sys, "argv", twice):
+                    gen.main()
+                self.assertEqual([first(i).read_bytes() == video("asked2", i) for i in range(3)], [True] * 3)
+                self.assertEqual([second(i).read_bytes() == video("asked2", i) for i in range(3)], [False] * 3)
+                kept = kept if stopped else second(2).read_bytes()
+                self.assertEqual(second(2).read_bytes(), kept)
+                known = [json.loads((self.root / "twice" / f / "cameras.json").read_text()) for f in ("first", "raw")]
+                self.assertEqual(known[0], found)  # of all clips, also after a stop
+                held = [k["sample_1"].pop("held") for k in known]  # a larger picture has more places
+                self.assertGreater(held[1], held[0])
+                self.assertEqual(*known)
+                first(2).unlink(), second(2).unlink()  # as if it had been stopped before the last clip
+            with self.assertRaisesRegex(SystemExit, "one plain video"), mock.patch.object(sys, "argv", [*twice, "--jump", "0.9"]):
+                gen.main()
+        (self.root / "lost.json").write_text(json.dumps({k: v for k, v in found.items() if k != "sample_2"}))
+        lost = [*argv[: argv.index("--finder")], "--cameras", str(self.root / "lost.json"), *argv[argv.index("--finder") + 2 :]]
+        with self.assertRaisesRegex(SystemExit, "nothing about 1 clips"), mock.patch.object(sys, "argv", lost):
+            gen.main()
+        stats = json.loads((self.root / "twice" / "raw" / "gen_stats.json").read_text())
+        self.assertEqual([stats[k] for k in ("again", "rough_level", "rough_hold", "guidance", "size")], [0.7, 0.7, 0, 0, [96, 128]])
+        self.assertEqual((Path(stats["rough"]), "judge" in stats), (self.root / "twice" / "first" / "videos", False))
         argv[argv.index("--finder") : argv.index("--finder") + 2] = ["--cameras", str(self.root / "given.json"), "--rough-only"]
         with self.assertRaisesRegex(SystemExit, "cameras that are known"), mock.patch.object(sys, "argv", [*argv, "--judge", "j1"]):
             gen.main()
