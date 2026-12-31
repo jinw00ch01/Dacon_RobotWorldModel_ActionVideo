@@ -64,6 +64,18 @@ class SteerTest(unittest.TestCase):
             self.assertAlmostEqual(float(x.std()), rest[0] / ((1 - rest[0]) ** 2 + rest[0] ** 2) ** 0.5, delta=0.05)
         self.assertLess(len(asked), 8)
 
+    def test_less_noise_leads_nearer_to_the_middle(self):
+        """Where the possible videos are spread like a Gaussian, a video lies as far from their middle as its noise was large, whether it
+        starts from pure noise or from another video."""
+        first, feats, seen = torch.zeros(1, 48, 1, 4, 5), torch.zeros(1, 16, 18), torch.full((1, 48, 5, 4, 5), 2.0)
+        for start in ({}, {"jump": 0.85, "begin": seen}):
+            draw = lambda t: gen.sample(GaussianWorld(), first, feats, 30, 5.0, 0.0, 0, temperature=t, **start)[:, :, 1:]
+            middle, one = draw(0.0), draw(1.0)
+            self.assertTrue(torch.equal(one, gen.sample(GaussianWorld(), first, feats, 30, 5.0, 0.0, 0, **start)[:, :, 1:]))
+            self.assertLess(float(middle.std()), 1e-5)
+            for t in (0.9, 0.5):
+                self.assertTrue(torch.allclose(draw(t) - middle, t * (one - middle), atol=1e-4))
+
     def test_the_mean_of_the_samples_is_repainted(self):
         class Images:
             device = torch.device("cpu")

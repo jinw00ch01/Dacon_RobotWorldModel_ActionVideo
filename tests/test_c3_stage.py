@@ -50,7 +50,7 @@ class StageTest(unittest.TestCase):
                 with mock.patch("sys.argv", argv):
                     stage.main()
                 for alone in (["--reader", str(d / "a.pt")], ["--reader-weight", "1"], ["--again-adapter", str(d / "a.pt")], ["--again-guidance", "1"],
-                              ["--again", "0.85", "--again-against", str(d / "a.pt")]):
+                              ["--again-temperature", "0.8"], ["--again", "0.85", "--again-against", str(d / "a.pt")]):
                     with mock.patch("sys.argv", [*argv, *alone]), self.assertRaises(SystemExit):
                         stage.main()
             self.assertFalse((d / "r1s_guidance").exists())
@@ -61,8 +61,12 @@ class StageTest(unittest.TestCase):
             with mock.patch.object(stage, "run", lambda *cmd: calls.append(cmd)), \
                     mock.patch("sys.argv", [*argv, "--again", "0.85", "--again-guidance", "0.5", "--again-against", str(d / "a.pt")]):
                 stage.main()
+            with mock.patch.object(stage, "run", lambda *cmd: calls.append(cmd)), \
+                    mock.patch("sys.argv", [*argv, "--temperature", "0.9", "--again", "0.85", "--again-temperature", "0.8"]):
+                stage.main()
             finisher = (d / "a.pt").as_posix()
-        (module, *cmd), (_, *twice), (_, *other), (_, *guided) = calls
+        (module, *cmd), (_, *twice), (_, *other), (_, *guided), (_, *cooler) = calls
+        self.assertEqual(cooler[cooler.index("--gen-flags") + 1], "--guidance 0 --steps 30 --seed 0 --abs-mode auto --temperature 0.9 --again 0.85 --again-temperature 0.8")
         self.assertEqual((module, cmd[cmd.index("--gen-flags") + 1]), ("wmgen.v5_run", "--guidance 0 --steps 30 --seed 0 --abs-mode auto"))
         self.assertEqual(twice[twice.index("--gen-flags") + 1], "--guidance 0 --steps 30 --seed 0 --abs-mode auto --judge j1 --ask-model --again 0.85")
         self.assertEqual(other[other.index("--gen-flags") + 1], f"--guidance 0 --steps 30 --seed 0 --abs-mode auto --again 0.85 --again-adapter {finisher}")
