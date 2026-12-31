@@ -1,5 +1,5 @@
 """The check of R1a (STATUS 61): windows that are new to R1, an order that keeps out what still has to judge, the settings of R1, and 100 windows that
-R1a may not draw worse than R1n."""
+R1a may not draw worse than R1n. The same of S1 (STATUS 63), whose rough videos show a model of the arm."""
 import contextlib
 import io
 import json
@@ -106,9 +106,10 @@ class OrderTest(Recordings):
         self.assertIn("not of the robot", self.check(self.CLIPS, dataset=order(self.CLIPS)["dataset"][::-1])[0][0])
         self.assertIn("no such episodes", self.check(self.CLIPS, parquet=np.array(["x/y/data/chunk-000/episode_000000.parquet"] * 6))[0][0])
 
-    def start(self, config=None, log=(), clips=CLIPS, finder="the finder", first=2, unseen=3):
-        """`start` on a training of six clips behind two, with the lists of the recordings above"""
-        run, old, splits = (self.d / n for n in ("r1a", "r1", "splits"))
+    def start(self, config=None, log=(), clips=CLIPS, finder="the finder", first=2, unseen=3, order_is="", candidate="R1a", made=None, solid="the model", shapes=(0, 1, 2, 3, 5)):
+        """`start` on a training of six clips behind two, with the lists of the recordings above. candidate: S1 has a model of the arm (solid), a
+        network and shapes, made as `made` says, for these clips. The camera of the clip 4 is not known"""
+        run, old, splits = (self.d / n for n in ("run", "r1", "splits"))
         for folder in (run, old, splits):
             folder.mkdir(exist_ok=True)
         np.savez(run / "plan.npz", **order(clips))
@@ -119,33 +120,64 @@ class OrderTest(Recordings):
         for name, e in (("holdout", ("c/three", 0)), ("learned", ("a/one", 2))):
             pd.DataFrame({"parquet": [path(*e)]}).to_csv(splits / va.JUDGES[name], index=False)
         (splits / "holdout_v1.json").write_text(json.dumps({"val_datasets": HELD}))
-        registered = {**va.REGISTERED, "samples": 6}
+        registered, own = {**va.REGISTERED, "samples": 6}, {}
+        if candidate == "S1":
+            (run / "shapes").mkdir(exist_ok=True)
+            for f, text in (("solid.npz", "the model"), ("joints.pt", "the network")):
+                (run / f).write_text(text)
+            own = {k: vr.sha256(run / f) for k, f in va.OWN.items()}
+            (run / "solid.npz").write_text(solid)
+            (run / "shapes" / "made.json").write_text(json.dumps({**own, **va.SHAPES, **(made or {})}))
+            names = np.array([f"{path(r, i)}:{s}" for r, i, s in clips])
+            for k in (0, 3):  # two pieces; the arm of clip 1 did not come to lie better
+                there = [i for i in range(3) if k + i in shapes]
+                np.savez(run / "shapes" / f"{k:06d}.npz", clips=names[k : k + 3], there=np.array(there, np.int32), error=np.array([[0.1, 0.2 if k + i == 1 else 0.05] for i in there]))
         (old / "config.json").write_text(json.dumps({**registered, "samples": 8, "autograd": False, "workers": 2, "out": "x"}))
-        (run / "config.json").write_text(json.dumps({**registered, "autograd": False, "workers": 4, "out": "y", "init_adapter": str(old / "adapter_0000002.pt"), **(config or {})}))
+        (run / "config.json").write_text(json.dumps({**registered, **own, "autograd": False, "workers": 4, "out": "y", "init_adapter": str(old / "adapter_0000002.pt"), "shapes": None, **(config or {})}))
         (run / "log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [{"from_clip": 0}, {"step": 1, "clip": 2, "lr_scale": 0.014}, *log]) + '{"step": 2, "cl')
-        with mock.patch.multiple(va, R1=str(old), BEGIN=2, TOTAL=6, NEW=3, UNSEEN=unseen, REGISTERED=registered, SPLITS=str(splits), index=lambda: self.episodes), \
+        with mock.patch.multiple(va, R1=str(old), BEGIN=2, TOTAL=6, NEW=3, UNSEEN=unseen, REGISTERED=registered, SPLITS=str(splits), index=lambda: self.episodes, ORDER=order_is,
+                                 CANDIDATES={"R1a": {}, "S1": own}), \
                 mock.patch.multiple(vs, SCORES=str(self.d), trained_with=lambda _: {"seen": first}), \
-                mock.patch.object(sys, "argv", ["verify_r1a.py", "start", "--run", str(run)]), contextlib.redirect_stdout(io.StringIO()):
+                mock.patch.object(vr, "learned_from", lambda plan, count: [(k, "robot", 0) for k in range(count) if k != 4]), \
+                mock.patch.object(sys, "argv", ["verify_r1a.py", "start", "--run", str(run), "--candidate", candidate]), contextlib.redirect_stdout(io.StringIO()):
             code = va.main()
-        return code, json.loads((self.d / "c3_r1a_start.json").read_text())
+        return code, json.loads((self.d / f"c3_{candidate.lower()}_start.json").read_text())
 
     def test_a_right_start(self):
         code, report = self.start(log=[{"from_clip": 4}, {"step": 3, "clip": 6, "lr_scale": 0.006}])
         self.assertEqual((code, report["problems"], report["began_at"], report["learned"], report["order"]["clips"]), (0, [], [0, 4], 6, 6))
+        self.assertNotIn("shapes", report)
 
     def test_a_wrong_start(self):
         other = self.CLIPS[:4] + [("b/two", 3, 9)] + self.CLIPS[5:]
         for change, n in (({"config": {"lr": 8e-5}}, 1), ({"config": {"vary": 0.5}}, 1), ({"config": {"autograd": True}}, 1), ({"config": {"first_sample": 2}}, 1),
                           ({"config": {"init_adapter": "other.pt"}}, 1), ({"config": {"init_adapter": None}}, 1), ({"first": 6}, 1), ({"finder": "another"}, 1),
-                          ({"log": [{"step": 3, "clip": 4, "lr_scale": 0.06}]}, 1), ({"log": [{"from_clip": 4}, {"from_clip": 0}]}, 1), ({"unseen": 4}, 1), ({"clips": other}, 2)):
+                          ({"log": [{"step": 3, "clip": 4, "lr_scale": 0.06}]}, 1), ({"log": [{"from_clip": 4}, {"from_clip": 0}]}, 1), ({"unseen": 4}, 1), ({"clips": other}, 2), ({"order_is": "f70b"}, 1),
+                          ({"config": {"solid": "0" * 64}}, 1)):
             code, report = self.start(**change)
             self.assertEqual((code, len(report["problems"])), (1, n), (change, report["problems"]))
+
+    def test_the_start_of_s1(self):
+        """STATUS 63: the training of R1a, but for the registered model of the arm and network, and where the model lies in the clips' first pictures"""
+        code, report = self.start(candidate="S1")
+        self.assertEqual((code, report["problems"], report["shapes"]), (0, [], {"clips": 5, "error before and after": [0.1, 0.05], "share that got worse": 0.2}))
+        elsewhere = {"config": {"shapes": [str(self.d / "run" / "shapes")]}}
+        self.assertEqual(self.start(candidate="S1", **elsewhere)[1]["problems"], [])
+        for change, what in (({"solid": "another model"}, "solid.npz in"), ({"made": {"steps": 100}}, "were made with"), ({"made": {"joints": "0" * 64}}, "were made with"),
+                             ({"shapes": (0, 1, 2, 3)}, "5 clips have a known camera, but 4 a shape"), ({"shapes": (0, 1, 2, 3, 4, 5)}, "but 6 a shape"),
+                             ({"config": {"solid": None}}, "the training runs with solid None"), ({"config": {"joints": "x"}}, "with joints x"),
+                             ({"config": {"vary": 0.5}}, "the training runs with vary")):
+            code, report = self.start(candidate="S1", **change)
+            self.assertTrue(code == 1 and len(report["problems"]) == 1 and what in report["problems"][0], (change, report["problems"]))
 
 
 class SettingsTest(unittest.TestCase):
     def test_the_registered_settings(self):
         args = vars(train.parser().parse_args([*COMMAND.split(), "--out", "x"]))
         self.assertEqual({k: args[k] for k in va.REGISTERED}, va.REGISTERED)
+        own = va.CANDIDATES["S1"]
+        s1 = vars(train.parser().parse_args([*COMMAND.split(), "--out", "x", "--solid", own["solid"], "--joints", own["joints"], "--shapes", "y"]))
+        self.assertEqual({k: s1[k] for k in s1 if s1[k] != args[k] and k not in va.FREE}, own)
         self.assertLessEqual(set(train.RECIPE), set(va.REGISTERED))  # everything that shapes a training
         self.assertFalse(set(va.FREE) & {*va.REGISTERED, *train.RECIPE})
 
@@ -161,7 +193,12 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(vs.settings(argv[at("--expect") + 1 : at("--trained")]), {"guidance": 2, "size": [256, 320], "shift": 5.0, "rough_only": False, "adapter_clips": 16000})
             self.assertEqual(argv[at("--net-blowups") : at("--expect")], ["--net-blowups", "--beat", "R1n", "--beat-ruined", *again])
             self.assertEqual([Path(argv[at(o) + 1]).name for o in ("--gate", "--submission", "--adapter")], ["r1a", "c3_r1a", "adapter_0016000.pt"])
-        self.assertIn("R1n", vr.RIVALS)
+            with mock.patch.object(vs, "main", lambda: sys.argv), mock.patch.object(sys, "argv", ["verify_r1a.py", "gate", *again, "--candidate", "S1"]):
+                s1 = va.main()
+            self.assertEqual({a: b for a, b in zip(argv, s1, strict=True) if a != b},
+                             {**{argv[at(o) + 1]: argv[at(o) + 1].replace("r1a", "s1") for o in ("--gate", "--submission", "--adapter")},
+                              "solid=null": f'solid="{va.CANDIDATES["S1"]["solid"]}"', "joints=null": f'joints="{va.CANDIDATES["S1"]["joints"]}"'})
+        self.assertLessEqual({"R1n", *va.CANDIDATES}, set(vr.RIVALS))
 
 
 NAMES = [f"seen_{i:06d}" for i in range(50)]
@@ -187,11 +224,11 @@ class LookTest(unittest.TestCase):
     def scores(self, T):
         return pd.DataFrame({"dino": T, "r3d": T, "action": T, "visual": 0.6 * T, "T": T}, index=NAMES)
 
-    def check(self, learned=0.0, changed=0.0, follows=1.0, listed=None, what="look", trained=None, lead=None, gt=None):
-        """learned, changed: T of R1a less that of R1n, for each window. follows: the share of the commands in R1a's videos over that in R1n's.
+    def check(self, learned=0.0, changed=0.0, follows=1.0, listed=None, what="look", trained=None, lead=None, candidate="R1a"):
+        """learned, changed: T of the candidate less that of R1n, for each window. follows: the share of the commands in its videos over that in R1n's.
         lead: T in the model thread's table of R1n's plain windows"""
-        self.asked, self.compared = [], []
-        size = {"set50_r1n": 0.2, "set50c_r1n": 0.23, "set50c_r1n_changed": 0.22, "set50_r1a": 0.2 + learned, "set50c_r1a": 0.23 + changed}
+        self.asked, self.compared, name = [], [], candidate.lower()
+        size = {"set50_r1n": 0.2, "set50c_r1n": 0.23, "set50c_r1n_changed": 0.22, f"set50_{name}": 0.2 + learned, f"set50c_{name}": 0.23 + changed}
         rng = np.random.default_rng(1)
 
         def score(tag, targets, arms):
@@ -204,8 +241,8 @@ class LookTest(unittest.TestCase):
             self.compared.append((Path(folder).name, Path(model).parent.name, want["adapter_clips"], want["guidance"], want["size"], want["rough_only"], Path(root).name))
             return []
 
-        readings = lambda name: {i: 3 + (0.3 * follows if "r1a" in name else 0.3) * commanded([i])[0] for i in NAMES}
-        known = lambda model: {"seen": 64000} if "r1n" in str(model) or "0064000" in str(model) else {**va.REGISTERED, "seen": 16000, "step": 2000, **(trained or {})}
+        readings = lambda tag: {i: 3 + (0.3 * follows if tag.split("_")[3] == name else 0.3) * commanded([i])[0] for i in NAMES}
+        known = lambda model: {"seen": 64000} if "0064000" in str(model) else {**va.REGISTERED, **va.CANDIDATES[candidate], "seen": 16000, "step": 2000, **(trained or {})}
         if lead is not None:
             folder = self.d / "set50_adapter_0064000_g2"
             folder.mkdir(exist_ok=True)
@@ -213,9 +250,9 @@ class LookTest(unittest.TestCase):
                 self.scores(np.full(50, lead)).rename_axis("sample_id").reset_index().to_csv(folder / f"scores_{m}.csv", index=False)
         with mock.patch.multiple(va, SEEN=str(self.d), CHANGES=listed or vr.sha256(self.d / "set50c" / "windows.csv")[:12]), mock.patch.object(vr, "DRAWS", 100), \
                 mock.patch.multiple(vs, SCORES=str(self.d), score=score, check_settings=settings, trained_with=known), mock.patch.object(vr, "readings", readings), \
-                mock.patch.object(sys, "argv", ["verify_r1a.py", what, "--keep", str(self.d / "keep")]), contextlib.redirect_stdout(io.StringIO()):
+                mock.patch.object(sys, "argv", ["verify_r1a.py", what, "--keep", str(self.d / "keep"), "--candidate", candidate]), contextlib.redirect_stdout(io.StringIO()):
             code = va.main()
-        return code, json.loads((self.d / f"c3_r1a_{what}.json").read_text())
+        return code, json.loads((self.d / f"c3_{name}_{what}.json").read_text())
 
     def test_the_same_videos_pass(self):
         code, report = self.check()
@@ -242,6 +279,28 @@ class LookTest(unittest.TestCase):
         self.assertEqual(fails(learned=some(3, 1), changed=-0.005), [])  # one was saved
         self.assertEqual(fails(learned=some(2), changed=some(1)), ["ruined"])
         self.assertFalse(self.check(follows=0.9)[1]["verdict"]["PASS"])
+
+    def test_two_windows_do_not_count_for_s1(self):
+        """STATUS 63: the model of the arm was made of the episodes of seen_000047 and seen_000049. The value of all 100 windows is written down beside."""
+        code, report = self.check(candidate="S1")
+        self.assertEqual((code, report["problems"], report["verdict"]["PASS"]), (0, [], True))
+        self.assertEqual([report[k]["n"] for k in ("all", "learned", "changed", "all 100")], [96, 48, 48, 100])
+        self.assertEqual(self.asked[:2], [("set50_s1", "set50", "set50_s1_g2/anchor_t20/videos"), ("set50c_s1", "set50c", "set50c_s1_g2/anchor_t20/videos")])
+        self.assertEqual(self.compared[:2], [(f"{s}_s1_g2", "s1", 16000, 2, [256, 320], False, s) for s in ("set50", "set50c")])
+        two = np.isin(NAMES, ["seen_000047", "seen_000049"])
+        worse, passed = np.where(two, 1.0, 0.0), lambda **how: (r := self.check(candidate="S1", **how)[1]) and (r["verdict"]["PASS"], r["all 100"]["ruined"])
+        self.assertEqual(passed(learned=worse, changed=worse), (True, 4))
+        self.assertEqual(passed(learned=worse[::-1], changed=worse[::-1]), (False, 4))
+        self.assertIn("S1 was trained with solid", self.check(candidate="S1", trained={"solid": None})[1]["problems"][0])
+        self.assertNotIn("all 100", self.check()[1])
+
+    def test_whether_later_trainings_use_its_rough_videos(self):
+        """T of S1 has to be lower by more than 0.003 and by more than two standard errors, those of the 48 episodes: each of them is there twice."""
+        report = lambda x: self.check(candidate="S1", learned=x, changed=x)[1]
+        swing = np.tile([1.0, -1.0], 25)  # the standard error of the means of 48 episodes is 0.146 of it, that of 96 windows would be 0.103
+        self.assertEqual([report(x)["later"] for x in (-0.0031, -0.0029, -0.0050 + 0.015 * swing, -0.0050 + 0.02 * swing)], [True, False, True, False])
+        self.assertTrue(vr.surely_lower(report(-0.0050 + 0.02 * swing)["all"]["T"], "windows"))
+        self.assertNotIn("later", self.check()[1])
 
     def test_what_is_wrong_is_found(self):
         for change, what in (({"listed": "1d28"}, "not the registered ones"), ({"trained": {"lr": 1e-5}}, "R1a was trained with lr"), ({"trained": {"seen": 8000}}, "trained with seen"),
