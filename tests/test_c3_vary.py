@@ -1,13 +1,20 @@
 """Training clips in other colours and from another camera, and noise levels up to a given one (CPU, no data)."""
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
+import pandas as pd
 import torch
+from PIL import Image
 
 from tests.test_arm import camera_above, commands, painted
+from tools.data_index import make_changed_windows
 from wmgen.arm import body, rough
 from wmgen.c3 import weights as wt
 from wmgen.c3.vary import Change, Vary
+from wmgen.video_io import read_mp4, write_mp4
 
 
 def outline(camera: torch.Tensor, q: torch.Tensor, h: int, w: int) -> np.ndarray:
@@ -52,6 +59,31 @@ class VaryTest(unittest.TestCase):
         self.assertTrue(170 < sum(c is not None for c in drawn) < 230)
         self.assertEqual(len({c.zoom for c in drawn if c is not None}), sum(c is not None for c in drawn))
         self.assertNotEqual(drawn, [Vary(0.5, 1)(i) for i in range(400)])
+
+
+class ChangedWindowsTest(unittest.TestCase):
+    def test_picture_and_video_change_alike_and_the_commands_stay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new, rng = Path(tmp) / "old", Path(tmp) / "new", np.random.default_rng(0)
+            (old / "actions").mkdir(parents=True), (old / "images").mkdir()
+            for name in ("seen_0", "seen_1"):
+                video = np.repeat(np.repeat(rng.integers(0, 255, (16, 6, 8, 3), np.uint8), 16, 1), 16, 2)
+                write_mp4(video, old / "gt_videos" / f"{name}.mp4")
+                Image.fromarray(video[0]).save(old / "images" / f"{name}.png")
+                np.save(old / "actions" / f"{name}.npy", rng.normal(size=(16, 6)))
+            pd.DataFrame({"sample_id": ["seen_0", "seen_1"], "start_frame": [3, 9]}).to_csv(old / "windows.csv", index=False)
+            with mock.patch("sys.argv", ["x", "--set", str(old), "--out", str(new)]), mock.patch("builtins.print"):
+                make_changed_windows.main()
+            table = pd.read_csv(new / "windows.csv")
+            self.assertEqual(table["start_frame"].tolist(), [3, 9])
+            self.assertTrue(table["hue"].between(45, 315).all() and table["hue"].nunique() == 2 and (table["zoom"] >= 1).all())
+            for place, name in enumerate(table["sample_id"]):
+                video, picture = read_mp4(new / "gt_videos" / f"{name}.mp4"), np.asarray(Image.open(new / "images" / f"{name}.png")).astype(int)
+                self.assertEqual(video.shape, (16, 96, 128, 3))
+                self.assertLess(np.abs(video[0] - picture).mean(), 3)
+                self.assertGreater(np.abs(np.asarray(Image.open(old / "images" / f"{name}.png")) - picture).mean(), 20)
+                np.testing.assert_array_equal(np.load(new / "actions" / f"{name}.npy"), np.load(old / "actions" / f"{name}.npy"))
+                self.assertEqual(round(make_changed_windows.change_of(place).hue, 4), table["hue"][place])
 
 
 class NoiseLevelTest(unittest.TestCase):
