@@ -210,6 +210,8 @@ class TrainAndGenerateTest(unittest.TestCase):
         changed = [Vary(0.5, 0)(i) is not None for i in range(4)]
         self.assertTrue(any(changed) and not all(changed))
         self.assertEqual((a - b).abs().iloc[:, -1].gt(0).tolist(), changed)
+        self.train(self.root / "low", 8, "--rough", "--noise-below", "0.5")
+        self.assertLessEqual(pd.read_csv(self.root / "low" / "clip_errors.csv", header=None)[1].max(), 0.5)
 
         # against the run without rough videos, on the same windows; the camera is looked for once in every first picture
         asked = []
@@ -303,8 +305,9 @@ class TrainAndGenerateTest(unittest.TestCase):
                 gen.main()
 
         argv[argv.index("--out") + 1] = str(self.root / "twice" / "raw" / "videos")
-        twice = [*argv, "--judge", "j1", "--ask-model", "--again", "0.7", "--again-size", "96", "128"]
+        twice = [*argv, "--judge", "j1", "--ask-model", "--again", "0.7", "--again-size", "96", "128", "--again-adapter", str(out / "adapter_0000016.pt")]
         first, second = ((lambda i, f=f: (self.root / "twice" / f / "videos" / f"sample_{i}.mp4")) for f in ("first", "raw"))
+        made = []
         with mock.patch.object(gen, "run", run), mock.patch.object(guide.look, "Looker", Pair), mock.patch.object(gen, "JUDGES", {"j1": self.root / "judge.pt"}), \
                 mock.patch.object(gen.which, "says", lambda evidence: "second"):
             for stopped in (False, True):
@@ -312,8 +315,8 @@ class TrainAndGenerateTest(unittest.TestCase):
                     gen.main()
                 self.assertEqual([first(i).read_bytes() == video("asked2", i) for i in range(3)], [True] * 3)
                 self.assertEqual([second(i).read_bytes() == video("asked2", i) for i in range(3)], [False] * 3)
-                kept = kept if stopped else second(2).read_bytes()
-                self.assertEqual(second(2).read_bytes(), kept)
+                made.append(second(2).read_bytes())
+                self.assertEqual(made[-1], made[0])
                 known = [json.loads((self.root / "twice" / f / "cameras.json").read_text()) for f in ("first", "raw")]
                 self.assertEqual(known[0], found)  # of all clips, also after a stop
                 held = [k["sample_1"].pop("held") for k in known]  # a larger picture has more places

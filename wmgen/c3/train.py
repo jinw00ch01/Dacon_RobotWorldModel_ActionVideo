@@ -267,7 +267,7 @@ class Mirror:
 
 RECIPE = ("size", "rank", "lr", "small_lr", "action_lr", "warmup", "shift", "grid_prob", "action_dropout", "joint_prob",
           "joint_weight", "motion_loss", "motion_noise", "action_input", "view", "pose_dropout", "fix_mirrored", "fix_wrist",
-          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "arm_weight", "vary", "drawer", "ema", "seed")
+          "skip_frozen", "rough", "rough_dropout", "rough_only", "rough_lr", "arm_weight", "vary", "noise_below", "drawer", "ema", "seed")
 
 
 def changed_settings(saved: dict, now: dict) -> dict[str, tuple]:
@@ -461,6 +461,8 @@ def parser() -> argparse.ArgumentParser:
                          "from the rough video and not from the true one, so the answer that is best stays the same at every place")
     ap.add_argument("--vary", type=float, default=0.0,
                     help="share of the clips that are shown in other colours and from a slightly turned and nearer camera (wmgen.c3.vary)")
+    ap.add_argument("--noise-below", type=float, default=1.0, metavar="LEVEL",
+                    help="only noise levels up to this one are learned, for a model that finishes videos from there (wmgen.c3.gen --again)")
     ap.add_argument("--drawer", nargs="?", const="", default=None, metavar="SHA256",
                     help="the network paint.pt (wmgen.arm.paint) in the run folder draws the arm of the rough videos first")
     ap.add_argument("--rough-start", type=float, default=0.1, help="how strongly a new input layer lets the rough video in, see wmgen.c3.guide.start")
@@ -631,7 +633,7 @@ def main() -> None:
         recorded = actions  # as in the files
         actions = corrected(actions, plan["dataset"][clips.numpy()])
         feats = action_input.features(actions).to(device) * used[:, None, None]
-        sigma = wt.sample_sigma(b, device, args.shift, args.grid_prob, grid, rng)
+        sigma = wt.sample_sigma(b, device, args.shift, args.grid_prob, grid, rng, args.noise_below)
         noise = torch.randn(x0.shape, device=device, generator=rng)
         s = sigma.view(b, 1, 1, 1, 1)
         xt = (1 - s) * x0 + s * noise
