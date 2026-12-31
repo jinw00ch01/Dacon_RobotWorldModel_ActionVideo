@@ -9,10 +9,11 @@ still (docs/STATUS.md 64). The conditions are written here from the text, not fr
    results are read, and goes on where it has stopped.
 2. Waits for check.json and judges again.
 
+The second arm moves if the model agrees clearly better with it, and does not agree with the first one: both are lines for the correlation.
 The model is brought onto an arm with random numbers, and those of the GPU are others than ours. So we do it five times where the choice is close.
 Our calculation passes the first condition if it holds for the answers of the generator and for our own ones, each time with both kinds of joints, and the
-second one if it holds as it is, and once more with every improvement counted as none in a window in which one of all these answers does not
-take the second arm with 0.02 to spare.
+second one if it holds as it is, and once more with every improvement counted as none in a window in which one of the answers with the usual joints,
+the generator's or any of ours, does not take the second arm with 0.02 to spare. The videos were made with these joints.
 Writes C:/Dacon/WM_Shared/verify_scores/bent_look.json and bent.json, with the names of these windows; exits non-zero on any problem.
 """
 import argparse, json, os, sys, time
@@ -31,9 +32,9 @@ LISTED = "6571db50335d7d2f714ee6f835072b7615c79dd2e8b9d6f9fc1fed921dffc572"  # s
 SOLID, JOINTS = os.path.join(vr.ARM, "solid", "solid_v4.npz"), os.path.join(vr.ARM, "shown", "joints_v2.pt")
 FILES = {SOLID: CANDIDATES["S1"]["solid"], JOINTS: CANDIDATES["S1"]["joints"]}
 SEEN, REPORT = (os.path.join(vs.SCORES, name + ".json") for name in ("bent_look", "bent"))
-RULE = {**wh.RULE, "right": 8, "times": 9, "clearly": 0.2, "as_big": 0.3, "close": 0.02}
+RULE = {**wh.RULE, "right": 8, "times": 9, "alike": 0.5, "clearly": 0.2, "as_big": 0.3, "close": 0.02}
 GUIDANCE = 2  # that of R1n
-SEEDS, WIDE = 5, 0.05  # so often is the model brought onto the arms if the difference is as near to the line as WIDE; one more time moves it by 0.01
+SEEDS, WIDE = 5, 0.05  # so often is the model brought onto the arms if the choice is as close as WIDE; one more time moves a correlation by 0.01
 KINDS = ("usual", "network")
 
 
@@ -47,8 +48,8 @@ def ways():
 
 
 def ahead(fit):
-    """How far the second arm is over the line. fit: ((correlation, area) of the first arm, the same of the second)"""
-    return fit[1][0] - fit[0][0] - RULE["clearly"]
+    """By how much both lines are passed: the smaller one of the two, below 0 if one is not. fit: ((correlation, area) of the first arm, of the second)"""
+    return min(fit[1][0] - fit[0][0] - RULE["clearly"], RULE["alike"] - fit[0][0])
 
 
 def second(fit, spare=0.0):
@@ -56,21 +57,27 @@ def second(fit, spare=0.0):
     return ahead(fit) > spare and fit[1][1] > RULE["as_big"] * fit[0][1]
 
 
-def answers(looker, solid, picture, q):
+def answers(looker, solid, picture, q, before=None):
     """Both arms that are found in a picture, at once and without the first one, and what the model of the arm says of them, every time that it was
-    brought there: never if too few points agree with one of them"""
+    brought there: never if too few points agree with one of them. before: what this has said already, some of the times may be missing"""
     import torch
     from wmgen.arm import look as looking, solid as sd
 
-    first = looker.answer(picture, q)
-    arms, fits = [first, looker.answer(looking.wiped(picture, q, first), q)], []
-    if min(int(r["used"].sum()) for r in arms) >= vr.RULE["sure_points"]:
+    if not before:
+        first = looker.answer(picture, q)
+        before = {"arms": [wh.keep(r) for r in (first, looker.answer(looking.wiped(picture, q, first), q))], "fits": []}
+    arms, fits = [wh.answer(r) for r in before["arms"]], list(before["fits"])
+    while missing(before["arms"], fits):
         q0, cameras = torch.stack([q + r["zero"] for r in arms]).float(), torch.stack([r["camera"] for r in arms]).float()
-        for seed in range(SEEDS):
-            fits.append(sd.agreement(solid, [picture] * 2, q0, sd.align(solid, [picture] * 2, q0, cameras, seed=seed, **sd.QUICK)))
-            if abs(ahead(fits[0])) > WIDE:
-                break
-    return {"arms": [wh.keep(r) for r in arms], "fits": [[[round(float(x), 4) for x in one] for one in fit] for fit in fits]}
+        fit = sd.agreement(solid, [picture] * 2, q0, sd.align(solid, [picture] * 2, q0, cameras, seed=len(fits), **sd.QUICK))
+        fits.append([[round(float(x), 4) for x in one] for one in fit])
+    return {**before, "fits": fits}
+
+
+def missing(arms, fits):
+    """Does the model have to be brought onto the arms once more?"""
+    times = 0 if min(r["used"] for r in arms) < vr.RULE["sure_points"] else SEEDS if fits and abs(ahead(fits[0])) <= WIDE else 1
+    return len(fits) < times
 
 
 def tools():
@@ -87,11 +94,12 @@ def look(w):
 
     seen, use, by, t0 = vs.read_json(SEEN) if os.path.exists(SEEN) else {}, None, ways(), time.time()
     for n, i in enumerate(w.index):
-        if i in seen:
+        one = seen.get(i, {})
+        if one and not any(missing(**one[kind]) for kind in KINDS):
             continue
         use = use or tools()
         picture, a = wh.recorded(w.loc[i])
-        seen[i] = {"picture": wh.digest(picture), "actions": wh.digest(a), **{kind: answers(*use, picture, wh.measured(a, by[kind])[0]) for kind in KINDS}}
+        seen[i] = {"picture": wh.digest(picture), "actions": wh.digest(a), **{kind: answers(*use, picture, wh.measured(a, by[kind])[0], one.get(kind)) for kind in KINDS}}
         replace_write(SEEN, lambda path: wh.write(path, seen))
         if n % 16 == 0:
             print(f"{n + 1} of {len(w)} pictures, {time.time() - t0:.0f} s", flush=True)
@@ -135,7 +143,7 @@ def compared(w, seen, found, kind, by, actions):
 
 
 def table(w, answered, actions, known, by):
-    """The windows in which there was something to ask: where both arms are, which one moves, and how far the second one is over the line.
+    """The windows in which there was something to ask: where both arms are, which one moves, and how far the lines are passed.
     answered: {window: (both answers, what the model of the arm says of them, which one moves)}"""
     rows = {i: {"robot": w.robot[i], "episode": int(w.episode_index[i]), **dict(zip(wh.ARMS, wh.places(actions[i], arms, known[w.robot[i]], by))),
                 "moves": moves, "ahead": ahead(fit)} for i, (arms, fit, moves) in answered.items()}
@@ -144,14 +152,14 @@ def table(w, answered, actions, known, by):
 
 def judge(asked, gain, episode, unsure):
     """All that is registered, by our calculation. asked: {whose answers: `table`}; gain, episode: see verify_which.better; unsure: windows in which one of
-    the answers does not take the second arm with CLOSE to spare"""
+    the answers with the usual joints does not take the second arm with CLOSE to spare"""
     out = {**{f"arm, {who}": wh.finds(t, RULE) for who, t in asked.items()}, "T": wh.better(gain, episode), "T_without_unsure": wh.better(gain, episode, unsure)}
     return {**out, "accepted": all(x["PASS"] for x in out.values())}
 
 
 def rule(found):
     """What gen_stats.json says of videos that were made with the rule. found: their cameras"""
-    return {"solid_sha256": FILES[SOLID], "clearly": RULE["clearly"], "as_big": RULE["as_big"], "hold": wh.ASKED["hold"],
+    return {"solid_sha256": FILES[SOLID], **{k: RULE[k] for k in ("alike", "clearly", "as_big")}, "hold": wh.ASKED["hold"],
             "two": sorted(i for i, c in found.items() if c["second"]), "second": sorted(i for i, c in found.items() if c["moves"] == "second")}
 
 
@@ -218,7 +226,7 @@ def main():
         fits[kind] = {i: [f for x in ([theirs[i][1]] if i in theirs else [None], seen[i][kind]["fits"] or [None]) for f in x] for i in w.index}
         apart = pd.Series({i: abs(ahead(theirs[i][1]) - ahead(ours[i][1])) for i in theirs if i in ours and said[i] != "other"}, dtype=float)
         report["ours"][kind] = {"asked": len(ours), "the generator asked": len(theirs), **{word: [i for i in w.index if said[i] == word] for word in ("rounding", "other")},
-                                "difference of the correlations, from the generator's": {"median": float(apart.median()), "largest": float(apart.max()), "above CLOSE": int((apart > RULE["close"]).sum())}}
+                                "how far the lines are passed, from the generator's": {"median": float(apart.median()), "largest": float(apart.max()), "above CLOSE": int((apart > RULE["close"]).sum())}}
         if len(other := report["ours"][kind]["other"]) > 0.1 * len(w):
             bad.append(f"{kind} joints: {len(other)} of {len(w)} pictures have another answer here, e.g. {other[:3]}")
     save("files checked, scoring the videos")
