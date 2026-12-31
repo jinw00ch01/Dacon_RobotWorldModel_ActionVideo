@@ -67,6 +67,20 @@ class RulesTest(unittest.TestCase):
         self.addCleanup(patch.stop)
         patch.start()
 
+    def test_the_earlier_candidates(self):
+        """A candidate is laid beside those whose gate has judged, and not beside itself."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rivals = {k: (str(Path(tmp) / k), f"gates_{k.lower()}") for k in ("R0n", "R1", "R1n", "R1s")}
+            for k in ("R0n", "R1", "R1n"):
+                Path(rivals[k][0]).mkdir()
+                (Path(rivals[k][0]) / "verdict.json").write_text("{}")
+            with mock.patch.multiple(vr, RIVALS=rivals, windows=lambda: WHO, readings=lambda *_: "read", clips=lambda f: IDS[:64] if f == vs.SUB64 else IDS,
+                                     reference=lambda: ("ours", "read"), rival=lambda folder, name: (name, "read"),
+                                     compare=lambda found, base, read, usual, ids, who: (base, len(ids))):
+                self.assertEqual(vr.beside({}, "gates_r1n_full_t20"), {"submission 5": {"192": ("ours", 192), "128": ("ours", 128)}, **{
+                    k: {"192": (f"gates_{k.lower()}", 192), "128": (f"gates_{k.lower()}", 128)} for k in ("R0n", "R1")}})
+                self.assertEqual(list(vr.beside({}, "gates_r3_full_t20")), ["submission 5", "R0n", "R1", "R1n"])
+
     def test_look_and_gate(self):
         rng, seen = np.random.default_rng(0), {"look": set(), "gate": set()}
         for i in range(60):

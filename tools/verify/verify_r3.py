@@ -8,6 +8,9 @@ its videos. The settings and the limits are written here from the text, before t
   python -m wm_ops job start --kind cpu --timeout 864000 --name verify-c3-r3 -- <py> tools/verify/verify_r3.py gate
       tools/verify/verify_stage.py with the options of R3. Start it when the last adapter is there.
 
+If a candidate of STATUS 53 (R1n, or R1s with a reader that pushes the sampler) has beaten R1 by our own check, R3 has to beat that one, and gets the
+commands as numbers too. --rival R1: it has not, because the model thread's numbers say otherwise. --steer: the strength of R1s's reader, if R3 has
+passed the test of steering as well (verify_steer.py).
 --no-motion: for a training without the motion loss, if `reader` or `look` has said so. --run, --gate, --submission: other folders than r3.
 Writes C:/Dacon/WM_Shared/verify_scores/c3_r3_<what>.json, the gate c3_gates_r3.json; exits non-zero on any problem.
 """
@@ -190,11 +193,21 @@ def later(report, args):
     report.update(now=now, r1_at_48000=then, verdict={"second look": now["act"] > then["act"]})
 
 
+def beaten(name):
+    """Has this candidate beaten R1 by our own check?"""
+    path = os.path.join(vs.SCORES, vr.RIVALS[name][1] + ".json")
+    return os.path.exists(path) and vs.read_json(path).get("beats", {}).get("PASS", False)
+
+
 def gate(args):
-    wanted = {**trained(args), "step": 14000, "seen": END}
+    wanted, better = {**trained(args), "step": 14000, "seen": END}, [name for name in ("R1s", "R1n") if beaten(name)]  # only one of them is judged
+    rival = args.rival or [*better, "R1"][0]
+    if args.steer and rival != "R1s":
+        raise SystemExit("R3 is steered only if R1s has beaten R1")
+    steer = ["--steer", READERS[vs.read_json(vs.SCORES, "c3_r3_reader.json")["verdict"]["reader"]], args.steer] if args.steer else []
     sys.argv = ["verify_stage.py", "--gate", args.gate, "--submission", args.submission, "--adapter", os.path.join(args.run, f"adapter_{END:07d}.pt"),
-                "--sweep", args.gate + "_guidance", "--net-blowups", "--beat", "R1", "--expect", "size=[256, 320]", "shift=5.0", f"adapter_clips={END}",
-                *["rough_only=false"] * args.numbers, "--trained", *(f"{k}={json.dumps(v)}" for k, v in wanted.items())]
+                "--sweep", args.gate + "_guidance", "--net-blowups", "--beat", rival, *steer, "--expect", "size=[256, 320]", "shift=5.0", f"adapter_clips={END}",
+                *["rough_only=false"] * (rival != "R1"), "--trained", *(f"{k}={json.dumps(v)}" for k, v in wanted.items())]
     return vs.main()
 
 
@@ -202,7 +215,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", choices=["reader", "start", "look", "later", "gate"])
     ap.add_argument("--no-motion", action="store_true")
-    ap.add_argument("--numbers", action="store_true", help="gate: R1n has passed, so the model gets the commands as numbers beside the rough video (STATUS 53)")
+    ap.add_argument("--rival", choices=["R1"])
+    ap.add_argument("--steer", metavar="WEIGHT")
     ap.add_argument("--run", default=RUN)
     ap.add_argument("--gate", default=os.path.join(vs.SH, "c3_gates", "r3"))
     ap.add_argument("--submission", default=os.path.join(vs.SH, "submissions", "c3_r3"))
