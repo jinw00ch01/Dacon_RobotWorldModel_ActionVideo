@@ -12,6 +12,7 @@ nothing (verify_rough.two_answers), so these are also the windows in which round
 once more with every improvement in such a window counted as none and every loss as it is.
 Writes C:/Dacon/WM_Shared/verify_scores/which_look.json and which.json, with the names of these windows; exits non-zero on any problem.
 verify_stage.py --ask checks the videos of a candidate that uses the rule (`may_ask`, `check_asked`).
+The rule that asks the model of the arm instead (docs/STATUS.md 64) is checked by verify_bent.py, with the help of this file.
 """
 import argparse, contextlib, filecmp, hashlib, io, json, os, shlex, sys, time
 
@@ -34,9 +35,9 @@ RULE = {"near": 60.0, "right": 5, "times": 2, "sure": 0.95}
 ARMS = ("first", "second")
 
 
-def windows():
+def windows(listed=None):
     """The registered windows by their names in the check"""
-    w = pd.read_csv(WINDOWS)
+    w = pd.read_csv(listed or WINDOWS)
     return w.set_index(np.array([f"which_{i:06d}" for i in range(len(w))])).assign(robot=lambda t: t.user + "/" + t.dataset)
 
 
@@ -55,13 +56,19 @@ def recorded(w):
     return picture, read_actions(w.parquet)[int(w.start_frame) : int(w.start_frame) + 16]
 
 
-def measured(a):
-    """Commands (16, 6) of a holdout robot -> its joints as the arm's geometry needs them, (T, 6). None of these robots counts the newer way."""
+def measured(a, by=None):
+    """Commands (16, 6) of a holdout robot -> its joints as the arm's geometry needs them, (T, 6). None of these robots counts the newer way.
+    by: what works them out instead of wmgen.c3.pose.measured"""
     import torch
     from wmgen.c3.pose import measured as joints
     from wmgen.mirrored import looks_mirrored, turn_round
 
-    return joints(torch.from_numpy((turn_round(a) if looks_mirrored(a, vs.MIRRORED_AT) else a).astype(float)))
+    return (by or joints)(torch.from_numpy((turn_round(a) if looks_mirrored(a, vs.MIRRORED_AT) else a).astype(float)))
+
+
+def keep(r):
+    """An answer of the search as it is written down; `answer` makes one of it again"""
+    return {"camera": r["camera"].tolist(), "zero": r["zero"].tolist(), "used": int(r["used"].sum())}
 
 
 def look(w):
@@ -76,8 +83,7 @@ def look(w):
         looker = looker or vr.careful(vr.the_finder(), vr.JUDGE)
         picture, a = recorded(w.loc[i])
         *arms, better = vr.two_answers(looker, picture, measured(a)[0])
-        seen[i] = {"picture": digest(picture), "actions": digest(a), "better": [round(float(x), 3) for x in better],
-                   "arms": [{"camera": r["camera"].tolist(), "zero": r["zero"].tolist(), "used": int(r["used"].sum())} for r in arms]}
+        seen[i] = {"picture": digest(picture), "actions": digest(a), "better": [round(float(x), 3) for x in better], "arms": [keep(r) for r in arms]}
         replace_write(SEEN, lambda path: write(path, seen))
         if n % 16 == 0:
             print(f"{n + 1} of {len(w)} pictures, {time.time() - t0:.0f} s", flush=True)
@@ -106,21 +112,22 @@ def says(evidence):
     return "second" if mean > ASKED["lines"][1] else "first" if mean < ASKED["lines"][0] else "both"
 
 
-def places(a, arms, known):
-    """How many pixels of 640 the two answers lie beside the commanded arm, as the robot's own camera sees it; nan if that one does not"""
+def places(a, arms, known, by=None):
+    """How many pixels of 640 the two answers lie beside the commanded arm, as the robot's own camera sees it; nan if that one does not.
+    by: what has worked out the joints from which they were found (`measured`)"""
     import torch
 
-    q = measured(a)[:16]
-    return [vr.off(q, *(torch.tensor(r[k], dtype=torch.float64) for k in ("camera", "zero")), known)[0] for r in arms]
+    q, usual = measured(a, by)[:16], measured(a)[:16]
+    return [vr.off(q, *(torch.tensor(r[k], dtype=torch.float64) for k in ("camera", "zero")), known, usual)[0] for r in arms]
 
 
-def finds(asked):
+def finds(asked, rule=RULE):
     """The first condition. asked: moves, first and second (`places`) of the windows in which the model was asked"""
-    a, b = asked["first"] < RULE["near"], asked["second"] < RULE["near"]  # nan is not near
+    a, b = asked["first"] < rule["near"], asked["second"] < rule["near"]  # nan is not near
     count = lambda moves, on: int(((asked["moves"] == moves) & on).sum())
     table = {m: {"the first": count(m, a & ~b), "the second": count(m, b & ~a), "neither or both": count(m, a == b)} for m in ("first", "both", "second")}
     right, wrong = table["second"]["the second"], table["second"]["the first"]
-    return {"moves_and_right": table, "PASS": right >= max(RULE["right"], RULE["times"] * wrong)}
+    return {"moves_and_right": table, "PASS": right >= max(rule["right"], rule["times"] * wrong)}
 
 
 def better(gain, episode, split=()):
@@ -146,12 +153,14 @@ def judge(asked, gain, episode, split):
     return {**out, "accepted": all(x["PASS"] for x in out.values())}
 
 
-def check_inputs(made, w, seen, found):
-    """-> problems: the windows are the registered ones, their pictures and commands those that we have read, and the videos were made from them"""
+def check_inputs(made, w, seen, found, listed=None):
+    """-> problems: the windows are the registered ones, their pictures and commands those that we have read, and the videos were made from them.
+    listed: (the list of windows, its sha256)"""
     from PIL import Image
 
-    with open(WINDOWS, "rb") as f:
-        bad = [] if hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest() == LISTED else ["the list of windows is not the registered one"]
+    path, sha256 = listed or (WINDOWS, LISTED)
+    with open(path, "rb") as f:
+        bad = [] if hashlib.sha256(f.read().replace(b"\r\n", b"\n")).hexdigest() == sha256 else ["the list of windows is not the registered one"]
     have = pd.read_csv(os.path.join(made, "clips", "windows.csv")).set_index("sample_id")
     if not have.equals(w[have.columns].rename_axis("sample_id")) or sorted(found) != list(w.index):
         bad.append("the windows are not those of the registered list")
@@ -164,7 +173,7 @@ def check_inputs(made, w, seen, found):
         files = sorted(os.listdir(a))
         if [os.path.splitext(f)[0] for f in files] != changed or filecmp.cmpfiles(a, b, files, shallow=False)[0] != files:
             bad.append(f"{a} does not hold the files of the windows in which not only the first arm moves")
-    for way in ("on", "off"):
+    for way in ("on", "off") if changed else ():
         if vs.read_json(made, way, "known.json") != {i: found[i] if way == "on" else {**found[i], "moves": "first"} for i in changed}:
             bad.append(f"the videos `{way}` were not made with the cameras that were found")
     return bad
