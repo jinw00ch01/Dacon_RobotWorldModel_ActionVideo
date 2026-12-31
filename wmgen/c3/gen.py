@@ -114,12 +114,14 @@ class Steer:
 def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: int, shift: float, guidance: float,
            seed: int, steer: Steer | None = None, want: torch.Tensor | None = None, jump: float = 0.0,
            first_guidance: float | None = None, begin: torch.Tensor | None = None, places: torch.Tensor | None = None,
-           hold: float = 0.0, numbers: torch.Tensor | None = None, still: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
+           hold: float = 0.0, numbers: torch.Tensor | None = None, still: tuple[torch.Tensor, torch.Tensor] | None = None,
+           guided_above: float = 0.0) -> torch.Tensor:
     """first (B, C, 1, h, w) clean latents of the given images -> (B, C, T, h, w). Every clip starts from the same noise.
     want (B, 16, 6): the commanded relative actions in z units, for `steer`. jump, first_guidance: see wmgen.long_step. begin: latents of a video to repaint from noise
     level `jump` instead of starting from pure noise; at the `places` it is put back after every step down to noise level `hold`.
     numbers: rough videos as the model's input, see wmgen.c3.guide; the other half of the guidance has neither them nor the actions.
-    still: latents of a video and the places (B, 1, T - 1, h, w) that are kept as they are in it, see wmgen.c3.hold."""
+    still: latents of a video and the places (B, 1, T - 1, h, w) that are kept as they are in it, see wmgen.c3.hold.
+    guided_above: guidance only from this noise level upwards, where the motion is decided. Below it, where the look is, there is none."""
     b, c, _, h, w = first.shape
     noise = torch.randn(c, LATENT_FRAMES - 1, h, w, generator=torch.Generator().manual_seed(seed)).to(first)
     x = noise = noise.expand(b, -1, -1, -1, -1)
@@ -134,7 +136,7 @@ def sample(model: tw.GenModel, first: torch.Tensor, feats: torch.Tensor, steps: 
         lat = torch.cat([first, x], dim=2)
         sigma = torch.full((b,), float(t) / 1000, device=first.device)
         g = guidance if first_guidance is None or i >= land else first_guidance
-        if g:
+        if g and float(t) / 1000 >= guided_above:
             v, null = model.velocity(lat.repeat(2, 1, 1, 1, 1), sigma.repeat(2), torch.cat([feats, torch.zeros_like(feats)]), **both).float().chunk(2)
             v = v + g * (v - null)
         else:
@@ -157,7 +159,7 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
              samples: int = 1, notes: list | None = None, jump: float = 0.0, first_guidance: float | None = None,
              repaint: float = 0.0, chooser: ch.Chooser | None = None, keep=None, rough: np.ndarray | None = None,
              rough_level: float = 0.0, rough_hold: float = 0.0, scenes: dict[str, torch.Tensor] | None = None,
-             better=None, held: torch.Tensor | None = None) -> list[np.ndarray]:
+             better=None, held: torch.Tensor | None = None, guided_above: float = 0.0) -> list[np.ndarray]:
     """One 16-frame uint8 video per image; frame 0 is the image itself. Of several samples the one stays whose motion the
     reader (or the chooser) finds closest to the commanded one; with `repaint` their mean is drawn again from that noise level
     instead. notes: receives the reader's error of every sample, one row per image. keep: called with the latents of all samples.
@@ -166,7 +168,9 @@ def generate(model: tw.GenModel, vae: wt.Vae, images: list[np.ndarray], feats: t
     small = torch.from_numpy(np.stack([cl.resize_clip(im[None], height, width) for im in images]))
     first = vae.encode(small)
     want = None if want is None else want.to(vae.device)
-    start, told = {}, {} if scenes is None else {"numbers": guide.numbers(scenes, vae.encode, vae.device, better)}
+    start, told = {}, {"guided_above": guided_above} if guided_above else {}
+    if scenes is not None:
+        told["numbers"] = guide.numbers(scenes, vae.encode, vae.device, better)
     if held is not None and held.any():
         told["still"] = (vae.encode(small.repeat(1, cl.CLIP, 1, 1, 1)), held.to(vae.device))
     if rough is not None:
@@ -242,6 +246,7 @@ def main() -> None:
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--shift", type=float, default=None, help="default: as trained")
     ap.add_argument("--guidance", type=float, default=0.0)
+    ap.add_argument("--guided-above", type=float, default=0.0, metavar="LEVEL", help="guidance only at noise levels from this one to 1")
     ap.add_argument("--jump", type=float, default=0.0, help="noise level that the first step reaches (0: the sampler's own steps)")
     ap.add_argument("--first-guidance", type=float, default=None, help="guidance of that long first step (default: as the others)")
     ap.add_argument("--abs-mode", choices=["keep", "auto", "rel"], default="keep",
@@ -349,7 +354,7 @@ def main() -> None:
             steer, torch.stack(want), args.samples, notes, args.jump, args.first_guidance, args.repaint, chooser,
             keep if args.keep_all is not None else None,
             rough_videos(args.rough, chunk, height, width) if args.rough else None, args.rough_level, args.rough_hold,
-            guide.together(scenes) if scenes else None, better, torch.stack(held) if held else None)
+            guide.together(scenes) if scenes else None, better, torch.stack(held) if held else None, args.guided_above)
         for p, frames in zip(chunk, videos):
             write_mp4(frames, args.out / f"{p.stem}.mp4")
         if notes:
@@ -360,7 +365,7 @@ def main() -> None:
             (args.out.parent / "cameras.json").write_text(json.dumps(seer.found, indent=0), encoding="utf-8")
     stats = {"adapter": str(args.adapter), "adapter_step": state["step"], "adapter_clips": state["seen"], "steps": args.steps,
              "shift": shift, "guidance": args.guidance, "seed": args.seed, "abs_mode": args.abs_mode, "newer": counted["newer"],
-             "routed": routed,
+             "routed": routed, **({"guided_above": args.guided_above} if args.guided_above else {}),
              **({"jump": args.jump, "first_guidance": args.first_guidance} if args.jump else {}),
              **({"samples": args.samples, "repaint": args.repaint} if args.repaint else {}),
              **({"samples": args.samples, "choose": args.choose, "idm": str(args.idm)} if args.choose else {}),
