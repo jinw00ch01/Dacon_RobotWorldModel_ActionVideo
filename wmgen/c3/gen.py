@@ -18,7 +18,7 @@ which one it is (wmgen.c3.which). If that is the second one, it moves alone, and
 --only-look stops there: it writes cameras.json and makes no videos.
 --again L draws every video twice (docs/STATUS.md 60): first as the other flags say, into <folder>/first/videos if --out is
 <folder>/raw/videos, then again from noise level L of that video at --again-size and without guidance. The first time decides the motion,
-the second one the look. The second time takes the cameras and the answers of the first.
+the second one the look. The second time takes the cameras and the answers of the first. --again-adapter: other weights for it.
 Without --adapter the untouched release makes the videos, with the actions as --action-input says (wmgen.c3.pose).
 """
 from __future__ import annotations
@@ -242,11 +242,12 @@ def drawn_once(args: argparse.Namespace) -> argparse.Namespace:
     own = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     own.add_argument("--again")
     own.add_argument("--again-size", nargs=2)
+    own.add_argument("--again-adapter")
     first = args.out.parents[1] / "first" / "videos"
     run("wmgen.c3.gen", *own.parse_known_args()[1], "--out", str(first))  # of two --out the last one counts
     cameras = first.parent / "cameras.json"
     then = {"size": args.again_size, "guidance": 0.0, "guided_above": 0.0, "rough": first, "rough_level": args.again, "rough_hold": 0.0,
-            "finder": None, "judge": None, "ask_model": False}
+            "adapter": args.again_adapter or args.adapter, "finder": None, "judge": None, "ask_model": False}
     return argparse.Namespace(**{**vars(args), **then, "cameras": cameras if cameras.exists() else None})
 
 
@@ -289,6 +290,7 @@ def main() -> None:
     ap.add_argument("--only-look", action="store_true", help="write cameras.json and make no videos")
     ap.add_argument("--again", type=float, default=None, metavar="LEVEL", help="draw every video again from this noise level, larger and without guidance")
     ap.add_argument("--again-size", type=int, nargs=2, default=[480, 640], metavar=("H", "W"))
+    ap.add_argument("--again-adapter", type=Path, default=None, help="weights that finish the videos (default: --adapter)")
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)

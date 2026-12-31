@@ -1,4 +1,4 @@
-"""Training clips in other colours and from another camera (CPU, no data)."""
+"""Training clips in other colours and from another camera, and noise levels up to a given one (CPU, no data)."""
 import unittest
 
 import numpy as np
@@ -6,6 +6,7 @@ import torch
 
 from tests.test_arm import camera_above, commands, painted
 from wmgen.arm import body, rough
+from wmgen.c3 import weights as wt
 from wmgen.c3.vary import Change, Vary
 
 
@@ -51,6 +52,19 @@ class VaryTest(unittest.TestCase):
         self.assertTrue(170 < sum(c is not None for c in drawn) < 230)
         self.assertEqual(len({c.zoom for c in drawn if c is not None}), sum(c is not None for c in drawn))
         self.assertNotEqual(drawn, [Vary(0.5, 1)(i) for i in range(400)])
+
+
+class NoiseLevelTest(unittest.TestCase):
+    def test_only_the_levels_up_to_a_given_one(self):
+        """They come as often as before among themselves, and those of the sampler are its own."""
+        draw = lambda below, **kw: wt.sample_sigma(200_000, "cpu", 5.0, generator=torch.Generator().manual_seed(0), below=below, **kw)
+        kept, part = draw(1.0), draw(0.85)
+        kept = kept[kept <= 0.85]
+        self.assertLessEqual(part.max().item(), 0.85 + 1e-6)
+        for q in (0.1, 0.5, 0.9):
+            self.assertAlmostEqual(part.quantile(q).item(), kept.quantile(q).item(), delta=0.005)
+        grid = wt.make_scheduler(30, 5.0).sigmas[:-1].float()
+        self.assertEqual(sorted(set(draw(0.85, grid_prob=1.0, grid=grid).tolist())), sorted(grid[grid <= 0.85].tolist()))
 
 
 if __name__ == "__main__":

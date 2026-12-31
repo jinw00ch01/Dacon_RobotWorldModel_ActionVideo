@@ -165,9 +165,17 @@ class Vae:
 
 
 def sample_sigma(n: int, device, shift: float = 5.0, grid_prob: float = 0.0, grid: torch.Tensor | None = None,
-                 generator: torch.Generator | None = None) -> torch.Tensor:
-    """Noise levels: logit-normal pushed by the flow shift, or (grid_prob) one of the sampler's own levels."""
-    u = torch.sigmoid(torch.randn(n, device=device, generator=generator))
+                 generator: torch.Generator | None = None, below: float = 1.0) -> torch.Tensor:
+    """Noise levels: logit-normal pushed by the flow shift, or (grid_prob) one of the sampler's own levels. below: the same two
+    kinds, but only the levels up to this one."""
+    if below < 1:
+        end = torch.logit(torch.tensor(below / (shift - (shift - 1) * below), dtype=torch.float64))  # the shift turned round
+        share = torch.special.ndtr(end).item()  # of the levels of the whole bell curve
+        rand = torch.rand(n, device=device, dtype=torch.float64, generator=generator).clamp_min(1e-9)
+        u = torch.sigmoid(torch.special.ndtri(rand * share)).float()
+        grid = None if grid is None else grid[grid <= below]
+    else:
+        u = torch.sigmoid(torch.randn(n, device=device, generator=generator))
     sigma = shift * u / (1 + (shift - 1) * u)
     if grid_prob > 0 and grid is not None:
         on = torch.rand(n, device=device, generator=generator) < grid_prob
